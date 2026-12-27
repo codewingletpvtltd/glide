@@ -8,6 +8,13 @@ Next version: 2.0.
 
 ### Fixed
 
+- Automatic updates now arrive on a Mac in constant use: Glide checks and downloads even while busy, and installs as soon as no task is running instead of waiting for you to leave the Mac. The changes to updating apply from the update after this one, since the copy you have now installs this one. Talk or a television heard by Hands-free no longer holds an update back for good.
+- With hands-free on, Glide now says "Say "Glide" first." when it hears you without its name.
+- `build.sh` and the installer no longer count a terminal agent's `Glide --mcp` as the running app.
+- The menu and Settings show each step of an update, with how much is downloaded, and Glide says when it has updated.
+- **Install** restarts Glide with the new version right away, and the button shows that it is installing. **Check for updates** does the same once the download is in, after any task you started meanwhile. Before, a clicked update did not install while the Glide window was in front.
+- A check that can't reach GitHub, for example just after login, is tried again within an hour instead of six.
+- An open dialog no longer leaves the old version running after an update.
 - A message box whose name contains "search", such as a #research channel, no longer sends without asking.
 - "You must not send it" and similar wording no longer counts as permission to send or delete.
 - The Passwords menu bar panel and other password manager helpers are protected too.
@@ -59,6 +66,8 @@ Next version: 2.0.
 
 ### Added
 
+- **Terminal agent control**, off by default: a terminal agent such as Claude Code can look at the screen and act through Glide, after you allow it on a card. Glide can also watch spots on the screen and click targets as they appear.
+- AnyDesk and Herdr count as code apps for everyone.
 - "When Glide asks first" is in the menu too, with the same three choices as Settings > Safety.
 - Settings > Voice > Write Hindi in: Roman letters or Hindi script.
 - Say yes, no or stop in the language you picked in Settings > Voice, for ten more languages.

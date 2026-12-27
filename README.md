@@ -13,11 +13,23 @@ A menu bar assistant for macOS that hears your request, looks at your screen, th
 ![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-required-555555)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue)](LICENSE)
 
-[Install](#install) · [Use](#use) · [Safety](#safety) · [Privacy](#what-leaves-your-mac) · [Help](#troubleshooting)
+[Install](#install) · [Use](#use) · [Terminal agents](#use-it-from-your-terminal-agent) · [Safety](#safety) · [Privacy](#what-leaves-your-mac) · [Help](#troubleshooting)
 
-<img src="docs/images/pill-working.png" width="500" alt="Glide's status bar while it works, with Pause and Stop buttons">
+<a href="docs/media/glide-launch.mp4"><img src="docs/media/glide-launch-poster.jpg" width="720" alt="Watch the Glide launch video (73 seconds)"></a>
+
+<sub><a href="docs/media/glide-launch.mp4">▶ Watch the launch video (73 seconds)</a></sub>
 
 </div>
+
+## See how fast it is
+
+Glide on [Human Benchmark](https://humanbenchmark.com), recorded live on a Mac and driven by Claude Code:
+
+<p align="center">
+  <a href="docs/media/glide-benchmark.mp4"><img src="docs/media/glide-benchmark-poster.jpg" width="720" alt="Watch the benchmark video (27 seconds): reaction time 184 ms, Aim Trainer 30 of 30, typing 1246 words a minute, sequence memory level 7"></a>
+  <br>
+  <sub><a href="docs/media/glide-benchmark.mp4">▶ Watch the benchmark video (27 seconds)</a></sub>
+</p>
 
 ## Install
 
@@ -109,6 +121,21 @@ To turn hands-free off, press the stop button on the Listening pill, or say "tha
 
 **Try:** "Search the web for the weather in Springfield" or "Reply to the last email saying I'll join at four".
 
+## Use it from your terminal agent
+
+Claude Code, Codex and other agents that speak MCP can use your Mac through Glide.
+
+1. Turn on **Terminal agent control** in **Settings > Safety**.
+2. Copy the line for your agent from there and run it. For Claude Code:
+
+   ```sh
+   claude mcp add --scope user glide -- /Applications/Glide.app/Contents/MacOS/Glide --mcp
+   ```
+
+3. Ask your agent to do something on screen, and click **Allow** on Glide's card.
+
+You allow it once each time Glide runs. **Stop** makes it ask again. It still asks before it sends, pays or deletes, and it can't click or type in terminals or code editors.
+
 ## Safety
 
 <p align="center">
@@ -166,6 +193,7 @@ Pick the AI in **Settings > AI**: your Claude plan through Claude Code, a Claude
 |---|---|
 | Your request, screen pictures, and the text and controls of the app in front | The AI you picked, while a task runs |
 | Pictures you attach or areas you mark | The same AI |
+| Screen pictures and controls, while a terminal agent you allowed is working | That agent's AI provider |
 | Hands-free phrases, including ones not meant for Glide | The same AI, as text |
 | Push-to-talk audio | Stays on your Mac if macOS can recognise your language there; otherwise Apple |
 | Web searches and page fetches | The web, when **Search the web** is on |
@@ -183,7 +211,7 @@ Password field contents are never listed. History is kept on your Mac in `~/.gli
 | macOS could not verify Glide | **System Settings > Privacy & Security > Open Anyway** |
 | The install stops while downloading | Check your connection and run the line again |
 
-Glide updates itself and only installs releases signed by this project. Still stuck? See [Support](SUPPORT.md), or use **Report a problem** in the menu.
+Glide updates itself and only installs releases signed by this project. Still stuck? See [Support](SUPPORT.md), or use **Help > Report a problem** in the menu.
 
 ## Uninstall
 
