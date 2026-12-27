@@ -360,6 +360,17 @@ ok "the older running copy was quit" "$([ -e "$T/running" ] && echo running || e
 has "says the older copy stays" "An administrator of this Mac can remove it"
 ok "older copy untouched" "$(version_in "$S")" 2.0.9
 rm -f "$T/shim/pgrep" "$T/shim/osascript" "$T/running"; chmod 755 "$S"
+# A terminal agent's proxy has the app's path on its command line, but it is not the app.
+rm -rf "$S/Glide.app" "$U/Glide.app"; place "$S" 2.0.9
+printf '#!/bin/sh\nwhile :; do sleep 1; done\n' >"$S/Glide.app/Contents/MacOS/Glide"; chmod +x "$S/Glide.app/Contents/MacOS/Glide"
+"$S/Glide.app/Contents/MacOS/Glide" --mcp & proxy=$!
+printf '#!/bin/sh\nexit 0\n' >"$T/shim/osascript"; chmod +x "$T/shim/osascript"
+oldpath=$PATH; PATH=$T/shim:$PATH
+run --no-launch
+PATH=$oldpath
+ok "installs while an agent's proxy runs" "$(version_in "$S")" 2.0.10
+ok "the proxy is left running" "$(kill -0 "$proxy" 2>/dev/null && echo running)" running
+kill "$proxy" 2>/dev/null; rm -f "$T/shim/osascript"
 rm -rf "$S/Glide.app" "$U/Glide.app"; place "$S" 2.0.10
 rm -rf "$S/Glide.app/Contents/Info.plist"
 run --no-launch

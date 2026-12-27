@@ -169,7 +169,8 @@ installed_version() {
   defaults read "$1/Contents/Info.plist" CFBundleShortVersionString 2>/dev/null || true
 }
 
-is_running() { pgrep -f "$1/Contents/MacOS/Glide" >/dev/null 2>&1; }
+# A terminal agent's `Glide --mcp` is not the app: it keeps running through an install.
+is_running() { pgrep -f "$1/Contents/MacOS/Glide(\$| -[^-])" >/dev/null 2>&1; }
 
 # Fills $apps and $app with the folder that holds, or should hold, Glide.app; $other is a second copy, if any.
 pick_folder() {
@@ -786,7 +787,7 @@ EOF
 
   was_running=0
   # The new copy quits straight away while another one runs. Another user's Glide does not matter.
-  if [ -n "$other" ] && pgrep -U "$(id -u)" -f "$other/Contents/MacOS/Glide" >/dev/null 2>&1; then quit_app "$other"; fi
+  if [ -n "$other" ] && pgrep -U "$(id -u)" -f "$other/Contents/MacOS/Glide(\$| -[^-])" >/dev/null 2>&1; then quit_app "$other"; fi
   other_ran=$was_running
   if [ -e "$app" ]; then quit_app "$app"; keep_previous; fi
   [ "$other_ran" = 0 ] || was_running=1
