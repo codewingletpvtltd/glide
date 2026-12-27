@@ -124,7 +124,7 @@ struct MenuPanel: View {
                 .background(card)
             }
 
-            if let row = Self.updateRow(updateState?() ?? updater.state) {
+            if let row = Self.updateRow(updateState?() ?? updater.state, asked: updater.asked) {
                 updateCard(row)
             }
 
@@ -389,16 +389,26 @@ struct MenuPanel: View {
         unrestricted ? unrestrictedNote : ultraFree ? ultraNote : nil
     }
 
-    /// The menu's update row: only when a new version waits; nothing otherwise.
-    static func updateRow(_ state: Updater.State) -> (title: String, detail: String)? {
+    struct UpdateRow {
+        enum Action: Equatable { case install, settings, busy }
+        let title: String, detail: String, action: Action
+    }
+
+    /// The menu's update row: from the download to the restart. A check or a failure shows only when the user `asked`.
+    static func updateRow(_ state: Updater.State, asked: Bool = false) -> UpdateRow? {
         switch state {
-        case let .ready(version): return ("Update \(version) is ready", "Installs when you are idle")
-        case let .confirm(version): return ("Update \(version) is ready", "Install it in Settings")
+        case .checking where asked: return UpdateRow(title: "Looking for an update", detail: "This takes a moment", action: .busy)
+        case let .downloading(version, percent):
+            return UpdateRow(title: "Downloading \(version)", detail: "\(percent)% downloaded", action: .busy)
+        case let .installing(version): return UpdateRow(title: "Installing \(version)", detail: "Glide reopens by itself", action: .busy)
+        case let .ready(version): return UpdateRow(title: "Update \(version) is ready", detail: "Installs when Glide is free", action: .install)
+        case let .confirm(version): return UpdateRow(title: "Update \(version) is ready", detail: "Install it in Settings", action: .settings)
+        case .failed where asked: return UpdateRow(title: "Update didn't finish", detail: "See why in Settings", action: .settings)
         default: return nil
         }
     }
 
-    private func updateCard(_ row: (title: String, detail: String)) -> some View {
+    private func updateCard(_ row: UpdateRow) -> some View {
         HStack(spacing: DS.Space.s) {
             Image(systemName: "arrow.down.circle").foregroundStyle(theme.ink).frame(width: 18)
             VStack(alignment: .leading, spacing: 1) {
@@ -407,7 +417,12 @@ struct MenuPanel: View {
             }
             .lineLimit(1)
             Spacer()
-            Button("Settings", action: model.openSettings).buttonStyle(.glideSecondary).controlSize(.small).accessibilityLabel("Open Settings")
+            switch row.action {
+            case .busy: ProgressView().controlSize(.small).accessibilityLabel("Working")
+            case .install: Button("Install") { updater.check() }.buttonStyle(.glideSecondary).controlSize(.small)
+            case .settings:
+                Button("Settings", action: model.openSettings).buttonStyle(.glideSecondary).controlSize(.small).accessibilityLabel("Open Settings")
+            }
         }
         .padding(.horizontal, DS.Space.m)
         .frame(height: 46)

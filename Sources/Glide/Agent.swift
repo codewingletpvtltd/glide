@@ -1576,6 +1576,7 @@ final class Agent {
             case "window": return "Arranging the window"
             case "menu": return "Choosing a menu command"
             case "select": return "Selecting text"
+            case "watch", "click_when": return "Watching the screen"
             default: return "Clicking"
             }
         case "mcp__glide__handoff": return "Waiting for you"

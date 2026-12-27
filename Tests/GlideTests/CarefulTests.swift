@@ -124,4 +124,108 @@ struct CarefulTests {
         watch = RepeatWatch()
         #expect((0..<5).allSatisfy { _ in watch.note("", still: true) == nil })
     }
+
+    @Test func spotsFindsOneAndTwoBlobsAndIgnoresACaret() async throws {
+        let region = CGRect(x: 0, y: 0, width: 320, height: 200)
+        desktop.boxes = []
+        let blank = try Raster(jpeg: try await desktop.frame())
+
+        desktop.boxes = [CGRect(x: 40, y: 60, width: 32, height: 32)]
+        let one = try Raster(jpeg: try await desktop.frame())
+        let oneSpots = one.spots(changedFrom: blank, in: region)
+        try #require(oneSpots.count == 1)
+        #expect(abs(oneSpots[0].center.x - 56) <= 8 && abs(oneSpots[0].center.y - 76) <= 8)
+        #expect(oneSpots[0].bounds.width >= 6 && oneSpots[0].bounds.height >= 6)
+        #expect(oneSpots[0].size >= 8)
+        #expect(oneSpots[0].meanGrey < 128)
+
+        desktop.boxes = [CGRect(x: 40, y: 60, width: 32, height: 32), CGRect(x: 200, y: 120, width: 32, height: 32)]
+        let two = try Raster(jpeg: try await desktop.frame())
+        let twoSpots = two.spots(changedFrom: blank, in: region)
+        #expect(twoSpots.count == 2)
+        #expect(twoSpots.contains { abs($0.center.x - 56) <= 8 && abs($0.center.y - 76) <= 8 })
+        #expect(twoSpots.contains { abs($0.center.x - 216) <= 8 && abs($0.center.y - 136) <= 8 })
+
+        desktop.boxes = [CGRect(x: 104, y: 104, width: 2, height: 16)]
+        let caret = try Raster(jpeg: try await desktop.frame())
+        #expect(caret.spots(changedFrom: blank, in: region).isEmpty)
+    }
+
+    @Test func spotsHandlesOutOfBoundsRegionsAndSizeMismatch() async throws {
+        let blank = try Raster(jpeg: try await desktop.frame())
+        desktop.boxes = [CGRect(x: 288, y: 168, width: 32, height: 32)]
+        let corner = try Raster(jpeg: try await desktop.frame())
+
+        let partial = corner.spots(changedFrom: blank, in: CGRect(x: 280, y: 160, width: 100, height: 100))
+        try #require(partial.count == 1)
+        #expect(abs(partial[0].center.x - 304) <= 8 && abs(partial[0].center.y - 184) <= 8)
+
+        #expect(corner.spots(changedFrom: blank, in: CGRect(x: 400, y: 400, width: 50, height: 50)).isEmpty)
+        #expect(corner.spots(changedFrom: blank, in: CGRect(x: -100, y: -100, width: 50, height: 50)).isEmpty)
+        #expect(corner.spots(changedFrom: blank, in: CGRect(x: 0, y: 0, width: 0, height: 50)).isEmpty)
+
+        let small = try Raster(jpeg: try await desktop.frame(), width: 160, height: 100)
+        #expect(corner.spots(changedFrom: small, in: CGRect(x: 0, y: 0, width: 320, height: 200)).isEmpty)
+    }
+
+    @Test func spotsKeepsNearbyBoxesSeparateAtEveryOffset() async throws {
+        let region = CGRect(x: 0, y: 0, width: 320, height: 200)
+        desktop.boxes = []
+        let blank = try Raster(jpeg: try await desktop.frame())
+        for offset in 0...7 {
+            let x = CGFloat(offset)
+            desktop.boxes = [CGRect(x: x, y: 60, width: 32, height: 32), CGRect(x: x + 39, y: 60, width: 32, height: 32)]
+            let frame = try Raster(jpeg: try await desktop.frame())
+            let found = frame.spots(changedFrom: blank, in: region).sorted { $0.center.x < $1.center.x }
+            try #require(found.count == 2)
+            #expect(abs(found[0].center.x - (x + 16)) <= 4 && abs(found[1].center.x - (x + 55)) <= 4)
+            #expect(!found[0].bounds.intersects(found[1].bounds))
+        }
+    }
+
+    @Test func spotsKeepsBoxesTwelvePixelsApartSeparate() async throws {
+        let region = CGRect(x: 0, y: 0, width: 320, height: 200)
+        desktop.boxes = []
+        let blank = try Raster(jpeg: try await desktop.frame())
+        for offset in 0...7 {
+            let x = CGFloat(offset)
+            desktop.boxes = [CGRect(x: x, y: 60, width: 32, height: 32), CGRect(x: x + 44, y: 60, width: 32, height: 32)]
+            let frame = try Raster(jpeg: try await desktop.frame())
+            let found = frame.spots(changedFrom: blank, in: region).sorted { $0.center.x < $1.center.x }
+            try #require(found.count == 2)
+            #expect(abs(found[0].center.x - (x + 16)) <= 4 && abs(found[1].center.x - (x + 60)) <= 4)
+            #expect(!found[0].bounds.intersects(found[1].bounds))
+        }
+    }
+
+    @Test func spotsUsesThresholdThirtyByDefaultAndSupportsFourteen() async throws {
+        let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let faint = try #require(CIColor(red: 0.92, green: 0.92, blue: 0.92, colorSpace: srgb))
+        let size = CGRect(x: 0, y: 0, width: 320, height: 200)
+        let box = CGRect(x: 40, y: 104, width: 32, height: 32)
+        let blank = try Raster(jpeg: try jpeg(CIImage(color: .white).cropped(to: size)))
+        let image = CIImage(color: faint).cropped(to: box).composited(over: CIImage(color: .white).cropped(to: size))
+        let subtle = try Raster(jpeg: try jpeg(image))
+        #expect(subtle.spots(changedFrom: blank, in: size).isEmpty)
+        let found = subtle.spots(changedFrom: blank, in: size, threshold: Raster.stillThreshold)
+        #expect(found.count == 1)
+    }
+
+    @Test func foregroundScoreWeighsContrastAndPixelCount() async throws {
+        let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let grey = try #require(CIColor(red: 0.5, green: 0.5, blue: 0.5, colorSpace: srgb))
+        let size = CGRect(x: 0, y: 0, width: 320, height: 200)
+        let blank = try Raster(jpeg: try jpeg(CIImage(color: .white).cropped(to: size)))
+        let smallBox = CGRect(x: 40, y: 120, width: 12, height: 12)
+        let largeBox = CGRect(x: 160, y: 60, width: 80, height: 80)
+        let image = CIImage(color: .black).cropped(to: smallBox)
+            .composited(over: CIImage(color: grey).cropped(to: largeBox))
+            .composited(over: CIImage(color: .white).cropped(to: size))
+        let frame = try Raster(jpeg: try jpeg(image))
+        let spots = frame.spots(changedFrom: blank, in: size).sorted { $0.center.x < $1.center.x }
+        try #require(spots.count == 2)
+        let common = try #require(blank.dominantGrey(in: size))
+        #expect(frame.foregroundScore(of: spots[1], common: common) > frame.foregroundScore(of: spots[0], common: common))
+        #expect(blank.foregroundScore(of: spots[1], common: common) == 0)
+    }
 }

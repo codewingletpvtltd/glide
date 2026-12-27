@@ -4,8 +4,12 @@ import SwiftUI
 // A write to a claude process that just exited must fail, not kill Glide.
 signal(SIGPIPE, SIG_IGN)
 
-let app = NSApplication.shared
 let arguments = CommandLine.arguments
+if arguments.dropFirst().contains("--mcp") {
+    exit(OutsideProxy.run(arguments: arguments))
+}
+
+let app = NSApplication.shared
 
 if let i = arguments.firstIndex(of: "--shot") {
     guard i + 1 < arguments.count else {
@@ -242,6 +246,7 @@ if let i = arguments.firstIndex(of: "--shot") {
             ("pill-working-longest", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .working; m.text = "3 of 8: Searching HR heads in Springfield for the new list"; m.running = true; return PillView(model: m) }())),
             ("menu-ultra", NSSize(width: 320, height: 428), AnyView(MenuPanel(model: MenuModel(), missing: { [] }, setupLeft: { nil }, ultraFree: { true }))),
             ("menu-update-ready", NSSize(width: 320, height: 478), AnyView(MenuPanel(model: MenuModel(), missing: { [] }, setupLeft: { nil }, updateState: { .ready("0.9.1") }, ultraFree: { true }))),
+            ("menu-update-downloading", NSSize(width: 320, height: 478), AnyView(MenuPanel(model: MenuModel(), missing: { [] }, setupLeft: { nil }, updateState: { .downloading("0.9.1", 40) }, ultraFree: { true }))),
             ("pill-resting-handsfree", PillModel.restingSize, AnyView({ () -> PillView in let m = PillModel(); m.mode = .resting; m.handsFree = true; m.running = true; return PillView(model: m) }())),
             ("pill-resting-off", PillModel.restingSize, AnyView({ () -> PillView in let m = PillModel(); m.mode = .resting; m.offCapsule = true; return PillView(model: m) }())),
             ("pill-dictating", NSSize(width: 92, height: 34), AnyView({ () -> PillView in let m = PillModel(); m.mode = .dictating; m.text = ""; m.busy = false; m.running = true; return PillView(model: m) }())),

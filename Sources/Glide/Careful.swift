@@ -40,8 +40,22 @@ final class ActionLog {
     }
 }
 
+/// A connected blob of changed cells inside a region.
+struct Spot: Equatable {
+    let center: CGPoint
+    let bounds: CGRect
+    let size: Int
+    let meanGrey: Double
+    let cells: [CGRect]
+}
+
 /// A frame reduced to brightness values, for asking "did anything change?" and "where is the nearest edge?".
 struct Raster {
+    static let stillThreshold = 14
+    static let changeThreshold = 30
+    static let spotCell = 4
+    static let minSpotCells = 8
+    static let minSpotPixels = spotCell * spotCell * minSpotCells
     let width: Int
     let height: Int
     let pixels: [UInt8]
@@ -94,6 +108,174 @@ struct Raster {
             for x in xs where abs(Int(pixels[y * width + x]) - Int(other.pixels[y * width + x])) > 14 { changed += 1 }
         }
         return Double(changed) / Double(xs.count * ys.count)
+    }
+
+    /// Connected blobs of changed 4 px cells inside `rect`, in raster pixels. Blobs smaller than 8 cells are ignored.
+    func spots(changedFrom other: Raster, in rect: CGRect, threshold: Int = Raster.changeThreshold) -> [Spot] {
+        spotsAndChanged(from: other, in: rect, threshold: threshold).spots
+    }
+
+    /// Like `spots`, and also reports whether any cell changed even when no blob met the minimum size.
+    func spotsAndChanged(from other: Raster, in rect: CGRect, threshold: Int = Raster.changeThreshold) -> (spots: [Spot], sawChanged: Bool) {
+        guard width == other.width, height == other.height, width > 0, height > 0,
+              rect.minX.isFinite, rect.minY.isFinite, rect.width.isFinite, rect.height.isFinite,
+              rect.width > 0, rect.height > 0
+        else { return ([], false) }
+        let cell = Self.spotCell
+        let clipped = rect.intersection(CGRect(x: 0, y: 0, width: width, height: height))
+        guard !clipped.isNull, !clipped.isEmpty else { return ([], false) }
+        let minX = max(0, Int(clipped.minX.rounded(.down)))
+        let minY = max(0, Int(clipped.minY.rounded(.down)))
+        let maxX = min(width, Int(clipped.maxX.rounded(.up)))
+        let maxY = min(height, Int(clipped.maxY.rounded(.up)))
+        let cols = (maxX - minX + cell - 1) / cell
+        let rows = (maxY - minY + cell - 1) / cell
+        guard cols > 0, rows > 0 else { return ([], false) }
+
+        var changed = [Bool](repeating: false, count: rows * cols)
+        var cellGrey = [Double](repeating: 0, count: rows * cols)
+        var sawChanged = false
+        for row in 0..<rows {
+            let y0 = minY + row * cell
+            let y1 = min(y0 + cell, maxY)
+            for col in 0..<cols {
+                let x0 = minX + col * cell
+                let x1 = min(x0 + cell, maxX)
+                var diff = 0, total = 0, sum = 0
+                for y in y0..<y1 {
+                    let base = y * width
+                    for x in x0..<x1 {
+                        let idx = base + x
+                        let p = Int(pixels[idx])
+                        total += 1
+                        sum += p
+                        if abs(p - Int(other.pixels[idx])) > threshold { diff += 1 }
+                    }
+                }
+                guard total > 0 else { continue }
+                let id = row * cols + col
+                cellGrey[id] = Double(sum) / Double(total)
+                if diff > 0 { sawChanged = true }
+                if diff * 2 >= total { changed[id] = true }
+            }
+        }
+
+        var seen = [Bool](repeating: false, count: rows * cols)
+        var found: [Spot] = []
+        for start in 0..<(rows * cols) where changed[start] && !seen[start] {
+            var stack = [start]
+            seen[start] = true
+            var count = 0
+            var sumX = 0.0, sumY = 0.0, sumGrey = 0.0
+            var minBX = maxX, minBY = maxY, maxBX = minX, maxBY = minY
+            var cells: [CGRect] = []
+            while let current = stack.popLast() {
+                let r = current / cols, c = current % cols
+                count += 1
+                let x0 = minX + c * cell, x1 = min(x0 + cell, maxX)
+                let y0 = minY + r * cell, y1 = min(y0 + cell, maxY)
+                cells.append(CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0))
+                sumX += Double(x0 + x1) * 0.5
+                sumY += Double(y0 + y1) * 0.5
+                sumGrey += cellGrey[current]
+                minBX = min(minBX, x0)
+                minBY = min(minBY, y0)
+                maxBX = max(maxBX, x1)
+                maxBY = max(maxBY, y1)
+                for (nr, nc) in [(r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)] where nr >= 0 && nr < rows && nc >= 0 && nc < cols {
+                    let next = nr * cols + nc
+                    if changed[next] && !seen[next] {
+                        seen[next] = true
+                        stack.append(next)
+                    }
+                }
+            }
+            guard count >= Self.minSpotCells else { continue }
+            let bounds = CGRect(x: minBX, y: minBY, width: maxBX - minBX, height: maxBY - minBY)
+            found.append(Spot(center: CGPoint(x: sumX / Double(count), y: sumY / Double(count)),
+                              bounds: bounds,
+                              size: count,
+                              meanGrey: sumGrey / Double(count),
+                              cells: cells))
+        }
+        return (found, sawChanged)
+    }
+
+    /// Contrast from `common` summed over pixels in `spot`'s cells that differ from `common` by more than 14 levels.
+    func foregroundScore(of spot: Spot, common: Double) -> Double {
+        guard width > 0, height > 0 else { return 0 }
+        let areas = spot.cells.isEmpty ? [spot.bounds] : spot.cells
+        var total = 0.0
+        for area in areas {
+            let clipped = area.intersection(CGRect(x: 0, y: 0, width: width, height: height))
+            guard !clipped.isNull, !clipped.isEmpty else { continue }
+            let minX = max(0, Int(clipped.minX.rounded(.down)))
+            let minY = max(0, Int(clipped.minY.rounded(.down)))
+            let maxX = min(width, Int(clipped.maxX.rounded(.up)))
+            let maxY = min(height, Int(clipped.maxY.rounded(.up)))
+            for y in minY..<maxY {
+                let base = y * width
+                for x in minX..<maxX {
+                    let diff = abs(Double(pixels[base + x]) - common)
+                    if diff > Double(Self.stillThreshold) { total += diff }
+                }
+            }
+        }
+        return total
+    }
+
+    /// `spot` cut down to the cells that hold something now. A thing that moved to beside itself changes as one blob,
+    /// and the middle of that blob is between where it was and where it is. Nil when too little is left.
+    func foreground(of spot: Spot, common: Double) -> Spot? {
+        var cells: [CGRect] = []
+        var sumGrey = 0.0, sumX = 0.0, sumY = 0.0
+        var bounds = CGRect.null
+        for cell in spot.cells {
+            let clipped = cell.intersection(CGRect(x: 0, y: 0, width: width, height: height))
+            guard !clipped.isNull, !clipped.isEmpty else { continue }
+            var sum = 0
+            for y in Int(clipped.minY)..<Int(clipped.maxY) {
+                for x in Int(clipped.minX)..<Int(clipped.maxX) { sum += Int(pixels[y * width + x]) }
+            }
+            let grey = Double(sum) / Double(clipped.width * clipped.height)
+            guard abs(grey - common) > Double(Self.stillThreshold) else { continue }
+            cells.append(cell)
+            sumGrey += grey
+            sumX += cell.midX
+            sumY += cell.midY
+            bounds = bounds.union(cell)
+        }
+        guard cells.count >= Self.minSpotCells else { return nil }
+        let count = Double(cells.count)
+        return Spot(center: CGPoint(x: sumX / count, y: sumY / count), bounds: bounds,
+                    size: cells.count, meanGrey: sumGrey / count, cells: cells)
+    }
+
+    /// The most common grey level inside `rect` (16-level bins to absorb JPEG noise), or nil if outside the image.
+    func dominantGrey(in rect: CGRect) -> Double? {
+        guard width > 0, height > 0,
+              rect.minX.isFinite, rect.minY.isFinite, rect.width.isFinite, rect.height.isFinite,
+              rect.width > 0, rect.height > 0
+        else { return nil }
+        let clipped = rect.intersection(CGRect(x: 0, y: 0, width: width, height: height))
+        guard !clipped.isNull, !clipped.isEmpty else { return nil }
+        let minX = max(0, Int(clipped.minX.rounded(.down)))
+        let minY = max(0, Int(clipped.minY.rounded(.down)))
+        let maxX = min(width, Int(clipped.maxX.rounded(.up)))
+        let maxY = min(height, Int(clipped.maxY.rounded(.up)))
+        var counts = [Int](repeating: 0, count: 16)
+        var sums = [Int](repeating: 0, count: 16)
+        for y in minY..<maxY {
+            let base = y * width
+            for x in minX..<maxX {
+                let p = Int(pixels[base + x])
+                let bin = p >> 4
+                counts[bin] += 1
+                sums[bin] += p
+            }
+        }
+        guard let best = counts.indices.max(by: { counts[$0] < counts[$1] }), counts[best] > 0 else { return nil }
+        return Double(sums[best]) / Double(counts[best])
     }
 
     /// Offsets (from the top or left) of the strongest lines crossing this image, strongest first.
@@ -150,6 +332,7 @@ final class CarefulDesktop: Desktop {
     func elements() async -> ElementTable? { await base.elements() }
     func blocker(of id: Int, listed: UIElement) async -> String? { await base.blocker(of: id, listed: listed) }
     func frameBounds() -> CGRect? { base.frameBounds() }
+    func captureGeneration() -> Int { base.captureGeneration() }
     func refusal(for action: Action) async -> String? { await base.refusal(for: action) }
     func focusLanded(x: Double, y: Double) async -> Bool { await base.focusLanded(x: x, y: y) }
     func fieldValue(of id: Int) async -> String? { await base.fieldValue(of: id) }
@@ -188,14 +371,20 @@ final class CarefulDesktop: Desktop {
             if let f = lock.withLock({ failing }), f.action == exact, f.times >= 2, Date().timeIntervalSince(f.at) < 60 {
                 throw GlideError("This exact step has already failed twice in a row, so it was not tried again. Get there a different way, or tell the user what is blocking you.")
             }
-            let (before, times) = try await repeats(of: action)
+            let skipRepeats: Bool
+            if case .click = action { skipRepeats = ActionOption.allowRepeat } else { skipRepeats = false }
+            let (before, times) = skipRepeats ? (nil, 0) : try await repeats(of: action)
             let note = try await run(action)
             lock.withLock {
                 failing = nil
-                switch action {
-                case .wait, .move: break
-                case .click, .type: repeated = (action, before, times + 1, Date())
-                default: repeated = nil
+                if !skipRepeats {
+                    switch action {
+                    case .wait, .move: break
+                    case .click, .type: repeated = (action, before, times + 1, Date())
+                    default: repeated = nil
+                    }
+                } else {
+                    repeated = nil
                 }
             }
             Routines.shared.performed(action, ok: true)

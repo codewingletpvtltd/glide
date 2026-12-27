@@ -98,14 +98,20 @@ final class Tools {
     private var repeats = RepeatWatch()
     private let elementControl: () -> Bool
     private let watchClick: (CGRect) async -> ClickWatch.End
+    private let windowOwner: (CGPoint) -> pid_t?
+    private let pauseBeforeStep: (() async throws -> Void)?
 
     private static let clickWait = 45.0
     private static let handOverWait = 300.0
 
     init(desktop: Desktop, presenter: Presenter, playbook: Playbook = Playbook(), gate: SafetyGate = SafetyGate(), patience: Patience = Patience(), hold: Hold = Hold(), planner: Planner = Planner(), liveSystem: Bool = false,
          elementControl: @escaping () -> Bool = { Prefs.elementControl }, tasks: SavedTasks = .shared,
-         watchClick: @escaping (CGRect) async -> ClickWatch.End = { await ClickWatch().wait(for: $0, seconds: Tools.clickWait) }) {
+         watchClick: @escaping (CGRect) async -> ClickWatch.End = { await ClickWatch().wait(for: $0, seconds: Tools.clickWait) },
+         windowOwner: @escaping (CGPoint) -> pid_t? = { AXAccess.topOwner(at: $0) },
+         pauseBeforeStep: (() async throws -> Void)? = nil) {
         self.watchClick = watchClick
+        self.windowOwner = windowOwner
+        self.pauseBeforeStep = pauseBeforeStep
         self.tasks = tasks
         self.elementControl = elementControl
         self.hold = hold
@@ -129,10 +135,13 @@ final class Tools {
 
     /// No step runs, the time does not count, and the user's own clicks do not stop the task while `body` waits for them.
     private func waitingForUser<T>(_ body: () async -> T) async -> T {
+        let paused = Self.currentBudget
         lock.withLock { confirming = true }
+        paused?.pause()
         patience.pause()
         defer {
             lock.withLock { confirming = false }
+            paused?.resume()
             patience.resume()
         }
         return await gate.asking(body)
@@ -179,13 +188,22 @@ final class Tools {
                 (always use this to change a window's state, never shortcuts or title-bar buttons; it handles full screen, \
                 checks the result and retries; windowed = leave full screen, restored = bring back a minimised window), \
                 {"do":"window","to":"display","display":2,"app":"optional"} (moves the window to that display). \
+                {"do":"watch","x":,"y":,"width":,"height":,"start_x":,"start_y":,"seconds":10} waits for 0.3 s of stillness (or, with start_x,start_y, clicks that \
+                point with the baseline taken just before that click: use it when what you must see shows at once), then records where inside that region \
+                spots change, in order, until quiet for 1.5 s or seconds (1-60, use 60 for a sequence that grows), and returns the first settled cropped picture of the first change; \
+                use watch when something flashes or plays out and you must repeat or remember it \
+                (start it with start_x,start_y, or put the step that starts it just before watch in the same act call), and keep the region away from banners, timers and advertisements. \
+                {"do":"click_when","x":,"y":,"width":,"height":,"at_x":,"at_y":,"start_x":,"start_y":,"times":1,"seconds":10} waits for the region to be still, \
+                then clicks the newly appeared spot (or at_x,at_y if given) on each change, up to times (1-50), waiting up to seconds (1-15) each time; \
+                optional start_x,start_y clicks that point first with the baseline taken just before that click (for a target already on screen); \
+                use click_when when you must react the moment something appears or changes, and for a repeated react-to-signal task use times 1 per act step. \
                 x and y are pixels in the latest full frame. For a small target, zoom first and add "in_zoom":true to a click, move, drag \
                 or scroll: its x and y are then pixels of the zoomed picture. To resize anything, drag its border: aim at the border, \
                 the exact edge is found for you and the drag is checked. Then measure the result in the returned frame and, \
                 if it is off, drag the border again from where it is now by the remaining amount. \
                 In type, a newline is inserted as Shift+Return; use a key action to press a bare return. \
                 To move between fields use separate type and key tab steps. Text over 30 characters, \
-                or with accents or emoji, is pasted; only if the frame shows the page ignored that, or it tests typing, add "as":"keys" \
+                or with accents or emoji, is pasted; only if the frame shows the page ignored pasted text, or it tests typing, add "as":"keys" \
                 to the type action to send every character as a key press.
                 """ + (Prefs.elementControl ? elementHelp : ""),
             "inputSchema": object([
@@ -357,14 +375,29 @@ final class Tools {
         return CGSize(width: w, height: h)
     }
 
+    private static func crop(_ jpegData: Data, to region: CGRect) -> Data? {
+        guard region.minX.isFinite, region.minY.isFinite, region.width.isFinite, region.height.isFinite,
+              region.width > 0, region.height > 0,
+              let source = CGImageSourceCreateWithData(jpegData as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else { return nil }
+        let rect = region.integral.intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        guard !rect.isNull, !rect.isEmpty, let cropped = image.cropping(to: rect) else { return nil }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, cropped, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
+    }
+
     /// Gemini gives positions on a 0-1000 scale of the frame; Glide's actions take frame pixels. `zoom`: the size of
     /// the zoomed picture, which positions marked `in_zoom` are on instead.
     static func scaled(_ args: [String: Any], to frame: CGSize, zoom: CGSize? = nil) -> [String: Any] {
         func scale(_ d: [String: Any]) -> [String: Any] {
             var d = d
             let size = d["in_zoom"] as? Bool == true ? zoom ?? frame : frame
-            for (key, edge) in [("x", size.width), ("to_x", size.width), ("width", size.width),
-                                ("y", size.height), ("to_y", size.height), ("height", size.height)] {
+            for (key, edge) in [("x", size.width), ("to_x", size.width), ("width", size.width), ("at_x", size.width), ("start_x", size.width),
+                                ("y", size.height), ("to_y", size.height), ("height", size.height), ("at_y", size.height), ("start_y", size.height)] {
                 if let v = (d[key] as? NSNumber)?.doubleValue { d[key] = (v * edge / 1000).rounded() }
             }
             return d
@@ -395,7 +428,31 @@ final class Tools {
 
     /// A position off the picture is a mistake; moved to the nearest edge it would click the menu bar or the Dock.
     static func requireInside(_ a: [String: Any], frame: CGSize) throws {
-        guard let verb = a["do"] as? String, pointed.contains(verb) else { return }
+        guard let verb = a["do"] as? String else { return }
+        if verb == "watch" || verb == "click_when" {
+            let x = (a["x"] as? NSNumber)?.doubleValue
+            let y = (a["y"] as? NSNumber)?.doubleValue
+            let w = (a["width"] as? NSNumber)?.doubleValue
+            let h = (a["height"] as? NSNumber)?.doubleValue
+            if let x, x < -4 || x > frame.width + 4 {
+                throw GlideError("'x' is outside the frame, which is \(Int(frame.width))x\(Int(frame.height)) pixels")
+            }
+            if let y, y < -4 || y > frame.height + 4 {
+                throw GlideError("'y' is outside the frame, which is \(Int(frame.width))x\(Int(frame.height)) pixels")
+            }
+            if let x, let w, x + w > frame.width + 4 {
+                throw GlideError("'width' extends outside the frame, which is \(Int(frame.width))x\(Int(frame.height)) pixels")
+            }
+            if let y, let h, y + h > frame.height + 4 {
+                throw GlideError("'height' extends outside the frame, which is \(Int(frame.width))x\(Int(frame.height)) pixels")
+            }
+            for (key, edge) in [("at_x", frame.width), ("at_y", frame.height), ("start_x", frame.width), ("start_y", frame.height)] {
+                guard let v = (a[key] as? NSNumber)?.doubleValue, v < -4 || v > edge + 4 else { continue }
+                throw GlideError("'\(key)' is outside the frame, which is \(Int(frame.width))x\(Int(frame.height)) pixels")
+            }
+            return
+        }
+        guard pointed.contains(verb) else { return }
         for (key, edge) in [("x", frame.width), ("to_x", frame.width), ("y", frame.height), ("to_y", frame.height)] {
             guard let v = (a[key] as? NSNumber)?.doubleValue, v < -4 || v > edge + 4 else { continue }
             throw GlideError("'\(key)' is outside the frame, which is \(Int(frame.width))x\(Int(frame.height)) pixels")
@@ -486,6 +543,38 @@ final class Tools {
                 }
                 let expect = elements ? try Self.expectation(a["expect"]) : nil
                 let verb = try str("do", in: a)
+                if verb == "watch" || verb == "click_when" {
+                    let x = try num("x", in: a), y = try num("y", in: a)
+                    let width = try num("width", in: a), height = try num("height", in: a)
+                    guard width > 0, height > 0 else { throw GlideError("'width' and 'height' must be positive") }
+                    let region = CGRect(x: x, y: y, width: width, height: height)
+                    if let why = Self.minRegionError(for: region) { throw GlideError(why) }
+                    if let frameSize {
+                        let clipped = region.intersection(CGRect(origin: .zero, size: frameSize))
+                        if clipped.isNull || clipped.isEmpty {
+                            throw GlideError("the region is outside the frame, which is \(Int(frameSize.width))x\(Int(frameSize.height)) pixels")
+                        }
+                        if let why = Self.minRegionError(for: clipped) { throw GlideError(why) }
+                    }
+                    let seconds = min(max(a["seconds"] == nil ? 10 : try num("seconds", in: a), 1), verb == "watch" ? 60 : 15)
+                    let start: CGPoint?
+                    if a["start_x"] != nil || a["start_y"] != nil {
+                        guard a["start_x"] != nil, a["start_y"] != nil else { throw GlideError("'start_x' and 'start_y' must be given together") }
+                        start = CGPoint(x: try num("start_x", in: a), y: try num("start_y", in: a))
+                    } else {
+                        start = nil
+                    }
+                    if verb == "watch" { return Step(move: .watch(region, start: start, seconds: seconds), expect: expect) }
+                    let at: CGPoint?
+                    if a["at_x"] != nil || a["at_y"] != nil {
+                        guard a["at_x"] != nil, a["at_y"] != nil else { throw GlideError("'at_x' and 'at_y' must be given together") }
+                        at = CGPoint(x: try num("at_x", in: a), y: try num("at_y", in: a))
+                    } else {
+                        at = nil
+                    }
+                    let times = min(max(a["times"] == nil ? 1 : Int(try num("times", in: a)), 1), 50)
+                    return Step(move: .clickWhen(region, at: at, start: start, times: times, seconds: seconds), expect: expect)
+                }
                 if elements, verb == "menu" { return Step(move: .menu(try MenuPath.parse(try str("path", in: a))), expect: expect) }
                 if elements, verb == "wait", let until = try Self.expectation(a["until"], named: "until") {
                     return Step(move: .until(until, seconds: min(max(a["timeout"] == nil ? 10 : try num("timeout", in: a), 0), 15)), expect: expect)
@@ -514,15 +603,19 @@ final class Tools {
             }
             var failure: String?
             var notes: [String] = []
+            var watchImages: [Data] = []
+            let budget = WatchBudget()
             do {
                 try await gate.acting {
                     for (i, step) in steps.enumerated() {
+                        if let pauseBeforeStep { try await pauseBeforeStep() }
                         if hold.on { throw GlideError("steps 1-\(i) ran, then the user started using the Mac, so the rest did not run. Call look: it returns when they hand the Mac back.") }
-                        if lock.withLock({ confirming }) { throw GlideError("waiting for the user to answer a confirmation; no actions until then") }
+                        if lock.withLock({ confirming }) { throw GlideError(Self.confirmWaitError) }
                         do {
                             let doubt = ActionOption.Doubt()
-                            let note = try await ActionOption.$doubt.withValue(doubt) { try await carryOut(step, isFirst: i == 0) }
-                            if let note { notes.append("Step \(i + 1): \(note)") }
+                            let outcome = try await ActionOption.$doubt.withValue(doubt) { try await carryOut(step, isFirst: i == 0, budget: budget) }
+                            if let note = outcome.note { notes.append("Step \(i + 1): \(note)") }
+                            if let image = outcome.image { watchImages.append(image) }
                             if doubt.raised {
                                 notes.append("Step \(i + 1): the app did not confirm this press. Check on the screen that it worked before you call it done or press again.")
                             }
@@ -533,7 +626,13 @@ final class Tools {
                             throw GlideError("steps 1-\(i + 1) ran, but after step \(i + 1) \(miss), so the rest did not run.")
                         }
                         if i < steps.count - 1 {
-                            if case .action(.open) = step.move { await desktop.settle() } else { try await Task.sleep(nanoseconds: 120_000_000) }
+                            if case .action(.open) = step.move {
+                                await desktop.settle()
+                            } else if case .watch = steps[i + 1].move {
+                                // Start watching immediately so a brief flash after the trigger step is not missed.
+                            } else {
+                                try await Task.sleep(nanoseconds: 120_000_000)
+                            }
                         }
                     }
                 }
@@ -563,7 +662,7 @@ final class Tools {
                     notes.append("This has been tried \(times) times with no visible effect. Choose another way, or ask the user.")
                 }
             }
-            let extra = notes.isEmpty ? [] : [Self.text(notes.joined(separator: "\n"))]
+            let extra = (notes.isEmpty ? [] : [Self.text(notes.joined(separator: "\n"))]) + watchImages.map(Self.image)
             guard let table else {
                 if let failure { throw GlideError(failure) }
                 aim(at: frame)
@@ -706,27 +805,536 @@ final class Tools {
 
     // MARK: Steps
 
+    private static let watchBudgetLimit: TimeInterval = 120
+    private static let fastPollNanoseconds: UInt64 = 40_000_000
+    private static let slowPollNanoseconds: UInt64 = 80_000_000
+    private static let watchQuietSeconds: TimeInterval = 1.5
+    private static let watchRebaseSeconds: TimeInterval = 1.0
+    private static let watchGoneSeconds: TimeInterval = 0.15
+    private static let watchSettleSeconds: TimeInterval = 0.08
+    private static let watchMaxSettleSeconds: TimeInterval = 0.4
+    private static let watchMaxEvents = 60
+    private static let stillSeconds: TimeInterval = 0.3
+    private static let clickCooldownNanoseconds: UInt64 = 120_000_000
+    private static let clickIgnoreDistance: CGFloat = 8
+    private static let holdWaitError = "the user started using the Mac while Glide waited. Call look: it returns when they hand the Mac back."
+    private static let confirmWaitError = "waiting for the user to answer a confirmation; no actions until then"
+
+    static func pollInterval(lowPower: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled,
+                             thermal: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState) -> UInt64 {
+        lowPower || thermal == .serious || thermal == .critical ? slowPollNanoseconds : fastPollNanoseconds
+    }
+
+    static func minRegionError(for region: CGRect) -> String? {
+        let cell = Double(Raster.spotCell)
+        let minArea = Double(Raster.minSpotPixels)
+        let message = "the region is too small to detect changes (minimum \(Raster.minSpotCells) cells of \(Raster.spotCell)x\(Raster.spotCell) px, at least \(Raster.minSpotPixels) square pixels and \(Raster.spotCell) px per side, e.g. 16x8 or 12x12)"
+        if region.width < cell || region.height < cell || region.width * region.height < minArea {
+            return message
+        }
+        let cols = Int((region.width / cell).rounded(.up))
+        let rows = Int((region.height / cell).rounded(.up))
+        return cols * rows < Raster.minSpotCells ? message : nil
+    }
+
+    private static func globalPoint(for point: CGPoint, on bounds: CGRect?) -> CGPoint? {
+        guard let bounds, !bounds.isEmpty else { return nil }
+        let scale = frameScale(for: bounds.size)
+        guard scale > 0 else { return nil }
+        return CGPoint(x: bounds.minX + point.x / scale, y: bounds.minY + point.y / scale)
+    }
+
+    @TaskLocal private static var currentBudget: WatchBudget?
+
+    private enum Recheck {
+        case stillThere
+        case gone(baseline: Raster?, generation: Int)
+    }
+
+    private struct StepOutcome {
+        var note: String?
+        var image: Data?
+        var recheck: Recheck = .stillThere
+    }
+
+    /// Tracks total time spent inside `watch` and `click_when` steps within one `act` call.
+    private final class WatchBudget: @unchecked Sendable {
+        private let lock = NSLock()
+        private let limit: TimeInterval
+        private var spent: TimeInterval = 0
+        private var activeStart: Date?
+        private var active = false
+        private var pauseDepth = 0
+        private var pauses = 0
+
+        init(limit: TimeInterval = Tools.watchBudgetLimit) { self.limit = limit }
+
+        var confirmCount: Int { lock.withLock { pauses } }
+
+        func check() throws {
+            let total = lock.withLock {
+                spent + (activeStart.map { max(0, Date().timeIntervalSince($0)) } ?? 0)
+            }
+            if total >= limit {
+                throw GlideError("watch and click_when reached the \(Int(limit))-second limit for one act call")
+            }
+        }
+
+        func begin() {
+            lock.withLock {
+                active = true
+                if pauseDepth == 0, activeStart == nil { activeStart = Date() }
+            }
+        }
+
+        func end() {
+            lock.withLock {
+                if let start = activeStart { spent += max(0, Date().timeIntervalSince(start)) }
+                activeStart = nil
+                active = false
+            }
+        }
+
+        func pause() {
+            lock.withLock {
+                if pauseDepth == 0, let start = activeStart {
+                    spent += max(0, Date().timeIntervalSince(start))
+                    activeStart = nil
+                }
+                pauseDepth += 1
+                pauses += 1
+            }
+        }
+
+        func resume() {
+            lock.withLock {
+                guard pauseDepth > 0 else { return }
+                pauseDepth -= 1
+                if pauseDepth == 0, active, activeStart == nil { activeStart = Date() }
+            }
+        }
+    }
+
+    private static func formatEvents(_ events: [CGPoint]) -> String {
+        events.map { "@\(Int($0.x.rounded())),\(Int($0.y.rounded()))" }.joined(separator: "; ")
+    }
+
+    private func checkPoll(display: CGRect?, owner: pid_t? = nil, center: CGPoint? = nil, budget: WatchBudget) throws {
+        try Task.checkCancellation()
+        if hold.on { throw GlideError(Self.holdWaitError) }
+        if lock.withLock({ confirming }) { throw GlideError(Self.confirmWaitError) }
+        try requireSameDisplay(as: display)
+        if let owner, let center, let now = windowOwner(center), now != owner {
+            throw GlideError("another app's window covered the region, so nothing more was done")
+        }
+        try budget.check()
+    }
+
+    private func waitForStillness(in region: CGRect, deadline: Date, limitSeconds: Double,
+                                  display: inout CGRect?, owner: inout pid_t?, center: inout CGPoint?,
+                                  budget: WatchBudget) async throws -> (raster: Raster, generation: Int) {
+        var previous = try Raster(jpeg: try await desktop.capture())
+        var generation = desktop.captureGeneration()
+        let clipped = region.intersection(CGRect(x: 0, y: 0, width: previous.width, height: previous.height))
+        if clipped.isNull || clipped.isEmpty {
+            throw GlideError("the region is outside the frame, which is \(previous.width)x\(previous.height) pixels")
+        }
+        if let why = Self.minRegionError(for: clipped) { throw GlideError(why) }
+        var latest = previous
+        if display == nil { display = desktop.frameBounds() }
+        if center == nil { center = Self.globalPoint(for: CGPoint(x: region.midX, y: region.midY), on: display) }
+        if owner == nil, let center { owner = windowOwner(center) }
+        try requireSameDisplay(as: display)
+        var stillSince = Date()
+        while Date().timeIntervalSince(stillSince) < Self.stillSeconds {
+            if Date() >= deadline {
+                throw GlideError("the region did not stay still within \(Int(limitSeconds)) seconds")
+            }
+            try await Task.sleep(nanoseconds: Self.pollInterval())
+            try checkPoll(display: display, owner: owner, center: center, budget: budget)
+            let now = try Raster(jpeg: try await desktop.capture())
+            let nowGeneration = desktop.captureGeneration()
+            try requireSameDisplay(as: display)
+            latest = now
+            if nowGeneration != generation {
+                generation = nowGeneration
+                stillSince = Date()
+                previous = now
+                continue
+            }
+            if !now.spots(changedFrom: previous, in: region, threshold: Raster.stillThreshold).isEmpty {
+                stillSince = Date()
+                previous = now
+            }
+        }
+        return (latest, generation)
+    }
+
+    /// Takes the resting picture first, so whatever the click brings up counts as a change however fast it shows.
+    private func clickStart(_ start: CGPoint, region: CGRect, isFirst: Bool, budget: WatchBudget, started: inout Bool,
+                            display: inout CGRect?, owner: inout pid_t?, center: inout CGPoint?) async throws -> (raster: Raster, generation: Int) {
+        var resting = try Raster(jpeg: try await desktop.capture())
+        var generation = desktop.captureGeneration()
+        if display == nil { display = desktop.frameBounds() }
+        if center == nil { center = Self.globalPoint(for: CGPoint(x: region.midX, y: region.midY), on: display) }
+        if owner == nil, let center { owner = windowOwner(center) }
+        try requireSameDisplay(as: display)
+        let click = Step(move: .action(.click(x: start.x, y: start.y, button: "left", count: 1, modifiers: [])), expect: nil)
+        let watchedOn = display, watchedOwner = owner, watchedCenter = center
+        let confirmsBefore = budget.confirmCount
+        let asked = Date()
+        try await ActionOption.$allowRepeat.withValue(true) {
+            _ = try await carryOut(click, isFirst: isFirst, budget: budget, watchedOn: watchedOn, fromWatch: true, useListedName: true) {
+                // While a card was open the screen may have changed by itself, which is not the click's doing.
+                if budget.confirmCount > confirmsBefore || Date().timeIntervalSince(asked) > 1 {
+                    try self.checkPoll(display: watchedOn, owner: watchedOwner, center: watchedCenter, budget: budget)
+                    resting = try Raster(jpeg: try await self.desktop.capture())
+                    generation = self.desktop.captureGeneration()
+                    // The capture itself can restart on another display.
+                    try self.checkPoll(display: watchedOn, owner: watchedOwner, center: watchedCenter, budget: budget)
+                }
+                return .stillThere
+            }
+        }
+        started = true
+        try await Task.sleep(nanoseconds: Self.clickCooldownNanoseconds)
+        return (resting, generation)
+    }
+
+    private func watch(region: CGRect, start: CGPoint?, seconds: Double, isFirst: Bool, budget: WatchBudget) async throws -> (note: String, image: Data?) {
+        if start != nil, await gate.isCodeAppInFront() {
+            throw GlideError("Terminal agents cannot click inside apps that run code.")
+        }
+        Routines.shared.spoil()
+        var events: [CGPoint] = []
+        var started = false
+        budget.begin()
+        defer { budget.end() }
+        return try await Self.$currentBudget.withValue(budget) {
+            do {
+                var chosenOn = lock.withLock { aimedBounds }
+                var center = Self.globalPoint(for: CGPoint(x: region.midX, y: region.midY), on: chosenOn)
+                var owner = center.flatMap(windowOwner)
+                try checkPoll(display: chosenOn, owner: owner, center: center, budget: budget)
+                var deadline = Date().addingTimeInterval(seconds)
+                let initial: (raster: Raster, generation: Int)
+                if let start {
+                    initial = try await clickStart(start, region: region, isFirst: isFirst, budget: budget, started: &started,
+                                                   display: &chosenOn, owner: &owner, center: &center)
+                    // The wait for a confirmation is not time spent watching.
+                    deadline = Date().addingTimeInterval(seconds)
+                } else {
+                    initial = try await waitForStillness(in: region, deadline: deadline, limitSeconds: seconds,
+                                                         display: &chosenOn, owner: &owner, center: &center, budget: budget)
+                }
+                var resting = initial.raster
+                var generation = initial.generation
+                var active: [(bounds: CGRect, goneSince: Date?)] = []
+                var lastActivity: Date?
+                var previous = resting
+                var changedHeldSince: Date?
+                var firstChangeAt: Date?
+                var firstChangeStillSince: Date?
+                var firstChangeFrame: (data: Data, raster: Raster)?
+                var firstSettledImage: Data?
+
+                while Date() < deadline, events.count < Self.watchMaxEvents {
+                    try await Task.sleep(nanoseconds: Self.pollInterval())
+                    try checkPoll(display: chosenOn, owner: owner, center: center, budget: budget)
+                    let data = try await desktop.capture()
+                    let now = try Raster(jpeg: data)
+                    let nowGeneration = desktop.captureGeneration()
+                    try checkPoll(display: chosenOn, owner: owner, center: center, budget: budget)
+                    if nowGeneration != generation {
+                        generation = nowGeneration
+                        if firstSettledImage == nil, let changeFrame = firstChangeFrame {
+                            firstSettledImage = changeFrame.data
+                        }
+                        resting = now
+                        active = []
+                        changedHeldSince = nil
+                        previous = now
+                        continue
+                    }
+                    let tick = Date()
+                    let hadEvents = !events.isEmpty
+                    let spots = now.spots(changedFrom: resting, in: region)
+                    var appeared = false
+                    var matched = Set<Int>()
+                    var nextActive: [(bounds: CGRect, goneSince: Date?)] = []
+                    for spot in spots {
+                        // One spot that fades can break into pieces, and each piece is still that spot.
+                        let parts = active.indices.filter { active[$0].bounds.intersects(spot.bounds) }
+                        for index in parts { active[index].bounds = active[index].bounds.union(spot.bounds) }
+                        matched.formUnion(parts)
+                        if parts.isEmpty {
+                            appeared = true
+                            if events.count < Self.watchMaxEvents { events.append(spot.center) }
+                            nextActive.append((spot.bounds, nil))
+                        }
+                    }
+                    var disappeared = false
+                    for (index, entry) in active.enumerated() {
+                        let goneSince = matched.contains(index) ? nil : entry.goneSince ?? tick
+                        if let goneSince, tick.timeIntervalSince(goneSince) >= Self.watchGoneSeconds {
+                            disappeared = true
+                        } else {
+                            nextActive.append((entry.bounds, goneSince))
+                        }
+                    }
+                    active = nextActive
+                    if appeared || disappeared { lastActivity = tick }
+                    if !hadEvents && !events.isEmpty {
+                        firstChangeAt = tick
+                        firstChangeStillSince = tick
+                        firstChangeFrame = (data, now)
+                    } else if firstSettledImage == nil,
+                              let changeFrame = firstChangeFrame,
+                              let changeAt = firstChangeAt,
+                              let stillSince = firstChangeStillSince {
+                        if spots.isEmpty {
+                            // Keep the frame where the change was visible instead of the resting frame after it.
+                            firstSettledImage = changeFrame.data
+                        } else if !now.spots(changedFrom: changeFrame.raster, in: region, threshold: Raster.stillThreshold).isEmpty {
+                            firstChangeFrame = (data, now)
+                            firstChangeStillSince = tick
+                            if tick.timeIntervalSince(changeAt) >= Self.watchMaxSettleSeconds {
+                                firstSettledImage = data
+                            }
+                        } else if tick.timeIntervalSince(stillSince) >= Self.watchSettleSeconds
+                                    || tick.timeIntervalSince(changeAt) >= Self.watchMaxSettleSeconds {
+                            firstSettledImage = data
+                        }
+                    }
+                    if spots.isEmpty {
+                        changedHeldSince = nil
+                        previous = now
+                    } else if let heldSince = changedHeldSince, now.spots(changedFrom: previous, in: region, threshold: Raster.stillThreshold).isEmpty {
+                        // A changed picture that stays still becomes the new baseline so later flashes there are noticed.
+                        if tick.timeIntervalSince(heldSince) >= Self.watchRebaseSeconds {
+                            resting = now
+                            active = []
+                            changedHeldSince = nil
+                            previous = now
+                        }
+                    } else {
+                        changedHeldSince = tick
+                        previous = now
+                    }
+                    if !events.isEmpty, let lastActivity, tick.timeIntervalSince(lastActivity) >= Self.watchQuietSeconds { break }
+                }
+                guard !events.isEmpty else { return ("nothing changed there. Very short flashes can be missed.", nil) }
+                let cut = lastActivity.map { Date().timeIntervalSince($0) < Self.watchQuietSeconds } ?? false
+                let picture = (firstSettledImage ?? firstChangeFrame?.data).flatMap { Self.crop($0, to: region) }
+                return ("changed, in order: \(Self.formatEvents(events))" + (cut ? " (stopped while it was still changing, so later changes are missing)" : ""), picture)
+            } catch let e as CancellationError {
+                throw e
+            } catch {
+                let done = started ? "the start click was done. " : ""
+                guard !events.isEmpty else {
+                    if started { throw GlideError(done + "Then stopped: \(error.localizedDescription)") }
+                    throw error
+                }
+                throw GlideError(done + "changed so far, in order: \(Self.formatEvents(events)). Then stopped: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func clickWhen(region: CGRect, at: CGPoint?, start: CGPoint?, times: Int, seconds: Double, isFirst: Bool, budget: WatchBudget) async throws -> String {
+        if await gate.isCodeAppInFront() {
+            throw GlideError("Terminal agents cannot click inside apps that run code.")
+        }
+        Routines.shared.spoil()
+        var clicked = 0
+        var positions: [CGPoint] = []
+        var started = false
+        budget.begin()
+        defer { budget.end() }
+        return try await Self.$currentBudget.withValue(budget) {
+            do {
+                var chosenOn = lock.withLock { aimedBounds }
+                var center = Self.globalPoint(for: CGPoint(x: region.midX, y: region.midY), on: chosenOn)
+                var owner = center.flatMap(windowOwner)
+                try checkPoll(display: chosenOn, owner: owner, center: center, budget: budget)
+                var baseline: Raster
+                var generation: Int
+                if let start {
+                    let initial = try await clickStart(start, region: region, isFirst: isFirst, budget: budget, started: &started,
+                                                       display: &chosenOn, owner: &owner, center: &center)
+                    baseline = initial.raster
+                    generation = initial.generation
+                } else {
+                    if isFirst, let at {
+                        try await requireSameScreen(under: .click(x: at.x, y: at.y, button: "left", count: 1, modifiers: []))
+                    }
+                    let initial = try await waitForStillness(in: region, deadline: Date().addingTimeInterval(seconds), limitSeconds: seconds,
+                                                             display: &chosenOn, owner: &owner, center: &center, budget: budget)
+                    baseline = initial.raster
+                    generation = initial.generation
+                }
+
+                var ignoreAt: CGPoint?
+                var sawSmallChange = false
+                while clicked < times {
+                    let waitDeadline = Date().addingTimeInterval(seconds)
+                    var nextSpot: (point: CGPoint, bounds: CGRect, frame: Raster)?
+                    while nextSpot == nil {
+                        try checkPoll(display: chosenOn, owner: owner, center: center, budget: budget)
+                        let current = try Raster(jpeg: try await desktop.capture())
+                        let nowGeneration = desktop.captureGeneration()
+                        try checkPoll(display: chosenOn, owner: owner, center: center, budget: budget)
+                        if nowGeneration != generation {
+                            generation = nowGeneration
+                            baseline = current
+                            ignoreAt = nil
+                            if Date() >= waitDeadline {
+                                throw GlideError("timed out after \(Int(seconds)) seconds")
+                            }
+                            try await Task.sleep(nanoseconds: Self.pollInterval())
+                            continue
+                        }
+                        let scan = current.spotsAndChanged(from: baseline, in: region)
+                        let rawSpots = scan.spots
+                        if scan.sawChanged && rawSpots.isEmpty { sawSmallChange = true }
+                        if !rawSpots.isEmpty {
+                            if let at {
+                                nextSpot = (at, .null, current)
+                            } else {
+                                let common = baseline.dominantGrey(in: region) ?? 128
+                                if let last = ignoreAt,
+                                   rawSpots.contains(where: { hypot($0.center.x - last.x, $0.center.y - last.y) <= Self.clickIgnoreDistance && abs($0.meanGrey - common) <= Double(Raster.stillThreshold) }) {
+                                    ignoreAt = nil
+                                }
+                                let foreground = rawSpots.compactMap { current.foreground(of: $0, common: common) }
+                                if foreground.isEmpty {
+                                    baseline = current
+                                } else {
+                                    let eligible = (ignoreAt.map { last in
+                                        foreground.filter { hypot($0.center.x - last.x, $0.center.y - last.y) > Self.clickIgnoreDistance }
+                                    } ?? foreground).compactMap { spot -> (spot: Spot, score: Double)? in
+                                        let score = current.foregroundScore(of: spot, common: common)
+                                        return score > 0 ? (spot, score) : nil
+                                    }
+                                    if let best = eligible.max(by: { a, b in
+                                        a.score == b.score ? a.spot.size < b.spot.size : a.score < b.score
+                                    }) {
+                                        nextSpot = (best.spot.center, best.spot.bounds, current)
+                                    }
+                                }
+                            }
+                        }
+                        if nextSpot == nil {
+                            if Date() >= waitDeadline {
+                                if sawSmallChange {
+                                    throw GlideError("timed out after \(Int(seconds)) seconds (only saw changes smaller than the minimum \(Raster.minSpotCells) cells of \(Raster.spotCell)x\(Raster.spotCell) px, i.e. \(Raster.minSpotPixels) square pixels)")
+                                }
+                                throw GlideError("timed out after \(Int(seconds)) seconds")
+                            }
+                            try await Task.sleep(nanoseconds: Self.pollInterval())
+                        }
+                    }
+                    guard let target = nextSpot else { break }
+                    try checkPoll(display: chosenOn, owner: owner, center: center, budget: budget)
+                    let confirmsBefore = budget.confirmCount
+                    let detectedAt = Date()
+                    let currentBaseline = baseline
+                    let currentGeneration = generation
+                    let clickStep = Step(move: .action(.click(x: target.point.x, y: target.point.y, button: "left", count: 1, modifiers: [])), expect: nil)
+                    // Skip requireSameScreen and repeats: the change under the click is what click_when waited for.
+                    let outcome = try await ActionOption.$allowRepeat.withValue(true) {
+                        try await carryOut(clickStep, isFirst: false, budget: budget, watchedOn: chosenOn, fromWatch: true, useListedName: at != nil) {
+                            let waited = Date().timeIntervalSince(detectedAt)
+                            guard budget.confirmCount > confirmsBefore || waited > 1 else { return .stillThere }
+                            try self.checkPoll(display: chosenOn, owner: owner, center: center, budget: budget)
+                            let again = try Raster(jpeg: try await self.desktop.capture())
+                            let nowGen = self.desktop.captureGeneration()
+                            try self.checkPoll(display: chosenOn, owner: owner, center: center, budget: budget)
+                            if nowGen != currentGeneration {
+                                return .gone(baseline: again, generation: nowGen)
+                            }
+                            let rawSpots = again.spots(changedFrom: currentBaseline, in: region)
+                            if at != nil {
+                                return rawSpots.isEmpty ? .gone(baseline: nil, generation: nowGen) : .stillThere
+                            }
+                            let common = currentBaseline.dominantGrey(in: region) ?? 128
+                            let foreground = rawSpots.compactMap { again.foreground(of: $0, common: common) }
+                            let stillThere = foreground.contains {
+                                $0.bounds.intersects(target.bounds) || hypot($0.center.x - target.point.x, $0.center.y - target.point.y) <= 12
+                            }
+                            return stillThere ? .stillThere : .gone(baseline: foreground.isEmpty ? again : nil, generation: nowGen)
+                        }
+                    }
+                    if case let .gone(newBaseline, newGen) = outcome.recheck {
+                        generation = newGen
+                        if let newBaseline {
+                            baseline = newBaseline
+                            ignoreAt = nil
+                        }
+                        continue
+                    }
+                    clicked += 1
+                    positions.append(target.point)
+                    baseline = target.frame
+                    ignoreAt = at == nil ? target.point : nil
+                    sawSmallChange = false
+                    try await Task.sleep(nanoseconds: Self.clickCooldownNanoseconds)
+                }
+                return "clicked \(clicked) of \(times) times. At: \(Self.formatEvents(positions))"
+            } catch let e as CancellationError {
+                throw e
+            } catch {
+                let at = positions.isEmpty ? "" : " (at \(Self.formatEvents(positions)))"
+                let done = started ? "the start click was done. " : ""
+                throw GlideError("\(done)clicked \(clicked) of \(times) times\(at), then failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
     /// Runs one step of an `act`, and returns what the model should hear about it besides the screen.
-    private func carryOut(_ step: Step, isFirst: Bool) async throws -> String? {
+    private func carryOut(_ step: Step, isFirst: Bool, budget: WatchBudget,
+                          watchedOn: CGRect? = nil, fromWatch: Bool = false, useListedName: Bool? = nil,
+                          recheck: (() async throws -> Recheck)? = nil) async throws -> StepOutcome {
         switch step.move {
         case .menu(let path):
+            if await gate.isCodeAppInFront() {
+                throw GlideError("Terminal agents cannot use menus in apps that run code.")
+            }
             try await desktop.menu(path) { titles, spot in
                 if try await gate.check(spot, label: Self.riskiest(titles), ask: ask) != nil { planner.riskTaken() }
             }
-            return nil
+            return StepOutcome()
         case let .select(target, phrase):
+            if await gate.isCodeAppInFront() {
+                throw GlideError("Terminal agents cannot select text in apps that run code.")
+            }
             try await select(phrase, in: target)
-            return nil
+            return StepOutcome()
         case let .until(condition, seconds):
             if let miss = try await stillUnmet(condition, after: seconds) { throw GlideError("after \(Int(seconds)) seconds \(miss)") }
-            return nil
-        case .action, .element:
+            return StepOutcome()
+        case let .watch(region, start, seconds):
+            let out = try await watch(region: region, start: start, seconds: seconds, isFirst: isFirst, budget: budget)
+            return StepOutcome(note: out.note, image: out.image)
+        case let .clickWhen(region, at, start, times, seconds):
+            return StepOutcome(note: try await clickWhen(region: region, at: at, start: start, times: times, seconds: seconds, isFirst: isFirst, budget: budget))
+        case .element:
+            if await gate.isCodeAppInFront() {
+                throw GlideError("Terminal agents cannot act inside apps that run code.")
+            }
+        case .action:
             break
         }
-        let (moves, label, field) = try await actions(for: step.move)
+        let (moves, label, field) = try await actions(for: step.move, useListedName: useListedName ?? !fromWatch)
         // An element's place was read just now; a position the model gave is on the frame it was shown.
-        var chosenOn = desktop.frameBounds()
-        if case .action = step.move { chosenOn = lock.withLock { aimedBounds } }
+        // A click_when click uses the display captured for its watch so a later nil/stale aimedBounds cannot bypass it.
+        let chosenOn: CGRect?
+        if fromWatch {
+            chosenOn = watchedOn
+        } else if case .action = step.move {
+            chosenOn = lock.withLock { aimedBounds }
+        } else {
+            chosenOn = desktop.frameBounds()
+        }
         for (j, action) in moves.enumerated() {
             if j > 0 { try await Task.sleep(nanoseconds: 120_000_000) }
             if j == 1, let field, await !desktop.focusLanded(x: field.center.x, y: field.center.y) {
@@ -742,15 +1350,20 @@ final class Tools {
             if isFirst, case .action = step.move { try await requireSameScreen(under: action) }
             // The gate judges a paste by the clipboard, which may still hold text Glide has just pasted.
             if case .key(let combo, _) = action, TypedRules.isPaste(combo: combo) { await Clipboard.settled() }
-            if try await gate.check(action, label: label, ask: ask) != nil { planner.riskTaken() }
+            let risk = try await gate.check(action, label: label, ask: ask)
+            if let recheck {
+                let verdict = try await recheck()
+                if case .gone = verdict { return StepOutcome(recheck: verdict) }
+            }
+            if risk != nil { planner.riskTaken() }
             try await ActionOption.$byKeys.withValue(step.byKeys) {
                 try await ActionOption.$programApproved.withValue(approvedToRun(action)) {
                     try await desktop.perform(action)
                 }
             }
         }
-        guard let field, case .type(let text)? = moves.last else { return nil }
-        return try await readBack(text, in: field)
+        guard let field, case .type(let text)? = moves.last else { return StepOutcome() }
+        return StepOutcome(note: try await readBack(text, in: field))
     }
 
     /// The title that decides what the safety gate asks: the command's own, or a menu on the way to it that is riskier.
@@ -767,6 +1380,9 @@ final class Tools {
         let e = try await locate(target)
         guard Self.textEntry.contains(e.role), e.role != "password field" else { throw GlideError("#\(e.id) is a \(e.role); text can only be selected in a text field") }
         if let why = await desktop.refusal(for: .click(x: e.center.x, y: e.center.y, button: "left", count: 1, modifiers: [])) { throw GlideError(why) }
+        if gate.isOutsideMode {
+            try await gate.check(.click(x: e.center.x, y: e.center.y, button: "left", count: 1, modifiers: []), ask: ask)
+        }
         guard let value = await desktop.fieldValue(of: e.id) else { throw GlideError("the text of #\(e.id) cannot be read; drag over the words instead") }
         guard value.utf16.count <= 200_000 else { throw GlideError("the text of #\(e.id) is too long to select in; drag over the words instead") }
         var range = try TextFind.range(of: phrase.text, in: value, prefix: phrase.prefix, suffix: phrase.suffix)
@@ -874,6 +1490,8 @@ final class Tools {
         case select(Target, Phrase)
         case menu([String])
         case until(Expectation, seconds: Double)
+        case watch(CGRect, start: CGPoint?, seconds: Double)
+        case clickWhen(CGRect, at: CGPoint?, start: CGPoint?, times: Int, seconds: Double)
     }
 
     private struct Phrase {
@@ -981,10 +1599,10 @@ final class Tools {
 
     /// The actions for one step, the element's name for the safety gate to read as a button label, and the field the
     /// step types into.
-    private func actions(for move: Move) async throws -> (actions: [Action], label: String?, field: UIElement?) {
+    private func actions(for move: Move, useListedName: Bool = true) async throws -> (actions: [Action], label: String?, field: UIElement?) {
         guard case let .element(aim, target) = move else {
             guard case let .action(action) = move else { return ([], nil, nil) }
-            if case let .click(x, y, _, _, _) = action { return ([action], listedName(x: x, y: y), nil) }
+            if case let .click(x, y, _, _, _) = action { return ([action], useListedName ? listedName(x: x, y: y) : nil, nil) }
             return ([action], nil, nil)
         }
         let e = try await locate(target)

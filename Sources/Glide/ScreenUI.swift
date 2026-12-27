@@ -701,6 +701,7 @@ struct ConfirmBody: View {
     /// Capped height; a longer summary scrolls so all of it can be read before approving.
     let textHeight: CGFloat
     let overflows: Bool
+    var privacyLine: String? = nil
     @ObservedObject var countdown: ConfirmCountdownModel
     @ObservedObject var reading: ConfirmReading
     static let width: CGFloat = 420
@@ -718,6 +719,10 @@ struct ConfirmBody: View {
 
     static func commandText(_ command: String) -> some View {
         Text(command).font(.system(size: 12, design: .monospaced)).lineSpacing(2.5).foregroundStyle(Look.ink)
+    }
+
+    static func privacyText(_ text: String) -> some View {
+        Text(text).font(DS.Font.caption).foregroundStyle(Look.muted)
     }
 
     /// Splits "…an app that can run it? “command”" so the command gets a box of its own. Any other question, or one with
@@ -749,6 +754,9 @@ struct ConfirmBody: View {
                         .background(Color.black.opacity(0.28), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
                 } else {
                     scrolling(Self.summaryText(summary))
+                }
+                if let privacyLine {
+                    Self.privacyText(privacyLine).fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(.top, 5)
@@ -837,6 +845,8 @@ final class GlideButton: NSButton {
     private var hovering = false { didSet { needsDisplay = true } }
     /// When the mouse button went down on this press, on the `systemUptime` clock. Nil for a press without a mouse.
     private(set) var pressedAt: TimeInterval?
+    /// Whether the event driving the current press came from real hardware (source pid 0). Nil outside a press.
+    private(set) var hardwarePressed: Bool?
 
     init(title: String, hint: String = "", keyName: String = "", primary: Bool, target: AnyObject, action: Selector) {
         self.primary = primary
@@ -856,6 +866,24 @@ final class GlideButton: NSButton {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    override var acceptsFirstResponder: Bool { !refusesFirstResponder }
+    override func becomeFirstResponder() -> Bool {
+        needsDisplay = true
+        return super.becomeFirstResponder()
+    }
+    override func resignFirstResponder() -> Bool {
+        needsDisplay = true
+        return super.resignFirstResponder()
+    }
+    override func keyDown(with event: NSEvent) {
+        if !refusesFirstResponder, event.keyCode == 36 || event.keyCode == 49 || event.keyCode == 76 {
+            hardwarePressed = ScreenUI.isHardwareEvent(event.cgEvent)
+            defer { hardwarePressed = nil }
+            performClick(self)
+        } else {
+            super.keyDown(with: event)
+        }
+    }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseEntered(with event: NSEvent) { hovering = true }
     override func mouseExited(with event: NSEvent) { hovering = false }
@@ -863,8 +891,12 @@ final class GlideButton: NSButton {
     /// Returns once the mouse button is up again, after the action has run.
     override func mouseDown(with event: NSEvent) {
         pressedAt = event.timestamp
+        hardwarePressed = ScreenUI.isHardwareEvent(event.cgEvent)
+        defer {
+            pressedAt = nil
+            hardwarePressed = nil
+        }
         super.mouseDown(with: event)
-        pressedAt = nil
     }
 
     override var isEnabled: Bool { didSet { alphaValue = isEnabled ? 1 : 0.45 } }
@@ -885,6 +917,12 @@ final class GlideButton: NSButton {
         }
         shape.lineWidth = 1
         shape.stroke()
+        if !refusesFirstResponder, window?.firstResponder === self {
+            let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.5, dy: 1.5), xRadius: 8, yRadius: 8)
+            Theme.current.light.withAlphaComponent(0.95).setStroke()
+            ring.lineWidth = 2
+            ring.stroke()
+        }
         let color = primary ? NSColor(red: 0.02, green: 0.13, blue: 0.16, alpha: 1) : NSColor.white.withAlphaComponent(0.88)
         let label = NSMutableAttributedString(string: title, attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: color])
         if !hint.isEmpty {
@@ -1149,6 +1187,8 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     private var confirmPanel: KeyPanel?
     let confirmKeys = ConfirmKeyCapture()
     private var confirmation: CheckedContinuation<ConfirmAnswer, Never>?
+    private(set) var confirmRequiresHardware = false
+    private var handOverRequiresHardware = false
     private var confirmTimer: Timer?
     /// Around what the open question is about.
     private(set) var askRing: NSWindow?
@@ -1905,7 +1945,9 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     /// `change`: what the "Change…" button does; without it the card has no such button.
     static func confirmContent(_ summary: String, countdown: ConfirmCountdownModel = ConfirmCountdownModel(), reading: ConfirmReading? = nil,
-                               target: AnyObject, allow: Selector, deny: Selector, change: Selector? = nil) -> (NSView, NSSize) {
+                               target: AnyObject, allow: Selector, deny: Selector, change: Selector? = nil,
+                               allowTitle: String = "Do it", denyTitle: String = "Not now",
+                               privacyLine: String? = nil, focusable: Bool = false, showShortcuts: Bool = true) -> (NSView, NSSize) {
         let reading = reading ?? ConfirmReading()
         let width = ConfirmBody.width, buttonHeight = ConfirmBody.buttonHeight
         let parts = ConfirmBody.parts(summary)
@@ -1915,17 +1957,32 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
             ?? measure(ConfirmBody.summaryText(summary), width: ConfirmBody.textWidth)
         let textHeight = min(full, max(100, 300 - above))
         let overflows = full > textHeight
+        let privacyHeight = privacyLine.map { measure(ConfirmBody.privacyText($0), width: ConfirmBody.textWidth) + ConfirmBody.boxGap } ?? 0
         let note = ConfirmBody.hasNote(overflows: overflows) ? ConfirmBody.noteHeight : 0
-        let size = NSSize(width: width, height: max(above + textHeight + 5, 30) + 18 + 18 + note + buttonHeight + 16)
+        let size = NSSize(width: width, height: max(above + textHeight + privacyHeight + 5, 30) + 18 + 18 + note + buttonHeight + 16)
         let root = NSView(frame: NSRect(origin: .zero, size: size))
         reading.begin(overflows: overflows)
-        fill(root, with: ClickHost(rootView: ConfirmBody(summary: summary, textHeight: textHeight, overflows: overflows, countdown: countdown, reading: reading)))
-        let allowButton = GlideButton(title: "Do it", hint: Prefs.confirmYesKey.glyph, keyName: Prefs.confirmYesKey.label, primary: true, target: target, action: allow)
+        fill(root, with: ClickHost(rootView: ConfirmBody(summary: summary, textHeight: textHeight, overflows: overflows,
+                                                         privacyLine: privacyLine, countdown: countdown, reading: reading)))
+        let allowButton = GlideButton(title: allowTitle,
+                                      hint: showShortcuts ? Prefs.confirmYesKey.glyph : "",
+                                      keyName: showShortcuts ? Prefs.confirmYesKey.label : "",
+                                      primary: true, target: target, action: allow)
         allowButton.frame = NSRect(x: width - 16 - 112, y: 16, width: 112, height: buttonHeight)
         allowButton.isEnabled = reading.seenEnd
         reading.onSeen = { [weak allowButton] in allowButton?.isEnabled = true }
-        let denyButton = GlideButton(title: "Not now", hint: Prefs.confirmNoKey.glyph, keyName: Prefs.confirmNoKey.label, primary: false, target: target, action: deny)
+        let denyButton = GlideButton(title: denyTitle,
+                                     hint: showShortcuts ? Prefs.confirmNoKey.glyph : "",
+                                     keyName: showShortcuts ? Prefs.confirmNoKey.label : "",
+                                     primary: false, target: target, action: deny)
         denyButton.frame = NSRect(x: width - 16 - 112 - 8 - 112, y: 16, width: 112, height: buttonHeight)
+        if focusable {
+            // Keep outside-lease cards reachable by keyboard and VoiceOver when focused.
+            allowButton.refusesFirstResponder = false
+            denyButton.refusesFirstResponder = false
+            denyButton.nextKeyView = allowButton
+            allowButton.nextKeyView = denyButton
+        }
         if let change {
             let changeButton = GlideButton(title: "Change…", primary: false, target: target, action: change)
             changeButton.frame = NSRect(x: 16, y: 16, width: 92, height: buttonHeight)
@@ -1957,7 +2014,8 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     func confirm(_ summary: String) async -> ConfirmAnswer { await confirm(summary, canChange: true) }
 
     /// `canChange`: false for a card whose words the user wrote, such as a saved task's own command.
-    func confirm(_ summary: String, canChange: Bool) async -> ConfirmAnswer {
+    func confirm(_ summary: String, canChange: Bool, allowTitle: String = "Do it", denyTitle: String = "Not now",
+                 privacyLine: String? = nil, requireHardwareEvent: Bool = false, disableShortcuts: Bool = false) async -> ConfirmAnswer {
         let about = SafetyGate.askingAbout
         answer(.noAnswer)
         let card = ConfirmCard()
@@ -1965,15 +2023,21 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { c in
                 confirmation = c
+                confirmRequiresHardware = requireHardwareEvent
                 question = summary
                 let (panel, glass) = makePanel(radius: DS.Radius.panel)
                 panel.headless = pill.headless
+                panel.wantsKey = requireHardwareEvent
+                if requireHardwareEvent { panel.onCancel = { [weak self] in self?.answer(.no) } }
                 countdown = ConfirmCountdown(now: Date())
                 countdownModel.show(countdown)
                 reading = ConfirmReading()
                 let (content, size) = Self.confirmContent(summary, countdown: countdownModel, reading: reading, target: self,
                                                           allow: #selector(allowPressed(_:)), deny: #selector(denyPressed),
-                                                          change: canChange ? #selector(changePressed) : nil)
+                                                          change: canChange ? #selector(changePressed) : nil,
+                                                          allowTitle: allowTitle, denyTitle: denyTitle,
+                                                          privacyLine: privacyLine, focusable: requireHardwareEvent,
+                                                          showShortcuts: !disableShortcuts)
                 let screen = (pill.isVisible ? pill.screen : nil) ?? activeScreen()
                 let asked = about.flatMap { Self.askedBox($0, screens: NSScreen.screens.map(\.frame)) }
                 if let about, asked != nil { askRing = ring(around: about, label: "") }
@@ -1984,23 +2048,29 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
                 confirmShownAt = ProcessInfo.processInfo.systemUptime
                 confirmPanel = panel
                 card.panel = panel
-                confirmKeys.start(yes: Prefs.confirmYesKey, no: Prefs.confirmNoKey, watching: !pill.headless,
-                                  fullyShown: { [weak panel] in panel.map(Self.fullyShown) ?? false },
-                                  // The keys belong to the box while the user types a change.
-                                  suspended: { [weak self] in self?.changing == true },
-                                  mayApprove: { [weak self] in self?.reading.mayApprove() == true },
-                                  onUnread: { [weak panel] in Self.readOn(in: panel?.contentView) },
-                                  onAnswer: { [weak self, weak panel] value in
-                                      // A late answer must not land on a newer card.
-                                      guard let self, let panel, self.confirmPanel === panel else { return }
-                                      self.answer(value ? .yes : .no)
-                                  })
+                if !disableShortcuts {
+                    confirmKeys.start(yes: Prefs.confirmYesKey, no: Prefs.confirmNoKey, watching: !pill.headless,
+                                      fullyShown: { [weak panel] in panel.map(Self.fullyShown) ?? false },
+                                      // The keys belong to the box while the user types a change.
+                                      suspended: { [weak self] in self?.changing == true },
+                                      mayApprove: { [weak self] in self?.reading.mayApprove() == true },
+                                      onUnread: { [weak panel] in Self.readOn(in: panel?.contentView) },
+                                      onAnswer: { [weak self, weak panel] value in
+                                          // A late answer must not land on a newer card.
+                                          guard let self, let panel, self.confirmPanel === panel else { return }
+                                          self.answer(value ? .yes : .no)
+                                      })
+                }
                 if !pill.headless { NSSound(named: "Glass")?.play() }
                 let yes = Prefs.confirmYesKey.label
                 // The whole question: what is left out could be the part that matters. The same one asked again is said again.
                 announcer.reset()
-                announce("Glide needs your answer. \(summary) "
-                    + (reading.seenEnd ? "Press \(yes) to do it" : "Press \(yes) to read on, and again at the end to do it") + ", or \(Prefs.confirmNoKey.label) for not now.")
+                if disableShortcuts {
+                    announce("Glide needs your answer. \(summary)" + (privacyLine.map { " \($0)" } ?? ""))
+                } else {
+                    announce("Glide needs your answer. \(summary) "
+                        + (reading.seenEnd ? "Press \(yes) to do it" : "Press \(yes) to read on, and again at the end to do it") + ", or \(Prefs.confirmNoKey.label) for not now.")
+                }
                 if pill.isVisible, !pillHiding, model.mode == .working {
                     model.fadeStep = false
                     model.text = Self.waitingText
@@ -2056,6 +2126,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     }
 
     var confirming: Bool { confirmation != nil }
+    var cardShown: Bool { card?.isVisible == true }
 
     /// What the open card asks.
     private(set) var question = ""
@@ -2073,7 +2144,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     var handingOver: Bool { handedOver != nil }
 
     /// The text the card is about, in its own size: at most a few lines, so nothing scrolls.
-    static func handOverContent(_ what: String, target: AnyObject, done: Selector, stop: Selector) -> (NSView, NSSize) {
+    static func handOverContent(_ what: String, target: AnyObject, done: Selector, stop: Selector, focusable: Bool = false) -> (NSView, NSSize) {
         let body = HandOverBody(what: what)
         let height = measure(body, width: ConfirmBody.width) + ConfirmBody.buttonHeight + 16 + 16
         let size = NSSize(width: ConfirmBody.width, height: height)
@@ -2083,6 +2154,12 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         doneButton.frame = NSRect(x: size.width - 16 - 112, y: 16, width: 112, height: ConfirmBody.buttonHeight)
         let stopButton = GlideButton(title: "Stop", primary: false, target: target, action: stop)
         stopButton.frame = NSRect(x: size.width - 16 - 112 - 8 - 112, y: 16, width: 112, height: ConfirmBody.buttonHeight)
+        if focusable {
+            doneButton.refusesFirstResponder = false
+            stopButton.refusesFirstResponder = false
+            stopButton.nextKeyView = doneButton
+            doneButton.nextKeyView = stopButton
+        }
         root.addSubview(stopButton)
         root.addSubview(doneButton)
         return (root, size)
@@ -2090,14 +2167,20 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     /// Has no answer keys, and a spoken yes does not reach it: the user is typing somewhere else while it is open.
     func handOver(_ what: String, seconds: Double) async -> HandOver {
+        await handOver(what, seconds: seconds, requireHardwareEvent: false)
+    }
+
+    func handOver(_ what: String, seconds: Double, requireHardwareEvent: Bool) async -> HandOver {
         endHandOver(.noAnswer)
         let card = ConfirmCard()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { c in
                 handedOver = c
+                handOverRequiresHardware = requireHardwareEvent
                 let (panel, glass) = makePanel(radius: DS.Radius.panel)
                 panel.headless = pill.headless
-                let (content, size) = Self.handOverContent(what, target: self, done: #selector(handOverDone), stop: #selector(handOverStopped))
+                panel.wantsKey = requireHardwareEvent
+                let (content, size) = Self.handOverContent(what, target: self, done: #selector(handOverDone(_:)), stop: #selector(handOverStopped), focusable: requireHardwareEvent)
                 let frame = questionFrame(size, on: (pill.isVisible ? pill.screen : nil) ?? activeScreen())
                 panel.setFrame(frame, display: false)
                 fill(glass, with: content)
@@ -2119,12 +2202,19 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         }
     }
 
+    private func leave(_ panel: NSWindow) {
+        // A card that can hold the keyboard goes at once: the typing it approved is refused while it is there.
+        if (panel as? KeyPanel)?.wantsKey == true { return panel.orderOut(nil) }
+        fadeOut(panel) { panel.orderOut(nil) }
+    }
+
     private func endHandOver(_ value: HandOver) {
         handOverTimer?.invalidate()
         handOverTimer = nil
+        handOverRequiresHardware = false
         if let panel = handOverPanel {
             panel.ignoresMouseEvents = true
-            fadeOut(panel) { panel.orderOut(nil) }
+            leave(panel)
         }
         handOverPanel = nil
         handedOver?.resume(returning: value)
@@ -2134,8 +2224,19 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     /// Never a click Glide posted itself.
     private static var clickedByGlide: Bool { NSApp?.currentEvent?.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) == Int64(getpid()) }
 
-    @objc func handOverDone() {
-        if !Self.clickedByGlide { endHandOver(.done) }
+    /// A real hardware mouse or keyboard event (source pid 0).
+    nonisolated static func isHardwareEvent(_ event: CGEvent?) -> Bool {
+        guard let event else { return false }
+        return event.getIntegerValueField(.eventSourceUnixProcessID) == 0
+    }
+
+    @objc func handOverDone(_ sender: Any?) {
+        if handOverRequiresHardware {
+            guard (sender as? GlideButton)?.hardwarePressed == true else { return }
+        } else if Self.clickedByGlide {
+            return
+        }
+        endHandOver(.done)
     }
 
     @objc func handOverStopped() {
@@ -2162,7 +2263,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     /// A yes said or typed. `since`: when the user began to say it. Words begun before the card settled were meant
     /// for something else.
     func answerYes(since: TimeInterval) -> Bool {
-        guard let confirmPanel, Self.mayApprove(shownAt: confirmShownAt, pressedAt: since, fullyShown: Self.fullyShown(confirmPanel)) else { return false }
+        guard !confirmRequiresHardware, let confirmPanel, Self.mayApprove(shownAt: confirmShownAt, pressedAt: since, fullyShown: Self.fullyShown(confirmPanel)) else { return false }
         answer(.yes)
         return true
     }
@@ -2179,6 +2280,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         }
         confirmTimer?.invalidate()
         confirmTimer = nil
+        confirmRequiresHardware = false
         if waitingShown {
             waitingShown = false
             if model.text == Self.waitingText { model.text = PillModel.workingText(after: lastStep) }
@@ -2186,7 +2288,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         confirmKeys.stop()
         if let panel = confirmPanel {
             panel.ignoresMouseEvents = true
-            fadeOut(panel) { panel.orderOut(nil) }
+            leave(panel)
         }
         confirmPanel = nil
         if let ring = askRing { fadeOut(ring) { ring.orderOut(nil) } }
@@ -2204,8 +2306,11 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     }
 
     @objc func allowPressed(_ sender: Any?) {
-        // Only a real click approves, never one Glide posted itself.
-        if Self.clickedByGlide { return }
+        if confirmRequiresHardware {
+            guard (sender as? GlideButton)?.hardwarePressed == true else { return }
+        } else if Self.clickedByGlide {
+            return
+        }
         let pressedAt = (sender as? GlideButton)?.pressedAt ?? ProcessInfo.processInfo.systemUptime
         guard let confirmPanel, Self.mayApprove(shownAt: confirmShownAt, pressedAt: pressedAt, fullyShown: Self.fullyShown(confirmPanel)),
               reading.mayApprove(now: pressedAt)

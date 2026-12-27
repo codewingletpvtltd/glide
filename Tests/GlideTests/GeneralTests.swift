@@ -158,8 +158,10 @@ struct JournalCleanupTests {
         defer { try? FileManager.default.removeItem(at: home) }
         try set(lines: 10, seen: 8)
         try Data().write(to: home.appendingPathComponent("usage.jsonl"))
+        try Data().write(to: home.appendingPathComponent("outside.log"))
         #expect(Journal.deleteActivity(in: home))
         #expect(!FileManager.default.fileExists(atPath: home.appendingPathComponent("usage.jsonl").path))
+        #expect(!FileManager.default.fileExists(atPath: home.appendingPathComponent("outside.log").path))
         try "{\"n\":99}\n".write(to: home.appendingPathComponent("journal.jsonl"), atomically: true, encoding: .utf8)
         #expect(try unreviewed() == ["{\"n\":99}"])
     }

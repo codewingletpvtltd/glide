@@ -545,6 +545,8 @@ final class CappedRead: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let handle: FileHandle?
     private var data = Data()
     private var total = 0
+    private var percent: (@Sendable (Int) -> Void)?
+    private var shown = 0
     private var failure: Error?
     private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
 
@@ -553,8 +555,8 @@ final class CappedRead: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         self.handle = handle
     }
 
-    static func run(_ request: URLRequest, configuration: URLSessionConfiguration, limit: Int, to file: URL? = nil) async throws
-        -> (Data, URLResponse) {
+    static func run(_ request: URLRequest, configuration: URLSessionConfiguration, limit: Int, to file: URL? = nil,
+                    percent: (@Sendable (Int) -> Void)? = nil) async throws -> (Data, URLResponse) {
         var handle: FileHandle?
         if let file {
             guard FileManager.default.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
@@ -564,6 +566,7 @@ final class CappedRead: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         }
         defer { try? handle?.close() }
         let reader = CappedRead(limit: limit, handle: handle)
+        reader.percent = percent
         let session = URLSession(configuration: configuration, delegate: reader, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         return try await withCheckedThrowingContinuation { continuation in
@@ -587,6 +590,13 @@ final class CappedRead: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         guard total <= limit else {
             failure = URLError(.dataLengthExceedsMaximum)
             return dataTask.cancel()
+        }
+        if let percent, let size = dataTask.response?.expectedContentLength, size > 0 {
+            let now = Int(min(100, Int64(total) * 100 / size))
+            if now != shown {
+                shown = now
+                percent(now)
+            }
         }
         guard let handle else { return data.append(chunk) }
         do {
@@ -615,8 +625,8 @@ final class CappedRead: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     }
 }
 
-/// Keeps Glide current without the user doing anything: checks at most once every 6 hours while Glide is idle, and
-/// swaps in a verified release only while Glide is idle, then reopens. The replaced copy is kept, and put back if the
+/// Keeps Glide current without the user doing anything: checks at most once every 6 hours, busy or not, and
+/// swaps in a verified release as soon as no task is running, or at once when the user clicks a ready one, then reopens. The replaced copy is kept, and put back if the
 /// new one does not start properly. Off without an update key, for developer builds, and when Glide runs from a place
 /// it cannot replace itself in. Checks need no GitHub account.
 @MainActor
@@ -624,10 +634,14 @@ final class Updater: ObservableObject {
     static let shared = Updater()
 
     enum State: Equatable {
-        case waiting, checking, upToDate, ready(String), confirm(String), failed
+        case waiting, checking, downloading(String, Int), upToDate, ready(String), installing(String), confirm(String), failed
     }
 
     @Published private(set) var state = State.waiting
+    /// The user clicked for the check or install going on, so the menu shows every step of it.
+    @Published private(set) var asked = false
+    /// Said once, by the copy an update has just opened.
+    var updated: ((String) -> Void)?
     /// What to say while `state` is `failed`.
     @Published private(set) var failure = UpdateFailure.noAnswer
     @Published private(set) var policy = UpdatePolicy()
@@ -638,13 +652,16 @@ final class Updater: ObservableObject {
     private let key: Curve25519.Signing.PublicKey?
     private let location: URL
     private let running: String
-    /// `now`: the user pressed Install, so it does not wait until they are away.
+    /// `manual`: the user asked for it. `now`: they clicked with the version ready, so it installs over running work.
     private var staged: (app: URL, folder: URL, version: String, manual: Bool, now: Bool)?
     private var prepared = false
+    /// The new copy is in place and this one still has to quit.
+    private var swapped = false
     private var busy = false
     private var watching = false
     private var isIdle: () -> Bool = { false }
     private var isFree: () -> Bool = { false }
+    private var canQuit: () -> Bool = { false }
     private var checkTimer: Timer?
     private var installTimer: Timer?
     private var healthTimer: Timer?
@@ -673,11 +690,13 @@ final class Updater: ObservableObject {
         return key
     }
 
-    /// `isFree`: no task, question, dictation or chat draft would be lost, even if the user is looking at Glide.
-    func start(isIdle: @escaping () -> Bool, isFree: (() -> Bool)? = nil) {
+    /// `isFree`: no task, question, dictation or chat draft would be lost. `isIdle`: also, Glide is not in use.
+    /// `canQuit`: macOS would let Glide quit.
+    func start(isIdle: @escaping () -> Bool, isFree: @escaping () -> Bool, canQuit: @escaping () -> Bool) {
         guard isOn else { return }
         self.isIdle = isIdle
-        self.isFree = isFree ?? isIdle
+        self.isFree = isFree
+        self.canQuit = canQuit
         let parent = location.deletingLastPathComponent(), running = running
         let identifier = Bundle.main.bundleIdentifier ?? "dev.glide.app"
         busy = true
@@ -709,7 +728,7 @@ final class Updater: ObservableObject {
 
     private func checkIfDue() {
         let last = defaults.object(forKey: "updateLastAutomaticCheck") as? Date
-        guard Prefs.autoUpdate, policy.autoUpdate, !busy, !watching, staged == nil, isIdle(),
+        guard Prefs.autoUpdate, policy.autoUpdate, !busy, !watching, !swapped, staged == nil,
               UpdateCheck.isDue(last: last, now: Date(), jitter: jitter)
         else { return }
         defaults.set(Date(), forKey: "updateLastAutomaticCheck")
@@ -717,7 +736,16 @@ final class Updater: ObservableObject {
     }
 
     private func check(manual: Bool) {
-        guard isOn, let key, !busy else { return }
+        guard isOn, let key else { return }
+        if manual { asked = true }
+        if swapped {
+            if manual {
+                staged?.manual = true
+                staged?.now = true
+            }
+            return installIfIdle()
+        }
+        // Before the busy check: a click while the new copy is being put in place must still count.
         if var staged {
             guard manual else { return }
             staged.manual = true
@@ -726,14 +754,18 @@ final class Updater: ObservableObject {
             state = .ready(staged.version)
             return installIfIdle()
         }
+        guard !busy else { return }
         busy = true
+        asked = manual
         state = .checking
         let skip = manual ? nil : defaults.string(forKey: "updateSkipVersion")
         Task.detached(priority: .utility) {
             let policy = UpdatePolicy.read()
             let outcome: Outcome
             if let installed = InstalledGlide.current() {
-                outcome = await Self.fetch(key: key, installed: installed, policy: policy, skip: skip)
+                outcome = await Self.fetch(key: key, installed: installed, policy: policy, skip: skip) { version, percent in
+                    DispatchQueue.main.async { MainActor.assumeIsolated { Updater.shared.downloading(version, percent) } }
+                }
             } else {
                 outcome = .failed(.notReplaced)
             }
@@ -742,6 +774,12 @@ final class Updater: ObservableObject {
                 self.finish(outcome, manual: manual)
             }
         }
+    }
+
+    private func downloading(_ version: String, _ percent: Int) {
+        // Glide quit before the new version is in place must check again as soon as it opens.
+        defaults.removeObject(forKey: "updateLastAutomaticCheck")
+        state = .downloading(version, percent)
     }
 
     enum Outcome: Equatable {
@@ -757,6 +795,8 @@ final class Updater: ObservableObject {
             state = .upToDate
             UpdateLog.write("Checked: \(running) is the newest version.")
         case let .failed(why):
+            let cutOff = if case .downloading = state { true } else { false }
+            defaults.set(Self.stampAfterFailure(why, downloading: cutOff, now: Date()), forKey: "updateLastAutomaticCheck")
             failure = why
             state = .failed
             UpdateLog.write("Checked: \(why.message)")
@@ -764,15 +804,27 @@ final class Updater: ObservableObject {
             staged = (app, folder, version, manual, false)
             defaults.set(["version": version, "text": notes ?? ""], forKey: "updateReleaseNotes")
             let waits = !manual && UpdateCheck.isMajorJump(version, from: running)
+            // A major update can wait for days, and must not be downloaded again at every launch.
+            if waits { defaults.set(Date(), forKey: "updateLastAutomaticCheck") }
             state = waits ? .confirm(version) : .ready(version)
             UpdateLog.write("Version \(version) downloaded and verified\(waits ? "; waiting for the user to agree to a major update" : "").")
             installIfIdle()
         }
     }
 
+    /// Counted as made 5½ hours ago, so the next automatic check is due in about half an hour.
+    nonisolated static func stampAfterNoAnswer(_ now: Date) -> Date { now.addingTimeInterval(-5.5 * 3600) }
+
+    /// Glide opening at login, before the network is up, must not cost the whole 6 hours. Any other failure,
+    /// a download cut off part way included, waits the usual time, so the release is not downloaded again and again.
+    nonisolated static func stampAfterFailure(_ why: UpdateFailure, downloading: Bool, now: Date) -> Date {
+        why == .noAnswer && !downloading ? stampAfterNoAnswer(now) : now
+    }
+
     /// The new copy counts as started once it has run 60 seconds, or quit normally before that.
     private func watchLaunch() {
         watching = true
+        updated?(running)
         healthTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.launchWentWell() }
         }
@@ -828,7 +880,8 @@ final class Updater: ObservableObject {
     nonisolated static func fetch(key: Curve25519.Signing.PublicKey, installed: InstalledGlide,
                                   policy: UpdatePolicy = UpdatePolicy(), skip: String? = nil,
                                   configuration: URLSessionConfiguration = configuration,
-                                  tokens: () -> [GitHubToken] = { GitHubToken.candidates(gh: GitHubToken.fromGH, saved: { GitHubToken.saved }) })
+                                  tokens: () -> [GitHubToken] = { GitHubToken.candidates(gh: GitHubToken.fromGH, saved: { GitHubToken.saved }) },
+                                  progress: @escaping @Sendable (String, Int) -> Void = { _, _ in })
         async -> Outcome {
         let session = configuration
         let link: (String) -> URL?
@@ -849,7 +902,8 @@ final class Updater: ObservableObject {
             let release = try UpdateCheck.release(sums: sums, signature: signature, key: key, installedVersion: installed.version)
             guard policy.allows(release.version), release.version != skip else { throw UpdateRejection.notNewer }
             let zip = folder.appendingPathComponent(release.zip)
-            _ = try await receive(link(release.zip), session, limit: zipLimit, to: zip)
+            progress(release.version, 0)
+            _ = try await receive(link(release.zip), session, limit: zipLimit, to: zip) { progress(release.version, $0) }
             let app = try UpdateCheck.verifiedApp(zip: zip, release: release, in: folder, installed: installed)
             try? FileManager.default.removeItem(at: zip)
             return .ready(app: app, folder: folder, version: release.version, notes: notes)
@@ -919,11 +973,12 @@ final class Updater: ObservableObject {
 
     /// Reads at most `limit` bytes, into memory or, with `file`, onto disk. Release files never carry a token.
     @discardableResult
-    nonisolated static func receive(_ url: URL?, _ session: URLSessionConfiguration, limit: Int, to file: URL? = nil) async throws -> Data {
+    nonisolated static func receive(_ url: URL?, _ session: URLSessionConfiguration, limit: Int, to file: URL? = nil,
+                                    percent: (@Sendable (Int) -> Void)? = nil) async throws -> Data {
         guard let url, let request = ReleaseFeed.request(url, token: nil, accept: "application/octet-stream") else {
             throw URLError(.fileDoesNotExist)
         }
-        let (data, response) = try await CappedRead.run(request, configuration: session, limit: limit, to: file)
+        let (data, response) = try await CappedRead.run(request, configuration: session, limit: limit, to: file, percent: percent)
         try requireOK(response)
         return data
     }
@@ -944,10 +999,33 @@ final class Updater: ObservableObject {
         }
     }
 
-    private var userIdle: Bool {
-        let idle = [CGEventType.keyDown, .leftMouseDown, .scrollWheel, .mouseMoved]
+    /// Seconds since the keyboard or mouse was last used.
+    nonisolated static var inputIdle: TimeInterval {
+        [CGEventType.keyDown, .leftMouseDown, .scrollWheel, .mouseMoved]
             .map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min() ?? 0
-        return idle >= 120
+    }
+
+    /// With Hands-free on, a television or people talking are heard all day. Once nobody has touched the Mac for
+    /// 10 minutes, that talk no longer holds an update back.
+    nonisolated static func speechHolds(heard: Bool, inputIdle: TimeInterval) -> Bool {
+        heard && inputIdle < 600
+    }
+
+    /// An answer on screen or a question waiting for its reply would be lost by a restart. A card left on an
+    /// unused Mac stops counting, so it cannot hold updates back for good.
+    nonisolated static func answerHolds(cardShown: Bool, replyWantedUntil: Date, inputIdle: TimeInterval, now: Date = Date()) -> Bool {
+        replyWantedUntil > now || (cardShown && inputIdle < 600)
+    }
+
+    /// Whether a restart is welcome now. A click that still had to download waits for work started meanwhile.
+    nonisolated static func mayQuit(manual: Bool, now: Bool, idle: Bool, free: Bool, canQuit: Bool) -> Bool {
+        canQuit && (now || (manual ? free : idle))
+    }
+
+    /// An install that has to wait is ready again, not running.
+    nonisolated static func held(_ state: State) -> State {
+        if case let .installing(version) = state { return .ready(version) }
+        return state
     }
 
     /// A version still on its 60-second trial never replaces anything: its replaced copy is the only known-good one.
@@ -955,17 +1033,19 @@ final class Updater: ObservableObject {
         !watching && idle && (automatic || manual) && (manual || !major)
     }
 
-    /// Someone who pressed Install waits only for work that a restart would lose.
-    nonisolated static func quietEnough(now: Bool, free: Bool, idle: Bool, userIdle: Bool) -> Bool {
-        now ? free : idle && userIdle
-    }
-
     private func installIfIdle() {
-        guard let staged, !busy,
-              Self.mayInstall(manual: staged.manual, automatic: Prefs.autoUpdate && policy.autoUpdate,
-                              idle: Self.quietEnough(now: staged.now, free: isFree(), idle: isIdle(), userIdle: userIdle),
+        if swapped { return quitWhenAble() }
+        guard let staged, !busy else { return }
+        guard Self.mayInstall(manual: staged.manual, automatic: Prefs.autoUpdate && policy.autoUpdate,
+                              idle: Self.mayQuit(manual: staged.manual, now: staged.now, idle: isIdle(), free: isFree(), canQuit: canQuit()),
                               major: UpdateCheck.isMajorJump(staged.version, from: running), watching: watching)
-        else { return }
+        else {
+            // A click that could not be acted on at once must not restart over a task started later.
+            self.staged?.now = false
+            state = Self.held(state)
+            return
+        }
+        state = .installing(staged.version)
         guard prepared else { return prepare(staged.app, version: staged.version, manual: staged.manual) }
         swap()
     }
@@ -1038,23 +1118,38 @@ final class Updater: ObservableObject {
         if let folder = staged?.folder { Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: folder) } }
         staged = nil
         prepared = false
+        // The download removed the last check, so without this the same release would come down again in minutes.
+        defaults.set(Date(), forKey: "updateLastAutomaticCheck")
         failure = .notReplaced
         state = .failed
     }
 
+    private func relaunch() {
+        swapped = true
+        quitWhenAble()
+    }
+
+    /// A sheet may have opened during the swap, and macOS would refuse to quit; the install timer tries again.
     /// A helper reopens Glide once this copy has quit; two copies at once would make the new one quit straight away.
     /// The download folder is left for the next launch's cleanup, since this copy quits now.
-    private func relaunch() {
-        staged = nil
-        prepared = false
-        Self.reopen(location)
+    private func quitWhenAble() {
+        // Nothing is staged after a rollback, which only has to be able to quit.
+        guard Self.mayQuit(manual: staged?.manual ?? true, now: staged?.now ?? true, idle: isIdle(), free: isFree(), canQuit: canQuit()) else {
+            state = Self.held(state)
+            return
+        }
+        // If Glide cannot reopen itself it stays swapped, so nothing downloads over the kept copy, and it asks only once.
+        state = Self.held(state)
+        installTimer?.invalidate()
+        Self.reopen(location, inFront: staged?.manual ?? false)
     }
 
     /// Quits, and has a helper open `app` once this copy is gone.
-    static func reopen(_ app: URL) {
+    static func reopen(_ app: URL, inFront: Bool = true) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", "for _ in $(seq 300); do kill -0 \"$1\" 2>/dev/null || break; sleep 0.1; done; /usr/bin/open \"$2\"",
+        // `-g` leaves the user's own app in front after an update they did not ask for.
+        p.arguments = ["-c", "for _ in $(seq 300); do kill -0 \"$1\" 2>/dev/null || break; sleep 0.1; done; /usr/bin/open \(inFront ? "" : "-g ")\"$2\"",
                        "sh", String(getpid()), app.path]
         guard (try? p.run()) != nil else {
             // Not on the main queue: an alert there would hold up everything else that waits for it.

@@ -176,6 +176,21 @@ enum Prefs {
         get { bool(unrestrictedKey, default: false) }
         set { d.set(newValue, forKey: unrestrictedKey) }
     }
+    static let outsideControlKey = "outsideControl"
+    static let outsideControlAllowedKey = "outsideControlAllowed"
+    static var outsideControl: Bool {
+        get { bool(outsideControlKey, default: false) }
+        set { d.set(newValue, forKey: outsideControlKey) }
+    }
+    static func outsideControlAllowed(in defaults: UserDefaults = .standard) -> Bool {
+        if defaults === UserDefaults.standard,
+           let id = Bundle.main.bundleIdentifier,
+           let managed = CFPreferencesCopyAppValue(outsideControlAllowedKey as CFString, id as CFString) {
+            return (managed as? Bool) == true
+        }
+        guard let raw = defaults.object(forKey: outsideControlAllowedKey) else { return true }
+        return raw as? Bool == true
+    }
     static var language: String {
         get { d.string(forKey: "language") ?? systemLanguage }
         set { d.set(newValue, forKey: "language") }
@@ -559,7 +574,7 @@ enum SettingsSection: String, CaseIterable {
     case connection, model, abilities, mind, appNotes
     case handsFree, microphone, typing, replies, language, speechModels, words, troubleshooting
     case keys, shortcuts, saved
-    case asking, neverTouch
+    case asking, neverTouch, outsideControl
     case displays, permissions, health
     case usage, requests, learning
 
@@ -570,7 +585,7 @@ enum SettingsSection: String, CaseIterable {
         case .handsFree, .microphone, .typing, .replies, .language, .speechModels, .words, .troubleshooting: return .voice
         case .keys, .shortcuts: return .shortcuts
         case .saved: return .tasks
-        case .asking, .neverTouch: return .safety
+        case .asking, .neverTouch, .outsideControl: return .safety
         case .displays: return .displays
         case .permissions, .health: return .permissions
         case .usage, .requests: return .activity
@@ -633,6 +648,7 @@ enum SettingsSearch {
         entry("When Glide asks first", .asking, "safety confirm send post pay delete careful balanced relaxed standard ultra free mode without asking"),
         entry("Unrestricted", .asking, "safety mode advanced without asking"),
         entry("Apps Glide must never touch", .neverTouch, "block privacy bank password"),
+        entry(OutsideText.toggleLabel, .outsideControl, "mcp claude codex agy terminal agent outside"),
         entry("Displays", .displays, "monitor screen main second"),
         entry("Permissions", .permissions, "accessibility screen recording microphone allow"),
         entry("Health check", .health, "problem broken test report help"),
@@ -679,6 +695,7 @@ final class SettingsModel: ObservableObject {
     var askedCodex = false
     var newConversation: () -> Void = {}
     var setHandsFree: (Bool) -> Void = { _ in }
+    var setOutsideControl: (Bool) -> Void = { _ in }
     /// Another microphone was picked, so hands-free can move to it.
     var microphoneChanged: () -> Void = {}
     var setPower: (Power) -> Void = { Power.saved = $0 }
@@ -1158,7 +1175,7 @@ private struct GeneralSettings: View {
             if updater.isOn {
                 SettingsRow(glideVersion, detail: [updateStatus, updater.lastChecked.map { "Last checked \($0.formatted(.relative(presentation: .named)))." }]
                     .compactMap { $0 }.joined(separator: " "), detailLines: 4) {
-                    BusyButton(updateButton, busy: updater.state == .checking) { updater.check() }
+                    BusyButton(updateButton, busy: updateRuns) { updater.check() }
                         .buttonStyle(.glideSecondary(minWidth: 136))
                 }
                 CardDivider()
@@ -1183,20 +1200,31 @@ private struct GeneralSettings: View {
         case .waiting: return "Glide looks for new versions by itself."
         case .checking: return "Looking for a new version…"
         case .upToDate: return "You have the newest version."
-        case let .ready(version): return "Version \(version) is ready. Glide reopens with it while you're not using it."
+        case let .ready(version): return "Version \(version) is ready. Glide reopens with it as soon as it's free."
+        case let .downloading(version, percent): return "Downloading version \(version): \(percent)%."
+        case let .installing(version): return "Installing version \(version). Glide reopens in a moment."
         case let .confirm(version): return "Version \(version) is a major update. Click Install to get it."
         case .failed: return updater.failure.message + " Glide also tries again by itself."
         }
     }
 
+    private var updateRuns: Bool {
+        switch updater.state {
+        case .checking, .downloading, .installing: return true
+        default: return false
+        }
+    }
+
     private var updateButton: String {
-        if case .confirm = updater.state { return "Install" }
-        return "Check for updates"
+        switch updater.state {
+        case .ready, .installing, .confirm: return "Install"
+        default: return "Check for updates"
+        }
     }
 
     private var updatePolicyNote: String {
         if let pin = updater.policy.pin { return "Whoever manages this Mac keeps Glide at version \(pin)." }
-        return updater.policy.autoUpdate ? "Glide installs new versions by itself and reopens while you're not using it."
+        return updater.policy.autoUpdate ? "Glide installs new versions by itself and reopens when no task is running."
             : "Whoever manages this Mac turned this off."
     }
 }
@@ -1309,6 +1337,7 @@ private struct SafetySettings: View {
             }
             .settingsSection(.asking, model)
             NeverTouchSection().settingsSection(.neverTouch, model)
+            OutsideControlSection(model: model).settingsSection(.outsideControl, model)
         }
         .confirmationDialog("Turn on Unrestricted?", isPresented: $confirming) {
             Button("Turn on", role: .destructive) { AskMode.unrestricted.use() }
@@ -1366,6 +1395,51 @@ private struct SafetySettings: View {
         }
         .padding(.horizontal, DS.Space.m)
         .frame(minHeight: DS.Size.row)
+    }
+}
+
+private struct OutsideControlSection: View {
+    @ObservedObject var model: SettingsModel
+
+    var body: some View {
+        let allowed = Prefs.outsideControlAllowed()
+        let commands = OutsideControl.setupCommands()
+        SettingsCard {
+            Toggle(isOn: model.binding({ Prefs.outsideControl }, { on in
+                Prefs.outsideControl = on
+                model.setOutsideControl(on)
+            }, while: allowed)) {
+                SettingsLabel(OutsideText.toggleLabel, detail: OutsideText.toggleDetail, detailLines: 2)
+            }
+            .disabled(!allowed)
+            CardDivider()
+            Text(OutsideText.privacyLine)
+                .font(DS.Font.caption)
+                .foregroundStyle(DS.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, DS.Space.m)
+                .padding(.vertical, DS.Space.s)
+            ForEach(commands, id: \.label) { item in
+                CardDivider()
+                VStack(alignment: .leading, spacing: DS.Space.xs) {
+                    HStack(spacing: DS.Space.m) {
+                        Text(item.label).font(DS.Font.caption).foregroundStyle(DS.secondary)
+                        Spacer(minLength: 0)
+                        CopyButton("Copy") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(item.command, forType: .string)
+                        }
+                    }
+                    Text(item.command)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(DS.text)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, DS.Space.m)
+                .padding(.vertical, DS.Space.s)
+            }
+        }
     }
 }
 

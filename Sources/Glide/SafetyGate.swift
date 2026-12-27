@@ -51,6 +51,8 @@ struct ActionTarget: Equatable {
     var pastes = false
     /// Global screen points, read only when the step is risky.
     var frame = ControlFrame()
+    /// True when the topmost non-pass-through window at a click or drag point belongs to Glide itself.
+    var isGlide = false
 
     var isPassword: Bool { role == "AXSecureTextField" || subrole == "AXSecureTextField" }
 }
@@ -63,6 +65,7 @@ struct DragStart: Equatable {
     /// The start window's bounds and the start point, in global screen points.
     var frame = CGRect.null
     var point = CGPoint.zero
+    var isGlide = false
 }
 
 enum RiskRules {
@@ -632,6 +635,7 @@ enum TypedRules {
     static let codeApps = #"(term|shell|console|iterm|warp|kitty|ghostty|alacritty|wezterm|hyper\b|tabby|script ?editor|script ?debugger|(^|\.)script|automator|vscode|vscodium|visual studio|todesktop|cursor|windsurf|exafunction|jetbrains|pycharm|python|com\.apple\.dt\.|xcode|dev\.zed|^zed$|sublime|panic\.nova|textmate|bbedit|emacs|(^|\.|mac|n)vimr?\b|android\.studio|anthropic|openai|raycast|alfred|shortcuts|workflow|keyboardmaestro|hammerspoon|bettertouchtool|jupyter|rstudio|docker)"#
     private static let extraCodeApps: Set<String> = [
         "com.mitchellh.ghostty", "dev.warp.Warp-Stable", "net.kovidgoyal.kitty", "com.github.wez.wezterm", "com.anthropic.claudefordesktop",
+        "dev.herdr.app", "com.philandro.anydesk",
     ]
 
     static func runsCode(_ bundle: String) -> Bool {
@@ -811,6 +815,27 @@ enum PassThroughWindow {
     static func isOne(owner pid: pid_t?, name: String, bundle: (pid_t) -> String? = SystemPrompt.bundle) -> Bool {
         name == "Dock" || name == "Window Server" || pid.flatMap(bundle) == "com.apple.dock"
     }
+
+    /// True when the topmost visible non-pass-through window at `point` belongs to Glide (`selfPID`).
+    static func isGlideWindow(at point: CGPoint,
+                              in windows: NeverTouch.Windows,
+                              selfPID: pid_t = getpid(),
+                              passThroughNumbers: Set<Int> = [],
+                              bundle: (pid_t) -> String? = SystemPrompt.bundle) -> Bool {
+        for info in windows {
+            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  let dict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: dict), bounds.contains(point),
+                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0
+            else { continue }
+            if isOne(owner: pid, name: info[kCGWindowOwnerName as String] as? String ?? "", bundle: bundle) { continue }
+            if pid == selfPID, let number = info[kCGWindowNumber as String] as? Int, passThroughNumbers.contains(number) {
+                continue
+            }
+            return pid == selfPID
+        }
+        return false
+    }
 }
 
 /// Checks each step before it runs, whatever the model decided about calling `confirm`.
@@ -857,6 +882,16 @@ final class SafetyGate {
     private let systemPrompt: () -> Bool
     /// The name people know the app of a bundle id by, for the question. Nil leaves the app out.
     private let appName: (String) -> String?
+    /// True only on the terminal agent gate: refuses acting in code-running apps and opening programs/scripts.
+    private let blocksCodeApps: Bool
+    private let frontmost: () async -> String?
+
+    var isOutsideMode: Bool { blocksCodeApps }
+
+    func isCodeAppInFront() async -> Bool {
+        guard blocksCodeApps else { return false }
+        return TypedRules.runsCode(await frontmost() ?? "")
+    }
 
     static let runningAppName: (String) -> String? = { NSRunningApplication.runningApplications(withBundleIdentifier: $0).first?.localizedName }
 
@@ -868,16 +903,21 @@ final class SafetyGate {
          pasteboard: @escaping () async -> String? = { await SafetyGate.pastedText() },
          secureInput: @escaping () -> Bool = { IsSecureEventInputEnabled() },
          systemPrompt: @escaping () -> Bool = { SystemPrompt.takesKeys() },
-         appName: @escaping (String) -> String? = { _ in nil }) {
+         appName: @escaping (String) -> String? = { _ in nil },
+         blocksCodeApps: Bool = false,
+         frontmost: @escaping () async -> String? = { nil }) {
         self.appName = appName
         self.secureInput = secureInput
         self.systemPrompt = systemPrompt
         self.probe = probe
-        self.askBeforeSending = askBeforeSending
-        self.ultraFree = ultraFree
-        self.unrestricted = unrestricted
+        // A terminal agent's gate stays strict whatever the user's safety settings say.
+        self.askBeforeSending = blocksCodeApps ? { true } : askBeforeSending
+        self.ultraFree = blocksCodeApps ? { false } : ultraFree
+        self.unrestricted = blocksCodeApps ? { false } : unrestricted
         self.now = now
         self.pasteboard = pasteboard
+        self.blocksCodeApps = blocksCodeApps
+        self.frontmost = frontmost
     }
 
     /// Another app can promise the pasteboard's text and be slow to hand it over, so the read is not waited on past a second.
@@ -938,6 +978,8 @@ final class SafetyGate {
 
     /// `joining`: the words add to a running task, which stays overheard, or told not to send, if it was.
     func begin(request: String, joining: Bool = false) {
+        // An outside agent's words never grant permissions, even if a caller passes them here.
+        let request = blocksCodeApps ? "" : request
         // Scanned once: on a very long prompt each scan takes a noticeable moment.
         let forbids = RiskRules.forbidsSending(request)
         let grants = RiskRules.granted(by: request, askBeforeSending: askBeforeSending(), forbidden: forbids)
@@ -1014,9 +1056,9 @@ final class SafetyGate {
 
     var isOverheard: Bool { lock.withLock { overheard } }
 
-    /// Unrestricted mode, unless the request was only overheard.
+    /// Unrestricted mode, unless the request was only overheard or from a terminal agent.
     var asksNothing: Bool {
-        unrestricted() && lock.withLock { !overheard }
+        !blocksCodeApps && unrestricted() && lock.withLock { !overheard }
     }
 
     /// A send or post still asks when the user's words held it back.
@@ -1056,12 +1098,31 @@ final class SafetyGate {
         switch action {
         case .click, .key:
             probed = await probe(action)
+            if blocksCodeApps {
+                if case .click = action {
+                    // With no screen picture yet there is nothing to check the point against.
+                    guard let probed else { throw GlideError("Call look first, then click.") }
+                    if probed.isGlide { throw GlideError("Terminal agents cannot click inside Glide.") }
+                }
+                try await refuseCodeApp(on: probed)
+            }
             if !said { try refuseHandsOff(action, on: probed) }
             if TypedRules.runsCode(probed?.app ?? "") {
                 try await checkInCodeApp(action, label: label, said: said, probed: probed, ask: ask)
             }
         case let .open(address, app):
             lock.withLock { typed = nil }
+            if blocksCodeApps {
+                if Self.outsideOpensGlide(address, app: app) {
+                    throw GlideError("Terminal agents cannot open Glide.")
+                }
+                if Self.outsideRunsProgram(address) {
+                    throw GlideError("Terminal agents cannot open scripts or executable files.")
+                }
+                if app.map(TypedRules.namedAppRunsCode) == true {
+                    throw GlideError("Terminal agents cannot open items in apps that run code.")
+                }
+            }
             // A terminal or editor given a file can run it, whatever the file is called.
             if WebAddress.runsProgram(address) || app.map(TypedRules.namedAppRunsCode) == true {
                 try await confirmed("Open “\(address.prefix(300))”? Opening it can run a program.", action, probed: nil, ask: ask)
@@ -1072,6 +1133,7 @@ final class SafetyGate {
         case let .type(text):
             let found = await probe(action)
             let app = found?.app ?? ""
+            if blocksCodeApps { try await refuseCodeApp(on: found) }
             if !said { try refuseHandsOff(action, on: found) }
             if let risk = RiskRules.risk(of: action, on: found) {
                 throw GlideError("a button that can \(risk.rawValue) has the focus, and typing would press it, so nothing was typed. Click a text field first.")
@@ -1184,18 +1246,91 @@ final class SafetyGate {
 
     private static let click = 12.0
 
+    private static let outsideScriptExtensions: Set<String> = [
+        "py", "rb", "pl", "js", "mjs", "cjs", "ts", "zsh", "bash", "fish", "ksh", "csh", "dmg", "bin", "run", "jar",
+    ]
+
+    private static func outsideRunsProgram(_ address: String) -> Bool {
+        if WebAddress.runsProgram(address) { return true }
+        var path = (address.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+        if let url = URL(string: path), let scheme = url.scheme {
+            guard scheme.lowercased() == "file" else { return false }
+            path = url.path
+        }
+        let resolved = (path as NSString).resolvingSymlinksInPath
+        if resolved != path, WebAddress.runsProgram(resolved) { return true }
+        return outsideScriptExtensions.contains((resolved as NSString).pathExtension.lowercased())
+    }
+
+    static func outsideOpensGlide(_ address: String,
+                                  app: String?,
+                                  bundleID: String? = Bundle.main.bundleIdentifier,
+                                  bundleURL: URL = Bundle.main.bundleURL,
+                                  blocksOpening: (_ target: String, _ app: String?, _ list: [String: String]) -> Bool = { NeverTouch.blocksOpening($0, app: $1, in: $2) }) -> Bool {
+        var list: [String: String] = ["dev.glide.app": "Glide"]
+        let appURL = bundleURL.pathExtension == "app" ? bundleURL.resolvingSymlinksInPath() : nil
+        let appName = appURL.map { $0.deletingPathExtension().lastPathComponent } ?? "Glide"
+        if let bundleID, !bundleID.isEmpty, bundleID != "com.apple.dt.xctest.tool" {
+            list[bundleID] = appName
+        }
+        if blocksOpening(address, app, list) { return true }
+        let ids = Set(list.keys.map { $0.lowercased() })
+        func matchesGlidePath(_ raw: String) -> Bool {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return false }
+            if ids.contains(trimmed.lowercased()) { return true }
+            var path = (trimmed as NSString).expandingTildeInPath
+            if let url = URL(string: trimmed), url.isFileURL { path = url.path }
+            guard path.hasPrefix("/") else { return false }
+            let resolved = (path as NSString).resolvingSymlinksInPath
+            if let appPath = appURL?.path, resolved == appPath || resolved.hasPrefix(appPath + "/") { return true }
+            let lower = resolved.lowercased()
+            if (resolved as NSString).lastPathComponent.lowercased() == "glide.app" || lower.contains("/glide.app/") { return true }
+            if let found = Bundle(path: resolved)?.bundleIdentifier?.lowercased(), ids.contains(found) { return true }
+            return false
+        }
+        if matchesGlidePath(address) { return true }
+        if let app, matchesGlidePath(app) { return true }
+        return false
+    }
+
+    private func refuseCodeApp(on target: ActionTarget?) async throws {
+        let frontRunsCode = await isCodeAppInFront()
+        if frontRunsCode || TypedRules.runsCode(target?.app ?? "") {
+            throw GlideError("Terminal agents cannot act inside apps that run code. Opening and looking are allowed.")
+        }
+    }
+
     /// Pressing and letting go on the same button is a click, however far the pointer moved in between.
     private func checkDrag(_ action: Action, from: CGPoint, to: CGPoint, ask: (String) async -> ConfirmAnswer) async throws -> Risk? {
-        if !asksNothing {
-            lock.withLock { typed = nil }
-            if let drop = await probe(action), TypedRules.runsCode(drop.app), !TypedRules.movesItsOwnWindow(drop) {
-                throw GlideError("Glide does not drop anything into an app that can run it. To move or resize a window, use the window step.")
+        if blocksCodeApps || !asksNothing {
+            let drop = await probe(action)
+            if blocksCodeApps {
+                if drop?.isGlide == true || drop?.dragStart?.isGlide == true {
+                    throw GlideError("Terminal agents cannot drag inside or into Glide.")
+                }
+                if await isCodeAppInFront() || TypedRules.runsCode(drop?.app ?? "") || TypedRules.runsCode(drop?.dragStart?.app ?? "") {
+                    throw GlideError("Terminal agents cannot drag inside or into apps that run code.")
+                }
+            }
+            if !asksNothing {
+                lock.withLock { typed = nil }
+                if let drop, TypedRules.runsCode(drop.app), !TypedRules.movesItsOwnWindow(drop) {
+                    throw GlideError("Glide does not drop anything into an app that can run it. To move or resize a window, use the window step.")
+                }
             }
         }
         let start = Action.click(x: from.x, y: from.y, button: "left", count: 1, modifiers: [])
         let end = Action.click(x: to.x, y: to.y, button: "left", count: 1, modifiers: [])
         if hypot(to.x - from.x, to.y - from.y) >= Self.click {
             let pressed = await probe(start), released = await probe(end)
+            if blocksCodeApps {
+                if pressed?.isGlide == true || released?.isGlide == true {
+                    throw GlideError("Terminal agents cannot drag inside or into Glide.")
+                }
+                try await refuseCodeApp(on: pressed)
+                try await refuseCodeApp(on: released)
+            }
             if !asksNothing {
                 try refuseHandsOff(start, on: pressed)
                 try refuseHandsOff(end, on: released)
@@ -1292,21 +1427,39 @@ enum FocusProbe {
 }
 
 enum AXProbe {
+    private static func isGlideWindow(at point: CGPoint, passThroughNumbers: Set<Int>) -> Bool {
+        // Fail closed when macOS does not return the window list.
+        guard let windows = NeverTouch.windows() else { return true }
+        return PassThroughWindow.isGlideWindow(at: point, in: windows, passThroughNumbers: passThroughNumbers)
+    }
+
     static func target(for action: Action, on desktop: MacDesktop) async -> ActionTarget? {
-        var app = await MainActor.run { NSWorkspace.shared.frontmostApplication }
+        let needsWindowCheck: Bool
+        switch action {
+        case .click, .drag: needsWindowCheck = true
+        default: needsWindowCheck = false
+        }
+        let (frontApp, ignoredWindows) = await MainActor.run { () -> (NSRunningApplication?, Set<Int>) in
+            let ignored: Set<Int> = needsWindowCheck ? Set((NSApp?.windows ?? []).filter(\.ignoresMouseEvents).map(\.windowNumber)) : []
+            return (NSWorkspace.shared.frontmostApplication, ignored)
+        }
+        var app = frontApp
         var element: AXUIElement?
         var bundle = app?.bundleIdentifier ?? ""
         var defaultButton = ""
         var pressedByReturn: AXUIElement?
+        var hitsGlide = false
         switch action {
         case let .drag(fromX, fromY, x, y):
             guard let p = desktop.screenRect(x: x, y: y, width: 0, height: 0)?.origin else { return ActionTarget(app: bundle) }
-            var drop = ActionTarget(app: owner(at: p, else: bundle).app, window: window(at: p)?.number)
+            var drop = ActionTarget(app: owner(at: p, else: bundle).app, window: window(at: p)?.number,
+                                    isGlide: isGlideWindow(at: p, passThroughNumbers: ignoredWindows))
             if let s = desktop.screenRect(x: fromX, y: fromY, width: 0, height: 0)?.origin {
                 let (startApp, hit) = owner(at: s, else: bundle)
                 let w = window(at: s)
                 drop.dragStart = DragStart(app: startApp, role: hit.flatMap { value($0, kAXRoleAttribute) as? String } ?? "",
-                                           window: w?.number, frame: w?.bounds ?? .null, point: s)
+                                           window: w?.number, frame: w?.bounds ?? .null, point: s,
+                                           isGlide: isGlideWindow(at: s, passThroughNumbers: ignoredWindows))
             }
             return drop
         case .key, .type:
@@ -1323,12 +1476,13 @@ enum AXProbe {
         switch action {
         case let .click(x, y, _, _, _):
             guard let p = desktop.screenRect(x: x, y: y, width: 0, height: 0)?.origin else { return nil }
-            if let prompt = SystemPrompt.app(at: p) { return ActionTarget(app: prompt) }
+            hitsGlide = isGlideWindow(at: p, passThroughNumbers: ignoredWindows)
+            if let prompt = SystemPrompt.app(at: p) { return ActionTarget(app: prompt, isGlide: hitsGlide) }
             element = AXAccess.element(at: p, timeout: 0.6)
             // Terminals with little Accessibility give no element; the app under the point still decides the code-app rules.
             guard element != nil else {
                 let owner = SilentPress.owner(of: p).flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
-                return ActionTarget(app: owner ?? bundle)
+                return ActionTarget(app: owner ?? bundle, isGlide: hitsGlide)
             }
             var pid: pid_t = 0
             if let element, AXUIElementGetPid(element, &pid) == .success {
@@ -1352,7 +1506,7 @@ enum AXProbe {
         }
         let button = RiskRules.isAnswer(defaultButton) ? pressedByReturn : nil
         guard let element else {
-            return framed(ActionTarget(app: bundle, defaultButton: defaultButton, dialog: button.map(dialogText) ?? ""), action, nil, pressedByReturn)
+            return framed(ActionTarget(app: bundle, defaultButton: defaultButton, dialog: button.map(dialogText) ?? "", isGlide: hitsGlide), action, nil, pressedByReturn)
         }
         let role = value(element, kAXRoleAttribute) as? String ?? ""
         var keys = [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute, kAXHelpAttribute]
@@ -1364,7 +1518,7 @@ enum AXProbe {
                 .compactMap { value($0, kAXValueAttribute) as? String }.filter { !$0.isEmpty }
         }
         let subrole = read(element, kAXSubroleAttribute)
-        var target = ActionTarget(app: bundle, role: role, subrole: subrole.value as? String ?? "", names: names, defaultButton: defaultButton)
+        var target = ActionTarget(app: bundle, role: role, subrole: subrole.value as? String ?? "", names: names, defaultButton: defaultButton, isGlide: hitsGlide)
         if ["AXTextField", "AXTextArea", "AXComboBox"].contains(role), !target.isPassword {
             let protected = read(element, NSAccessibility.Attribute.containsProtectedContent.rawValue)
             if protected.value as? Bool == true {
