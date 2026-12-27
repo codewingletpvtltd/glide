@@ -15,9 +15,9 @@ A menu bar assistant for macOS that hears your request, looks at your screen, th
 
 [Install](#install) · [Use](#use) · [Terminal agents](#use-it-from-your-terminal-agent) · [Safety](#safety) · [Privacy](#what-leaves-your-mac) · [Help](#troubleshooting)
 
-<a href="docs/media/glide-launch.mp4"><img src="docs/media/glide-launch-poster.jpg" width="720" alt="Watch the Glide launch video (88 seconds)"></a>
+https://github.com/user-attachments/assets/19267b71-c91b-41af-8296-e1a7d3a49146
 
-<sub><a href="docs/media/glide-launch.mp4">▶ Watch the launch video (88 seconds)</a></sub>
+<sub>The Glide launch video (88 seconds)</sub>
 
 </div>
 
@@ -25,11 +25,9 @@ A menu bar assistant for macOS that hears your request, looks at your screen, th
 
 Glide on [Human Benchmark](https://humanbenchmark.com), recorded live on a Mac and driven by Claude Code:
 
-<p align="center">
-  <a href="docs/media/glide-benchmark.mp4"><img src="docs/media/glide-benchmark-poster.jpg" width="720" alt="Watch the benchmark video (27 seconds): reaction time 184 ms, Aim Trainer 30 of 30, typing 1246 words a minute, sequence memory level 7"></a>
-  <br>
-  <sub><a href="docs/media/glide-benchmark.mp4">▶ Watch the benchmark video (27 seconds)</a></sub>
-</p>
+https://github.com/user-attachments/assets/0f5516a8-121d-4fa2-81c1-45304ee450fc
+
+<p align="center"><sub>27 seconds: reaction time 184 ms, Aim Trainer 30 of 30, typing 1246 words a minute, sequence memory level 7</sub></p>
 
 ## Install
 
