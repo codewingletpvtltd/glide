@@ -15,9 +15,9 @@ A menu bar assistant for macOS that hears your request, looks at your screen, th
 
 [Install](#install) · [Use](#use) · [Terminal agents](#use-it-from-your-terminal-agent) · [Safety](#safety) · [Privacy](#what-leaves-your-mac) · [Help](#troubleshooting)
 
-<a href="docs/media/glide-launch.mp4"><img src="docs/media/glide-launch-poster.jpg" width="720" alt="Watch the Glide launch video (73 seconds)"></a>
+<a href="docs/media/glide-launch.mp4"><img src="docs/media/glide-launch-poster.jpg" width="720" alt="Watch the Glide launch video (88 seconds)"></a>
 
-<sub><a href="docs/media/glide-launch.mp4">▶ Watch the launch video (73 seconds)</a></sub>
+<sub><a href="docs/media/glide-launch.mp4">▶ Watch the launch video (88 seconds)</a></sub>
 
 </div>
 
