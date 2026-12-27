@@ -13,8 +13,12 @@ private final class NoDesktop: Desktop {
 private final class Cards: Presenter {
     private let lock = NSLock()
     private var texts: [String] = []
+    var holds = false
     var shown: [String] { lock.withLock { texts } }
-    func show(_ text: String) async { lock.withLock { texts.append(text) } }
+    func show(_ text: String) async {
+        lock.withLock { texts.append(text) }
+        if holds { try? await Task.sleep(nanoseconds: 2_000_000_000) }
+    }
     func highlight(x: Double, y: Double, width: Double, height: Double, label: String) async {}
     func confirm(_ summary: String) async -> ConfirmAnswer { .no }
 }
@@ -68,6 +72,16 @@ struct MCPServerTests {
                 done.resume(returning: (String(decoding: got, as: UTF8.self), closed))
             }
         }
+    }
+
+    /// The model's program waits for this answer, so a stop must not leave its request hanging.
+    @Test func aCallTheUserStoppedIsStillAnswered() async throws {
+        let server = try await server()
+        cards.holds = true
+        async let reply = talk(server.port, [request("slow", token: server.token)])
+        #expect(await TestSetup.until(3) { !cards.shown.isEmpty })
+        server.cancelCalls()
+        #expect(await reply.text.hasPrefix("HTTP/1.1 200"))
     }
 
     @Test func withoutTheTokenNothingRuns() async throws {

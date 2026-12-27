@@ -439,11 +439,58 @@ struct UpdaterTests {
         #expect(text.split(separator: "\n").allSatisfy { $0.contains("line ") })
     }
 
-    @Test func pressingInstallWaitsForWorkInProgressButNotForTheUserToLeave() {
-        #expect(Updater.quietEnough(now: true, free: true, idle: false, userIdle: false))
-        #expect(!Updater.quietEnough(now: true, free: false, idle: true, userIdle: true))
-        #expect(!Updater.quietEnough(now: false, free: true, idle: true, userIdle: false))
-        #expect(!Updater.quietEnough(now: false, free: true, idle: false, userIdle: true))
+    @Test func talkInTheRoomStopsHoldingAnUpdateOnceTheMacIsLeftAlone() {
+        #expect(Updater.speechHolds(heard: true, inputIdle: 120))
+        #expect(!Updater.speechHolds(heard: true, inputIdle: 600))
+        #expect(!Updater.speechHolds(heard: false, inputIdle: 0))
+    }
+
+    @Test func aCheckThatGotNoAnswerIsTriedAgainInHalfAnHour() {
+        let now = Date()
+        let stamp = Updater.stampAfterNoAnswer(now)
+        #expect(!UpdateCheck.isDue(last: stamp, now: now.addingTimeInterval(600), jitter: 0))
+        #expect(UpdateCheck.isDue(last: stamp, now: now.addingTimeInterval(1800), jitter: 0))
+    }
+
+    @Test func anAnswerStillWantedHoldsAnAutomaticUpdate() {
+        let now = Date()
+        #expect(Updater.answerHolds(cardShown: true, replyWantedUntil: .distantPast, inputIdle: 0, now: now))
+        #expect(Updater.answerHolds(cardShown: false, replyWantedUntil: now.addingTimeInterval(60), inputIdle: 900, now: now))
+        #expect(!Updater.answerHolds(cardShown: true, replyWantedUntil: .distantPast, inputIdle: 600, now: now))
+        #expect(!Updater.answerHolds(cardShown: false, replyWantedUntil: .distantPast, inputIdle: 0, now: now))
+    }
+
+    @Test func onlyAClickOnAReadyVersionRestartsOverRunningWork() {
+        func may(_ manual: Bool, _ now: Bool, idle: Bool = false, free: Bool = false, canQuit: Bool = true) -> Bool {
+            Updater.mayQuit(manual: manual, now: now, idle: idle, free: free, canQuit: canQuit)
+        }
+        #expect(may(true, true))
+        #expect(!may(true, true, idle: true, free: true, canQuit: false))
+        // A click that still had to download waits for work begun meanwhile, but not for Glide to be left.
+        #expect(!may(true, false))
+        #expect(may(true, false, free: true))
+        #expect(!may(false, false, free: true))
+        #expect(may(false, false, idle: true))
+    }
+
+    @Test @MainActor func theMenuSaysWhereAnUpdateStands() {
+        #expect(MenuPanel.updateRow(.downloading("2.0.9", 40))?.detail == "40% downloaded")
+        #expect(MenuPanel.updateRow(.installing("2.0.9"))?.action == .busy)
+        #expect(MenuPanel.updateRow(.ready("2.0.9"))?.action == .install)
+        #expect(MenuPanel.updateRow(.checking, asked: true)?.action == .busy)
+        #expect(MenuPanel.updateRow(.failed, asked: true)?.action == .settings)
+    }
+
+    @Test func onlyACheckThatNeverReachedTheDownloadIsRetriedSoon() {
+        let now = Date()
+        #expect(Updater.stampAfterFailure(.noAnswer, downloading: false, now: now) == Updater.stampAfterNoAnswer(now))
+        #expect(Updater.stampAfterFailure(.noAnswer, downloading: true, now: now) == now)
+        #expect(Updater.stampAfterFailure(.notChecked, downloading: false, now: now) == now)
+    }
+
+    @Test func anInstallThatHasToWaitGivesTheButtonBack() {
+        #expect(Updater.held(.installing("2.0.9")) == .ready("2.0.9"))
+        #expect(Updater.held(.confirm("3.0.0")) == .confirm("3.0.0"))
     }
 
     @Test func aVerySlowDownloadHasTimeToFinish() {

@@ -66,6 +66,7 @@ private final class ListDesktop: Desktop {
 private final class Answer: Presenter {
     var asked = 0
     var says = ConfirmAnswer.no
+    var onConfirm: (() -> Void)?
     var canHandOver = true
     var handedOver = HandOver.done
     func handOver(_ what: String, seconds: Double) async -> HandOver { handedOver }
@@ -73,6 +74,7 @@ private final class Answer: Presenter {
     func highlight(x: Double, y: Double, width: Double, height: Double, label: String) async {}
     func confirm(_ summary: String) async -> ConfirmAnswer {
         asked += 1
+        onConfirm?()
         return says
     }
 }
@@ -176,6 +178,11 @@ struct ElementControlTests {
     @Test func digitsOfOtherScriptsAreNotAPosition() {
         let text = "#1 button \"@٣,٤\" @160,100"
         #expect(Tools.normalized(text, to: CGSize(width: 320, height: 200)) == "#1 button \"@٣,٤\" @500,500")
+    }
+
+    @Test func watchNotePositionsAreNormalized() {
+        let text = "Step 1: changed, in order: @160,100; @80,50"
+        #expect(Tools.normalized(text, to: CGSize(width: 320, height: 200)) == "Step 1: changed, in order: @500,500; @250,250")
     }
 
     @Test func theFrameSizeComesFromTheDisplayWhenItIsKnown() async throws {
@@ -380,6 +387,21 @@ struct ElementControlTests {
         #expect(out?.map { $0["y"] as? Double } == [100, 300])
     }
 
+    @Test func aGeminiClickWhenTargetIsScaledToTheFrame() throws {
+        let args: [String: Any] = ["actions": [["do": "click_when", "x": 100, "y": 200, "width": 500, "height": 500,
+                                                "at_x": 250, "at_y": 500, "start_x": 750, "start_y": 250]]]
+        let out = try #require(Tools.scaled(args, to: CGSize(width: 1000, height: 600))["actions"] as? [[String: Any]])
+        let step = try #require(out.first)
+        #expect(step["at_x"] as? Double == 250)
+        #expect(step["at_y"] as? Double == 300)
+        #expect(step["start_x"] as? Double == 750)
+        #expect(step["start_y"] as? Double == 150)
+        #expect(step["x"] as? Double == 100)
+        #expect(step["y"] as? Double == 120)
+        #expect(step["width"] as? Double == 500)
+        #expect(step["height"] as? Double == 300)
+    }
+
     @Test func aClickOnAChangedSpotIsRefusedTwiceAtMost() async throws {
         let tools = tools()
         _ = try await tools.screen()
@@ -527,5 +549,570 @@ struct AXAccessTests {
             if banned.contains(where: text.contains) { offenders.append(file.lastPathComponent) }
         }
         #expect(offenders == [], "create Accessibility roots through AXAccess")
+    }
+}
+
+private final class WatchDesktop: Desktop {
+    var bounds: CGRect? = CGRect(x: 0, y: 0, width: 320, height: 200)
+    /// Dark boxes drawn on each capture() call, in order; the last stays once exhausted.
+    var script: [[(rect: CGRect, grey: CGFloat)]] = [[]]
+    var generation = 0
+    var onCapture: ((Int) -> Void)?
+    var listed: [UIElement] = []
+    private var captures = 0
+    var performed: [Action] = []
+    var captureTimes: [Date] = []
+    var clickTimes: [Date] = []
+
+    func setScript(_ next: [[(rect: CGRect, grey: CGFloat)]]) {
+        script = next
+        captures = 0
+    }
+
+    func frame() async throws -> Data {
+        try await capture()
+    }
+
+    func capture() async throws -> Data {
+        captureTimes.append(Date())
+        let call = captures
+        onCapture?(call)
+        let index = min(call, max(0, script.count - 1))
+        captures += 1
+        let size = CGRect(x: 0, y: 0, width: 320, height: 200)
+        var image = CIImage(color: .white).cropped(to: size)
+        if !script.isEmpty {
+            for box in script[index] {
+                let flipped = CGRect(x: box.rect.minX, y: size.height - box.rect.maxY, width: box.rect.width, height: box.rect.height)
+                let color = CIColor(red: box.grey, green: box.grey, blue: box.grey)
+                image = CIImage(color: color).cropped(to: flipped).composited(over: image)
+            }
+        }
+        return try jpeg(image)
+    }
+
+    func zoom(x: Double, y: Double, width: Double, height: Double) async throws -> Data { try await capture() }
+    func perform(_ action: Action) async throws {
+        if case .click = action { clickTimes.append(Date()) }
+        performed.append(action)
+    }
+    func frameBounds() -> CGRect? { bounds }
+    func captureGeneration() -> Int { generation }
+    func elements() async -> ElementTable? { ElementTable(app: "Demo", elements: listed) }
+    func settle() async {}
+    func context() async -> String { "Frontmost app: Demo" }
+}
+
+struct WatchAndClickWhenTests {
+    private let desktop = WatchDesktop()
+    private let presenter = Answer()
+
+    private func tools(probe: @escaping (Action) async -> ActionTarget? = { _ in nil }, hold: Hold = Hold(), elementsOn: Bool = false,
+                       windowOwner: @escaping (CGPoint) -> pid_t? = { _ in 42 }) -> Tools {
+        Tools(desktop: desktop, presenter: presenter,
+              gate: SafetyGate(probe: probe, askBeforeSending: { false }, secureInput: { false }),
+              hold: hold, elementControl: { elementsOn }, windowOwner: windowOwner)
+    }
+
+    private func words(_ reply: [String: Any]) -> String {
+        (reply["content"] as? [[String: Any]] ?? []).compactMap { $0["text"] as? String }.joined(separator: "\n")
+    }
+
+    private func images(_ reply: [String: Any]) -> [Data] {
+        (reply["content"] as? [[String: Any]] ?? []).compactMap {
+            guard $0["type"] as? String == "image", let encoded = $0["data"] as? String else { return nil }
+            return Data(base64Encoded: encoded)
+        }
+    }
+
+    @Test func watchReturnsEventsInOrderIncludingTheSameSpotTwice() async throws {
+        let spotA = CGRect(x: 40, y: 40, width: 32, height: 32)
+        let spotB = CGRect(x: 200, y: 120, width: 32, height: 32)
+        let gap = Array(repeating: [(rect: CGRect, grey: CGFloat)](), count: 7)
+        desktop.script = Array(repeating: [], count: 10)
+            + [[(spotA, 0)]] + gap
+            + [[(spotB, 0)]] + gap
+            + [[(spotA, 0)]] + [[]]
+        let reply = await tools().call("act", ["actions": [["do": "watch", "x": 0, "y": 0, "width": 320, "height": 200, "seconds": 8]]])
+        #expect(reply["isError"] as? Bool != true)
+        let text = words(reply)
+        #expect(text.contains("Step 1: changed, in order: "))
+        let points = text.components(separatedBy: "changed, in order: ").last?
+            .components(separatedBy: "\n").first?
+            .components(separatedBy: "; ")
+            .compactMap { part -> CGPoint? in
+                guard part.hasPrefix("@") else { return nil }
+                let nums = part.dropFirst().split(separator: ",").compactMap { Double($0) }
+                return nums.count == 2 ? CGPoint(x: nums[0], y: nums[1]) : nil
+            } ?? []
+        try #require(points.count == 3)
+        #expect(abs(points[0].x - 56) <= 8 && abs(points[0].y - 56) <= 8)
+        #expect(abs(points[1].x - 216) <= 8 && abs(points[1].y - 136) <= 8)
+        #expect(abs(points[2].x - 56) <= 8 && abs(points[2].y - 56) <= 8)
+    }
+
+    @Test func watchCountsASpotThatFadesInPiecesOnce() async throws {
+        let spot = CGRect(x: 40, y: 40, width: 80, height: 80)
+        let left = CGRect(x: 40, y: 40, width: 8, height: 80), right = CGRect(x: 112, y: 40, width: 8, height: 80)
+        desktop.script = Array(repeating: [], count: 10) + [[(spot, 0)], [(spot, 0)], [(left, 0), (right, 0)], [(right, 0)], []]
+        let reply = await tools().call("act", ["actions": [["do": "watch", "x": 0, "y": 0, "width": 320, "height": 200, "seconds": 8]]])
+        let list = words(reply).components(separatedBy: "changed, in order: ").last?.components(separatedBy: "\n").first ?? ""
+        #expect(list == "@80,80")
+    }
+
+    @Test func watchEndsEarlyWhenASpotStays() async throws {
+        let spotA = CGRect(x: 40, y: 40, width: 32, height: 32)
+        desktop.script = Array(repeating: [], count: 10) + [[(spotA, 0)]]
+        let began = Date()
+        let reply = await tools().call("act", ["actions": [["do": "watch", "x": 0, "y": 0, "width": 320, "height": 200, "seconds": 10]]])
+        #expect(Date().timeIntervalSince(began) < 8)
+        #expect(reply["isError"] as? Bool != true)
+        #expect(words(reply).contains("Step 1: changed, in order: @"))
+    }
+
+    @Test func watchIgnoresChangesBeforeInitialStillness() async throws {
+        let pulse = CGRect(x: 40, y: 40, width: 32, height: 32)
+        let real = CGRect(x: 200, y: 120, width: 32, height: 32)
+        desktop.script = [[(pulse, 0)]] + Array(repeating: [], count: 10) + [[(real, 0)], []]
+        let reply = await tools().call("act", ["actions": [["do": "watch", "x": 0, "y": 0, "width": 320, "height": 200, "seconds": 6]]])
+        #expect(reply["isError"] as? Bool != true)
+        let points = words(reply).components(separatedBy: "changed, in order: ").last?
+            .components(separatedBy: "\n").first?
+            .components(separatedBy: "; ") ?? []
+        try #require(points.count == 1)
+        let nums = points[0].dropFirst().split(separator: ",").compactMap { Double($0) }
+        try #require(nums.count == 2)
+        #expect(abs(nums[0] - 216) <= 8 && abs(nums[1] - 136) <= 8)
+    }
+
+    @Test func watchDoesNotEndEventOnBriefGap() async throws {
+        let spotA = CGRect(x: 40, y: 40, width: 32, height: 32)
+        // One blank poll (~40 ms) is shorter than the 150 ms gone grace period, so this stays one event.
+        desktop.script = Array(repeating: [], count: 10) + [[(spotA, 0)], [], [(spotA, 0)], []]
+        let reply = await tools().call("act", ["actions": [["do": "watch", "x": 0, "y": 0, "width": 320, "height": 200, "seconds": 6]]])
+        #expect(reply["isError"] as? Bool != true)
+        let points = words(reply).components(separatedBy: "changed, in order: ").last?
+            .components(separatedBy: "\n").first?
+            .components(separatedBy: "; ") ?? []
+        #expect(points.count == 1)
+    }
+
+    @Test func watchReturnsCroppedImageOfFirstChangeAndNoneWhenQuiet() async throws {
+        let region = CGRect(x: 20, y: 30, width: 120, height: 100)
+        desktop.script = [[]]
+        let quiet = await tools().call("act", ["actions": [["do": "watch", "x": 20, "y": 30, "width": 120, "height": 100, "seconds": 1]]])
+        #expect(words(quiet).contains("nothing changed there."))
+        #expect(words(quiet).lowercased().contains("short flashes"))
+        #expect(images(quiet).count == 1)
+
+        let spot = CGRect(x: 40, y: 50, width: 32, height: 32)
+        desktop.setScript(Array(repeating: [], count: 10) + [[(spot, 0)], [(spot, 0)], [(spot, 0)], []])
+        let changed = await tools().call("act", ["actions": [["do": "watch", "x": 20, "y": 30, "width": 120, "height": 100, "seconds": 5]]])
+        #expect(changed["isError"] as? Bool != true)
+        let pics = images(changed)
+        try #require(pics.count == 2)
+        let crop = try Raster(jpeg: pics[1])
+        #expect(crop.width == Int(region.width) && crop.height == Int(region.height))
+        let cropCommon = try #require(crop.dominantGrey(in: CGRect(x: 0, y: 0, width: crop.width, height: crop.height)))
+        #expect(crop.pixels.contains { abs(Double($0) - cropCommon) > 30 })
+    }
+
+    @Test func clickWhenClicksTheNewlyAppearedSpot() async throws {
+        // Still for 0.3s, then a dark spot appears alongside a faint grey smudge; picks the darkest (least like white).
+        let smudge = CGRect(x: 40, y: 40, width: 32, height: 32)
+        let dark = CGRect(x: 200, y: 100, width: 32, height: 32)
+        desktop.script = Array(repeating: [], count: 10) + [[(smudge, 0.75), (dark, 0.0)]]
+        let reply = await tools().call("act", ["actions": [["do": "click_when", "x": 0, "y": 0, "width": 320, "height": 200, "times": 1, "seconds": 3]]])
+        #expect(reply["isError"] as? Bool != true)
+        #expect(words(reply).contains("Step 1: clicked 1 of 1 times."))
+        guard case let .click(x, y, _, _, _)? = desktop.performed.first else {
+            Issue.record("expected a click"); return
+        }
+        #expect(abs(x - 216) <= 8 && abs(y - 116) <= 8)
+    }
+
+    @Test func clickWhenWithExplicitCoordinatesClicksThatPoint() async throws {
+        let spot = CGRect(x: 200, y: 100, width: 32, height: 32)
+        desktop.script = Array(repeating: [], count: 10) + [[(spot, 0.0)]]
+        let reply = await tools().call("act", ["actions": [
+            ["do": "click_when", "x": 0, "y": 0, "width": 320, "height": 200, "at_x": 50, "at_y": 60, "times": 1, "seconds": 3],
+        ]])
+        #expect(reply["isError"] as? Bool != true)
+        #expect(words(reply).contains("Step 1: clicked 1 of 1 times."))
+        guard case let .click(x, y, _, _, _)? = desktop.performed.first else {
+            Issue.record("expected a click"); return
+        }
+        #expect(x == 50 && y == 60)
+    }
+
+    @Test func clickWhenTimesOutWithCountOfCompletedClicks() async throws {
+        let spot = CGRect(x: 120, y: 80, width: 32, height: 32)
+        desktop.script = Array(repeating: [], count: 10) + [[(spot, 0.0)]]
+        let reply = await tools().call("act", ["actions": [
+            ["do": "click_when", "x": 0, "y": 0, "width": 320, "height": 200, "times": 2, "seconds": 3],
+        ]])
+        #expect(reply["isError"] as? Bool == true)
+        #expect(words(reply).contains("clicked 1 of 2 times"))
+        #expect(desktop.performed.count == 1)
+    }
+
+    @Test func clickWhenStopsOnHold() async throws {
+        let hold = Hold()
+        desktop.script = [[]]
+        Task {
+            try await Task.sleep(nanoseconds: 120_000_000)
+            _ = hold.take()
+        }
+        let reply = await tools(hold: hold).call("act", ["actions": [
+            ["do": "click_when", "x": 0, "y": 0, "width": 320, "height": 200, "times": 1, "seconds": 10],
+        ]])
+        #expect(reply["isError"] as? Bool == true)
+        #expect(words(reply).contains("started using the Mac"))
+        #expect(desktop.performed.isEmpty)
+    }
+
+    @Test func clickWhenIsRefusedWhenTheGateRefusesAClick() async throws {
+        let spot = CGRect(x: 120, y: 80, width: 32, height: 32)
+        desktop.script = Array(repeating: [], count: 10) + [[(spot, 0.0)]]
+        let reply = await tools(probe: { _ in ActionTarget(app: "x", role: "AXButton", names: ["Send"]) }).call("act", ["actions": [
+            ["do": "click_when", "x": 0, "y": 0, "width": 320, "height": 200, "times": 1, "seconds": 3],
+        ]])
+        #expect(presenter.asked == 1)
+        #expect(desktop.performed.isEmpty)
+        #expect(reply["isError"] as? Bool == true)
+    }
+
+    @Test func clickWhenAtAPointStillAsksWhenOnlyTheListedTextNamesARisk() async throws {
+        desktop.listed = [UIElement(id: 1, role: "button", name: "Send", rect: CGRect(x: 100, y: 60, width: 80, height: 60))]
+        desktop.script = Array(repeating: [], count: 10) + [[(CGRect(x: 120, y: 80, width: 32, height: 32), 0.0)]]
+        let tools = tools(probe: { _ in ActionTarget(app: "x", role: "AXButton", names: []) }, elementsOn: true)
+        _ = await tools.call("look", [:])
+        desktop.setScript(desktop.script)
+        _ = await tools.call("act", ["actions": [
+            ["do": "click_when", "x": 0, "y": 0, "width": 320, "height": 200, "at_x": 136, "at_y": 96, "times": 1, "seconds": 3],
+        ]])
+        #expect(presenter.asked == 1)
+        #expect(desktop.performed.isEmpty)
+    }
+
+    @Test func clickWhenSkipsVanishedTargetAndClicksNext() async throws {
+        let spotA = CGRect(x: 40, y: 40, width: 32, height: 32)
+        let spotB = CGRect(x: 200, y: 120, width: 32, height: 32)
+        desktop.script = Array(repeating: [], count: 10) + [[(spotA, 0)], [], [(spotB, 0)]]
+        let reply = await tools().call("act", ["actions": [["do": "click_when", "x": 0, "y": 0, "width": 320, "height": 200, "times": 2, "seconds": 3]]])
+        #expect(reply["isError"] as? Bool != true)
+        #expect(words(reply).contains("Step 1: clicked 2 of 2 times."))
+        try #require(desktop.performed.count == 2)
+        guard case let .click(x1, y1, _, _, _) = desktop.performed[0],
+              case let .click(x2, y2, _, _, _) = desktop.performed[1] else {
+            Issue.record("expected two clicks"); return
+        }
+        #expect(abs(x1 - 56) <= 8 && abs(y1 - 56) <= 8)
+        #expect(abs(x2 - 216) <= 8 && abs(y2 - 136) <= 8)
+    }
+
+    @Test func clickWhenRepeatsSameSpotThreeTimes() async throws {
+        let spotA = CGRect(x: 120, y: 80, width: 32, height: 32)
+        desktop.script = Array(repeating: [], count: 10) + [[(spotA, 0)], [], [(spotA, 0)], [], [(spotA, 0)]]
+        let reply = await tools().call("act", ["actions": [["do": "click_when", "x": 0, "y": 0, "width": 320, "height": 200, "times": 3, "seconds": 3]]])
+        #expect(reply["isError"] as? Bool != true)
+        #expect(words(reply).contains("Step 1: clicked 3 of 3 times."))
+        #expect(desktop.performed.count == 3)
+    }
+
+    @Test func clickWhenScoresByContrastTimesArea() async throws {
+        let smallDark = CGRect(x: 40, y: 40, width: 12, height: 12)
+        let largeGrey = CGRect(x: 160, y: 80, width: 80, height: 80)
+        desktop.script = Array(repeating: [], count: 10) + [[(smallDark, 0.0), (largeGrey, 0.5)]]
+        let reply = await tools().call("act", ["actions": [["do": "click_when", "x": 0, "y": 0, "width": 320, "height": 200, "times": 1, "seconds": 3]]])
+        #expect(reply["isError"] as? Bool != true)
+        guard case let .click(x, y, _, _, _)? = desktop.performed.first else {
+            Issue.record("expected a click"); return
+        }
+        #expect(abs(x - 200) <= 8 && abs(y - 120) <= 8)
+    }
+
+    @Test func clickWhenWaitsAfterClickBeforeNextCapture() async throws {
+        let spotA = CGRect(x: 40, y: 40, width: 32, height: 32)
+        let spotB = CGRect(x: 200, y: 120, width: 32, height: 32)
+        desktop.script = Array(repeating: [], count: 10) + [[(spotA, 0)], [(spotB, 0)]]
+        let reply = await tools().call("act", ["actions": [["do": "click_when", "x": 0, "y": 0, "width": 320, "height": 200, "times": 2, "seconds": 3]]])
+        #expect(reply["isError"] as? Bool != true)
+        try #require(desktop.clickTimes.count >= 1)
+        let firstClick = desktop.clickTimes[0]
+        let nextCapture = try #require(desktop.captureTimes.first { $0 > firstClick })
+        #expect(nextCapture.timeIntervalSince(firstClick) >= 0.10)
+    }
+
+    @Test func clickWhenWithStartClicksStartFirstAndReactsToNextChange() async throws {
+        let startBox = CGRect(x: 40, y: 40, width: 32, height: 32)
+        let nextBox = CGRect(x: 200, y: 120, width: 32, height: 32)
+        desktop.script = [[(startBox, 0)], [(nextBox, 0)]]
+        let reply = await tools().call("act", ["actions": [
+            ["do": "click_when", "x": 0, "y": 0, "width": 320, "height": 200, "start_x": 56, "start_y": 56, "times": 1, "seconds": 3],
+        ]])
+        #expect(reply["isError"] as? Bool != true)
+        #expect(words(reply).contains("Step 1: clicked 1 of 1 times."))
+        try #require(desktop.performed.count == 2)
+        guard case let .click(x1, y1, _, _, _) = desktop.performed[0],
+              case let .click(x2, y2, _, _, _) = desktop.performed[1] else {
+            Issue.record("expected two clicks"); return
+        }
+        #expect(x1 == 56 && y1 == 56)
+        #expect(abs(x2 - 216) <= 8 && abs(y2 - 136) <= 8)
+    }
+
+    @Test func watchWithStartSeesWhatTheClickShowsAtOnce() async throws {
+        let startBox = CGRect(x: 40, y: 40, width: 32, height: 32)
+        let shown = CGRect(x: 200, y: 120, width: 32, height: 32)
+        desktop.script = [[(startBox, 0)]] + Array(repeating: [(rect: shown, grey: 0)], count: 6) + [[]]
+        let reply = await tools().call("act", ["actions": [
+            ["do": "watch", "x": 0, "y": 0, "width": 320, "height": 200, "start_x": 56, "start_y": 56, "seconds": 5],
+        ]])
+        #expect(reply["isError"] as? Bool != true)
+        #expect(words(reply).contains("@216,136"))
+        #expect(desktop.performed.count == 1)
+    }
+
+    @Test func watchAfterAConfirmedStartIgnoresWhatChangedWhileAskingAndStillWatches() async throws {
+        let startBox = CGRect(x: 40, y: 40, width: 32, height: 32)
+        let whileAsking = CGRect(x: 120, y: 40, width: 32, height: 32)
+        let shown = CGRect(x: 200, y: 120, width: 32, height: 32)
+        desktop.script = [[(startBox, 0)]]
+        presenter.says = .yes
+        presenter.onConfirm = { [desktop] in
+            desktop.setScript([[(whileAsking, 0)], [(whileAsking, 0)], [(whileAsking, 0), (shown, 0)]])
+            Thread.sleep(forTimeInterval: 1.2)
+        }
+        let reply = await tools(probe: { _ in ActionTarget(app: "x", role: "AXButton", names: ["Send"]) }).call("act", ["actions": [
+            ["do": "watch", "x": 0, "y": 0, "width": 320, "height": 200, "start_x": 56, "start_y": 56, "seconds": 1],
+        ]])
+        #expect(words(reply).contains("changed, in order: @216,136"))
+    }
+
+    @Test func watchDoesNotClickWhenTheDisplayChangesWhileRecapturingAfterACard() async throws {
+        desktop.script = [[(CGRect(x: 40, y: 40, width: 32, height: 32), 0)]]
+        presenter.says = .yes
+        presenter.onConfirm = { [desktop] in
+            desktop.onCapture = { _ in desktop.bounds = CGRect(x: 320, y: 0, width: 320, height: 200) }
+        }
+        let reply = await tools(probe: { _ in ActionTarget(app: "x", role: "AXButton", names: ["Send"]) }).call("act", ["actions": [
+            ["do": "watch", "x": 0, "y": 0, "width": 320, "height": 200, "start_x": 56, "start_y": 56, "seconds": 1],
+        ]])
+        #expect(presenter.asked == 1)
+        // The card is only reached through the gate, so a second capture happens once the delay counts.
+        #expect(reply["isError"] as? Bool == true)
+        #expect(desktop.performed.isEmpty)
+    }
+
+    @Test func clickWhenAfterACardDoesNotClickThePlaceTheTargetJustLeft() async throws {
+        let first = CGRect(x: 80, y: 80, width: 32, height: 32)
+        let asked = CGRect(x: 112, y: 80, width: 32, height: 32)
+        let moved = CGRect(x: 96, y: 112, width: 32, height: 32)
+        desktop.script = Array(repeating: [], count: 10) + [[(first, 0)], [(asked, 0)]]
+        presenter.says = .yes
+        presenter.onConfirm = { [desktop] in desktop.setScript([[(moved, 0)]]) }
+        _ = await tools(probe: { action in
+            if case let .click(x, _, _, _, _) = action, x > 120 { return ActionTarget(app: "x", role: "AXButton", names: ["Send"]) }
+            return nil
+        }).call("act", ["actions": [["do": "click_when", "x": 0, "y": 0, "width": 320, "height": 200, "times": 2, "seconds": 3]]])
+        #expect(presenter.asked == 1)
+        guard desktop.performed.count == 2, case let .click(x, y, _, _, _) = desktop.performed[1] else {
+            Issue.record("expected two clicks"); return
+        }
+        #expect(abs(x - 112) <= 6 && abs(y - 128) <= 6)
+    }
+
+    @Test func clickWhenClicksWhereTheTargetIsNowWhenItMovesBesideItself() async throws {
+        let first = CGRect(x: 80, y: 80, width: 32, height: 32)
+        let second = CGRect(x: 112, y: 80, width: 32, height: 32)
+        desktop.script = Array(repeating: [], count: 10) + [[(first, 0)], [(second, 0)]]
+        let reply = await tools().call("act", ["actions": [["do": "click_when", "x": 0, "y": 0, "width": 320, "height": 200, "times": 2, "seconds": 3]]])
+        #expect(words(reply).contains("clicked 2 of 2 times."))
+        guard desktop.performed.count == 2, case let .click(x, y, _, _, _) = desktop.performed[1] else {
+            Issue.record("expected two clicks"); return
+        }
+        #expect(abs(x - 128) <= 6 && abs(y - 96) <= 6)
+    }
+
+    @Test func clickWhenStartIsRefusedWhenTheGateRefuses() async throws {
+        let startBox = CGRect(x: 40, y: 40, width: 32, height: 32)
+        desktop.script = [[(startBox, 0)]]
+        let reply = await tools(probe: { _ in ActionTarget(app: "x", role: "AXButton", names: ["Send"]) }).call("act", ["actions": [
+            ["do": "click_when", "x": 0, "y": 0, "width": 320, "height": 200, "start_x": 56, "start_y": 56, "times": 1, "seconds": 3],
+        ]])
+        #expect(presenter.asked == 1)
+        #expect(desktop.performed.isEmpty)
+        #expect(reply["isError"] as? Bool == true)
+        #expect(words(reply).contains("clicked 0 of 1 times"))
+    }
+
+    @Test func nameHintRateLimitAndSuppressions() {
+        var hint = NameHint()
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        func shows(after seconds: TimeInterval = 0, working: Bool = false, dictating: Bool = false, dontInterrupt: Bool = false,
+                   typing: Bool = false, listening: Bool = false, locked: Bool = false,
+                   handsFree: Bool = true, speaking: Bool = false) -> Bool {
+            hint.shouldShow(now: t0.addingTimeInterval(seconds), working: working, dictating: dictating, dontInterrupt: dontInterrupt,
+                            typing: typing, listening: listening, locked: locked, handsFree: handsFree, speaking: speaking)
+        }
+        // Suppressed states do not consume the cooldown.
+        let suppressed = [
+            shows(working: true), shows(dictating: true), shows(dontInterrupt: true),
+            shows(typing: true), shows(listening: true), shows(locked: true),
+            shows(handsFree: false), shows(speaking: true),
+        ]
+        let results = [shows(), shows(after: 59), shows(after: 60)]
+        #expect(suppressed == Array(repeating: false, count: 8))
+        #expect(results == [true, false, true])
+    }
+
+    @Test func clickWhenRechecksAfterConfirmationAndSkipsVanishedSpot() async throws {
+        let spotA = CGRect(x: 40, y: 40, width: 32, height: 32)
+        let spotB = CGRect(x: 200, y: 120, width: 32, height: 32)
+        desktop.script = Array(repeating: [], count: 10) + [[(spotA, 0)]]
+        presenter.says = .yes
+        presenter.onConfirm = { [desktop] in
+            desktop.setScript([[], [(spotB, 0)]])
+        }
+        let reply = await tools(probe: { action in
+            if case let .click(x, _, _, _, _) = action, x < 100 {
+                return ActionTarget(app: "x", role: "AXButton", names: ["Send"])
+            }
+            return nil
+        }).call("act", ["actions": [
+            ["do": "click_when", "x": 0, "y": 0, "width": 320, "height": 200, "times": 1, "seconds": 3],
+        ]])
+        #expect(presenter.asked == 1)
+        #expect(reply["isError"] as? Bool != true)
+        try #require(desktop.performed.count == 1)
+        guard case let .click(x, y, _, _, _) = desktop.performed[0] else {
+            Issue.record("expected a click"); return
+        }
+        #expect(abs(x - 216) <= 8 && abs(y - 136) <= 8)
+    }
+
+    @Test func clickWhenRechecksAfterLongWaitAndSkipsVanishedSpot() async throws {
+        let spotA = CGRect(x: 40, y: 40, width: 32, height: 32)
+        let spotB = CGRect(x: 200, y: 120, width: 32, height: 32)
+        desktop.script = Array(repeating: [], count: 10) + [[(spotA, 0)]]
+        let reply = await tools(probe: { [desktop] action in
+            if case let .click(x, _, _, _, _) = action, x < 100 {
+                desktop.setScript([[], [(spotB, 0)]])
+                try? await Task.sleep(nanoseconds: 1_150_000_000)
+            }
+            return nil
+        }).call("act", ["actions": [
+            ["do": "click_when", "x": 0, "y": 0, "width": 320, "height": 200, "times": 1, "seconds": 3],
+        ]])
+        #expect(reply["isError"] as? Bool != true)
+        try #require(desktop.performed.count == 1)
+        guard case let .click(x, y, _, _, _) = desktop.performed[0] else {
+            Issue.record("expected a click"); return
+        }
+        #expect(abs(x - 216) <= 8 && abs(y - 136) <= 8)
+    }
+
+    @Test func watchStopsWhenAnotherAppCoversRegion() async throws {
+        var checks = 0
+        desktop.script = [[]]
+        let reply = await tools(windowOwner: { _ in
+            checks += 1
+            return checks >= 5 ? 99 : 42
+        }).call("act", ["actions": [
+            ["do": "watch", "x": 0, "y": 0, "width": 320, "height": 200, "seconds": 5],
+        ]])
+        #expect(reply["isError"] as? Bool == true)
+        #expect(words(reply).contains("another app's window covered"))
+    }
+
+    @Test func clickWhenStopsAndDoesNotClickWhenAnotherAppCoversRegion() async throws {
+        let spotA = CGRect(x: 40, y: 40, width: 32, height: 32)
+        var covered = false
+        desktop.script = Array(repeating: [], count: 10) + [[(spotA, 0)]]
+        desktop.onCapture = { n in if n >= 10 { covered = true } }
+        let reply = await tools(windowOwner: { _ in covered ? 99 : 42 }).call("act", ["actions": [
+            ["do": "click_when", "x": 0, "y": 0, "width": 320, "height": 200, "times": 1, "seconds": 3],
+        ]])
+        #expect(reply["isError"] as? Bool == true)
+        #expect(words(reply).contains("another app's window covered"))
+        #expect(desktop.performed.isEmpty)
+    }
+
+    @Test func topOwnerSkipsGlideAndPassThroughWindows() {
+        let box = CGRect(x: 0, y: 0, width: 200, height: 200).dictionaryRepresentation
+        let windows: [[String: Any]] = [
+            [kCGWindowOwnerPID as String: getpid(), kCGWindowOwnerName as String: "Glide", kCGWindowBounds as String: box, kCGWindowAlpha as String: 1.0],
+            [kCGWindowOwnerPID as String: pid_t(10), kCGWindowOwnerName as String: "Dock", kCGWindowBounds as String: box, kCGWindowAlpha as String: 1.0],
+            [kCGWindowOwnerPID as String: pid_t(99), kCGWindowOwnerName as String: "Other", kCGWindowBounds as String: box, kCGWindowAlpha as String: 0.0],
+            [kCGWindowOwnerPID as String: pid_t(77), kCGWindowOwnerName as String: "Safari", kCGWindowBounds as String: box, kCGWindowAlpha as String: 1.0],
+            [kCGWindowOwnerPID as String: pid_t(42), kCGWindowOwnerName as String: "Notes", kCGWindowBounds as String: box, kCGWindowAlpha as String: 1.0],
+        ]
+        #expect(AXAccess.topOwner(at: CGPoint(x: 50, y: 50), in: windows) == 77)
+        #expect(AXAccess.topOwner(at: CGPoint(x: 300, y: 300), in: windows) == nil)
+    }
+
+    @Test func captureRestartResetsRestingPictureWithoutReportingChange() async throws {
+        let spotA = CGRect(x: 40, y: 40, width: 32, height: 32)
+        desktop.script = Array(repeating: [], count: 10) + [[(spotA, 0)]]
+        desktop.onCapture = { [desktop] n in if n == 10 { desktop.generation = 1 } }
+        let watched = await tools().call("act", ["actions": [
+            ["do": "watch", "x": 0, "y": 0, "width": 320, "height": 200, "seconds": 1],
+        ]])
+        #expect(watched["isError"] as? Bool != true)
+        #expect(words(watched).contains("nothing changed there."))
+
+        desktop.generation = 0
+        desktop.setScript(Array(repeating: [], count: 10) + [[(spotA, 0)]])
+        let clicked = await tools().call("act", ["actions": [
+            ["do": "click_when", "x": 0, "y": 0, "width": 320, "height": 200, "times": 1, "seconds": 1],
+        ]])
+        #expect(clicked["isError"] as? Bool == true)
+        #expect(words(clicked).contains("clicked 0 of 1 times"))
+        #expect(desktop.performed.isEmpty)
+    }
+
+    @Test func tooSmallRegionOrTargetNamesMinimumSize() async throws {
+        let tooSmallWatch = await tools().call("act", ["actions": [
+            ["do": "watch", "x": 0, "y": 0, "width": 8, "height": 8, "seconds": 1],
+        ]])
+        #expect(tooSmallWatch["isError"] as? Bool == true)
+        let watchMsg = words(tooSmallWatch)
+        #expect(watchMsg.contains("8 cells") && watchMsg.contains("4x4") && watchMsg.contains("128"))
+
+        let tooSmallClickWhen = await tools().call("act", ["actions": [
+            ["do": "click_when", "x": 0, "y": 0, "width": 10, "height": 10, "seconds": 1],
+        ]])
+        #expect(tooSmallClickWhen["isError"] as? Bool == true)
+        #expect(words(tooSmallClickWhen).contains("128"))
+
+        let clippedSmall = await tools().call("act", ["actions": [
+            ["do": "watch", "x": 316, "y": 0, "width": 8, "height": 20, "seconds": 1],
+        ]])
+        #expect(clippedSmall["isError"] as? Bool == true)
+        #expect(words(clippedSmall).contains("128"))
+
+        let tinyTarget = CGRect(x: 40, y: 40, width: 6, height: 6)
+        desktop.script = Array(repeating: [], count: 10) + [[(tinyTarget, 0)]]
+        let timeout = await tools().call("act", ["actions": [
+            ["do": "click_when", "x": 0, "y": 0, "width": 320, "height": 200, "times": 1, "seconds": 3],
+        ]])
+        #expect(timeout["isError"] as? Bool == true)
+        let timeoutMsg = words(timeout)
+        #expect(timeoutMsg.contains("8 cells") && timeoutMsg.contains("4x4") && timeoutMsg.contains("128"))
+        #expect(desktop.performed.isEmpty)
+    }
+
+    @Test func pollIntervalSlowsInLowPowerOrSeriousThermal() {
+        #expect(Tools.pollInterval(lowPower: false, thermal: .nominal) == 40_000_000)
+        #expect(Tools.pollInterval(lowPower: false, thermal: .fair) == 40_000_000)
+        #expect(Tools.pollInterval(lowPower: true, thermal: .nominal) == 80_000_000)
+        #expect(Tools.pollInterval(lowPower: false, thermal: .serious) == 80_000_000)
+        #expect(Tools.pollInterval(lowPower: false, thermal: .critical) == 80_000_000)
+    }
+
+    @Test func agentDescribesWatchAndClickWhenAsWatchingTheScreen() {
+        #expect(Agent.describe("mcp__glide__act", ["actions": [["do": "watch"]]]) == "Watching the screen")
+        #expect(Agent.describe("mcp__glide__act", ["actions": [["do": "click_when"]]]) == "Watching the screen")
     }
 }

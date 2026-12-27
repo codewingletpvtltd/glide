@@ -176,7 +176,7 @@ final class Journal {
         var ok = true
         let ran = withReviewLock(in: home) {
             let fm = FileManager.default
-            for name in ["journal.jsonl", "usage.jsonl", "metrics.jsonl"] {
+            for name in ["journal.jsonl", "usage.jsonl", "metrics.jsonl", "outside.log"] {
                 let path = home.appendingPathComponent(name).path
                 if fm.fileExists(atPath: path), (try? fm.removeItem(atPath: path)) == nil { ok = false }
             }

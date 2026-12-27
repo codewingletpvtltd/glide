@@ -16,4 +16,4 @@
 | Ask a question | [Discussions](../../discussions), if turned on, or an issue |
 | Report a security problem | [SECURITY.md](SECURITY.md), never a public issue |
 
-For a freeze or crash, use the menu's **Report a problem** and attach the file from `~/.glide/reports`. Read it before you attach it: it holds app stacks, the voice log, device names and what the last check of your AI found.
+For a freeze or crash, use **Help > Report a problem** in the menu and attach the file from `~/.glide/reports`. Read it before you attach it: it holds app stacks, the voice log, device names and what the last check of your AI found.

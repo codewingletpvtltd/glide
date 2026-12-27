@@ -60,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let desktop = MacDesktop()
     private var ui: ScreenUI!
     private var server: MCPServer!
+    private var outside: OutsideControl!
     private var agent: Agent!
     private var voice: Voice!
     private var statusItem: NSStatusItem!
@@ -96,6 +97,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     private var chatVoice: ChatVoice?
+    /// A terminal agent's session keeps the bar and the capture, like a task of Glide's own.
+    private var leasing: Bool { outside?.isLeased == true }
     private var working = false {
         didSet {
             if working != oldValue, statusItem != nil, listener != nil { MainActor.assumeIsolated { updateIcon() } }
@@ -135,6 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var escapeKey: EventHotKeyRef?
     private var escapeBlocked = false
     private var listener: Listener!
+    private var nameHint = NameHint()
     private var typing: Dictate!
     private var handsFreeAfterDictation: DispatchWorkItem?
     private var loadingTaskKey = false
@@ -177,7 +181,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var stopping = false
     /// Asked before Glide was ready, while a stop was still landing, or with files beside a task's own steps; each
     /// runs as its own task, in order.
-    private var afterStop: [(text: String, pictures: [Attachment])] = []
+    private var afterStop: [(text: String, pictures: [Attachment], partlyDone: Bool)] = []
     /// Why there will be no agent until Glide is opened again.
     private var startFailure: String?
     /// The request being done without the model. Nil once it has ended or was cancelled.
@@ -200,6 +204,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastApp: NSRunningApplication?
     /// The last reply was a question, so a short answer is meant for Glide until then.
     private var replyWantedUntil = Date.distantPast
+    /// Hands-free requests still being checked, which an update must not cut off.
+    private var judging = 0
     private var micSilent = false
     private let areaPicker = AreaPicker()
     /// The start of a request that broke off, waiting for the rest of it.
@@ -264,8 +270,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Glide waits and the bar says so. A pause the user asked for lasts until Resume; one caused by them using the
     /// Mac ends by itself once they have been idle a few seconds.
     @MainActor private func yieldToUser(auto: Bool, away: Bool = false) {
+        let leasing = outside?.isLeased == true
         // A task's own commands can't be paused.
-        guard working, scriptTask == nil || askStep != nil else { return }
+        guard working || leasing, scriptTask == nil || askStep != nil else { return }
         let first = hold.take()
         if !auto { yieldTimer?.invalidate(); yieldTimer = nil }
         guard first else {
@@ -273,14 +280,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if away { ui.showPaused(Self.pausedAway) }
             return
         }
-        patience.pause()
+        if working { patience.pause() }
+        if leasing { outside.patience.pause() }
         if !away { NSSound(named: "Tink")?.play() }
         ui.showPaused(away ? Self.pausedAway : auto ? "Paused while you use your Mac" : "Paused. Esc again to stop")
         guard auto else { return }
         yieldTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
                 guard let self else { return timer.invalidate() }
-                guard Self.idleSeconds >= 3 || !self.working else { return }
+                guard Self.idleSeconds >= 3 || (!self.working && !self.outside.isLeased) else { return }
                 timer.invalidate()
                 self.resumeAfterYield()
             }
@@ -298,6 +306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Locked, asleep or another user in front: clicks and keys would land on the wrong screen, and nobody can answer.
     /// Only Resume carries on, with a fresh look at the screen first.
     @MainActor private func pauseWhileAway() {
+        if outside?.isLeased == true || outside?.lease.isStarting == true { outside.stop(by: "away") }
         if ui.confirming { ui.answer(.noAnswer) }
         if !stopping { yieldToUser(auto: false, away: true) }
     }
@@ -308,13 +317,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard hold.on else { return }
         hold.release()
         patience.resume()
-        if working { ui.resumeWorking(lastStep ?? "On it") } else { ui.hide() }
+        outside?.patience.resume()
+        if working { ui.resumeWorking(lastStep ?? "On it") }
+        else if outside?.isLeased == true { ui.resumeWorking(OutsideText.workingBar(client: outside.clientName)) }
+        else { ui.hide() }
     }
 
     /// A plan left open when Glide last closed is offered once, never resumed by itself. Resuming is a new
     /// request, so it comes with a fresh frame and is checked against the screen before any step.
     @MainActor private func offerResume() async {
-        guard let plan = planner.snapshot, let label = plan.label, Power.saved.assistantActive(), !working else { return }
+        guard let plan = planner.snapshot, let label = plan.label, Power.saved.assistantActive(), !working, outside?.isLeased != true else { return }
         let goal = TaskPlan.clip(plan.goal, 80)
         // Anything but yes keeps the plan; "continue" or New chat decide later.
         guard await ui.confirm(ConfirmText.clean("Resume “\(goal)” (\(label.lowercased()))? Glide checks the screen first."), canChange: false) == .yes, !working else { return }
@@ -333,10 +345,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor private func updateAwake() {
-        awake.set(KeepAwake.wanted(working: working, asking: ui?.confirming ?? false, paused: hold.on))
+        let active = working || (outside?.isLeased ?? false)
+        awake.set(KeepAwake.wanted(working: active, asking: ui?.confirming ?? false, paused: hold.on))
     }
 
     @MainActor private func giveUpIfStuck() {
+        outside?.checkTimers()
         // Only the limit for a quiet step: the limit for the whole task still counts.
         if working, !outsideCalls.isEmpty { patience.stepped() }
         // A task's own steps have their own time limits.
@@ -371,7 +385,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             gate.shutdown()
             dictating = false
             unfinished = nil
-            if !working { stopStreamWhenIdle() }
+            if !working, !leasing { stopStreamWhenIdle() }
         }
         Prefs.handsFree = on
         ui.handsFree = on
@@ -424,11 +438,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if listening {
             listening = false
             voice.cancel()
-            ui.restore(working: working)
+            ui.restore(working: working || leasing)
         }
         if dictating { endDictation("Dictation is off.") }
+        if locked {
+            if outside?.isLeased == true || outside?.lease.isStarting == true { outside.stop(by: "locked") }
+        }
         pauseWhileAway()
-        if !working { stopStreamWhenIdle() }
+        if !working && outside?.isLeased != true { stopStreamWhenIdle() }
     }
 
     @MainActor func setPower(_ power: Power, announce: Bool = true) {
@@ -477,6 +494,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 voice.cancel()
             }
             if working { stopTask(by: "switched off") }
+            outside?.forgetApproval()
+            if outside?.isLeased == true || outside?.lease.isStarting == true { outside.stop(by: "switched off") }
             cancelLocal()
             dropWaiting()
             unregister()
@@ -488,7 +507,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             unfinished = nil
             // Takes away a question card left open by the last task.
             ui.beginTask()
-            if !working { stopStreamWhenIdle() }
+            if !working, !leasing { stopStreamWhenIdle() }
         }
         ui.handsFree = Prefs.handsFree && power.assistantActive()
         if !power.assistantActive() { ui.dropOffCapsule() }
@@ -548,12 +567,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let on = power.assistantActive() || power.dictationActive()
         // An open menu shows the same states as the icon.
         defer { menuModel.tick += 1 }
-        if needsAttention, on, !working, !calm.on {
+        let active = working || (outside?.isLeased ?? false)
+        if needsAttention, on, !active, !calm.on {
             statusItem.button?.image = Self.attentionIcon
             statusItem.button?.appearsDisabled = false
             return
         }
-        let symbol = calm.on && on ? "moon.circle.fill" : working ? "ellipsis.circle.fill" :(listener.running ? "paperplane.circle.fill" : (on ? "paperplane.fill" : "paperplane"))
+        let symbol = calm.on && on ? "moon.circle.fill" : active ? "ellipsis.circle.fill" :(listener.running ? "paperplane.circle.fill" : (on ? "paperplane.fill" : "paperplane"))
         statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: on ? "Glide" : "Glide, off")
         statusItem.button?.appearsDisabled = !on
     }
@@ -563,7 +583,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor private func paused(_ text: String) {
         guard !dictating else { return }
         let text = unfinished.map { $0 + " " + text } ?? text
-        let busy = working
+        let busy = working || (outside?.isLeased ?? false)
         let steersScroll = !busy && RequestStart.steersScroll(text)
         // Text that heard() answers by itself never reaches the model, so a guess for it would be wasted.
         let handledHere = (ui.confirming && ConfirmReply(text) != nil)
@@ -632,8 +652,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             acted()
             return dictate(utterance)
         }
+        let leasing = outside?.isLeased == true
+        let busy = working || leasing
         // "stop" and "faster" mean the slow scroll on screen; the AI check would not know there is one.
-        if !working, RequestStart.steersScroll(utterance) {
+        if !busy, RequestStart.steersScroll(utterance) {
             acted()
             unfinished = nil
             Speaker.shared.stop()
@@ -645,7 +667,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return Speaker.shared.stop()
         }
         let said = utterance.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
-        if working, hold.on, ["continue", "resume", "go on", "carry on", "keep going", "go ahead"].contains(said) {
+        if busy, hold.on, ["continue", "resume", "go on", "carry on", "keep going", "go ahead"].contains(said) {
             acted()
             return resumeAfterYield()
         }
@@ -653,7 +675,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             acted()
             return setDoNotInterrupt(on)
         }
-        switch calm.on && working && RequestStart.saysStop(utterance) ? .stop : calm.heard(utterance, working: working) {
+        switch calm.on && busy && RequestStart.saysStop(utterance) ? .stop : calm.heard(utterance, working: busy) {
         case .stop:
             acted()
             return stopTask(by: "voice")
@@ -667,7 +689,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         default: break
         }
-        if working, !hold.on, ["pause", "pause it", "hold on", "wait a second", "wait a sec"].contains(said) {
+        if busy, !hold.on, ["pause", "pause it", "hold on", "wait a second", "wait a sec"].contains(said) {
             acted()
             return yieldToUser(auto: false)
         }
@@ -676,27 +698,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             acted()
             return run("(heard hands-free) " + utterance)
         }
-        if !working, Dictation.command(utterance, dictating: false) == .start {
+        if !busy, Dictation.command(utterance, dictating: false) == .start {
             acted()
             return startDictation()
         }
         let text = unfinished.map { $0 + " " + utterance } ?? utterance
         unfinished = nil
-        if !working, Instant.match(text)?.needsNoCheck == true {
+        if !busy, Instant.match(text)?.needsNoCheck == true {
             acted()
             Speaker.shared.stop()
             run("(heard hands-free) " + text)
             return
         }
-        let early = earlyVerdict.take(Heard(text: text, working: working))
+        if leasing, RequestStart.saysStop(text) {
+            acted()
+            return stopTask(by: "voice")
+        }
+        let early = earlyVerdict.take(Heard(text: text, working: busy))
         let decideBegan = ContinuousClock.now
+        judging += 1
         Task { @MainActor in
+            defer { judging -= 1 }
             let verdict: Verdict
             if let early {
                 verdict = await early.value
                 gate.remember(text, verdict)
             } else {
-                verdict = await gate.judge(text, working: working)
+                verdict = await gate.judge(text, working: busy)
             }
             VoiceLog.add("hands-free: heard \(text.count) characters, decided \(verdict.rawValue)")
             let decidedAt = ContinuousClock.now
@@ -709,7 +737,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Not `listener.running`: the microphone also closes for a moment while Glide speaks.
             guard Prefs.handsFree, Power.saved.assistantActive(), !locked, !typing.busy else { return }
             // Don't interrupt may have come on while this was being judged.
-            guard calm.heard(text, working: working) == .usual else { return }
+            guard calm.heard(text, working: working || (outside?.isLeased ?? false)) == .usual else { return }
             if [.act, .next, .status, .stop, .exit].contains(verdict) { acted() }
             switch verdict {
             case .ignore:
@@ -726,13 +754,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 waitForRest(of: text, after: 9)
             case .next:
                 // The task may have ended while this was being judged.
-                guard working else { return run("(heard hands-free) " + text) }
+                guard working || (outside?.isLeased ?? false) else { return run("(heard hands-free) " + text) }
                 ui.showCard(requests.add("(heard hands-free) " + text) ? "Got it. I'll do this next: \(spokenText(text))" : Self.queueFull)
             case .status:
+                if outside?.isLeased == true { return ui.showCard(OutsideText.workingBar(client: outside.clientName)) }
                 guard working, let task = currentTask else { return run("(heard hands-free) " + text) }
                 ui.showCard(statusReply(task: task, step: lastStep, seconds: Int(Date().timeIntervalSince(taskBegan)), queued: requests.count))
             case .stop:
-                if working { return stopTask(by: "voice") }
+                outside?.forgetApproval()
+                if working || (outside?.isLeased ?? false) { return stopTask(by: "voice") }
                 AutoScroller.shared.stop()
                 cancelLocal()
                 dropWaiting()
@@ -872,16 +902,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.ui.flash("Glide is hearing itself. Try headphones, or turn hands-free off.", seconds: 8)
         }
         listener.onMissed = { [weak self] _ in self?.ui.flash("I didn't catch that. Please say it again.", seconds: 4) }
+        listener.onDroppedWithoutName = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.nameHint.shouldShow(
+                    working: self.working,
+                    dictating: self.dictating,
+                    dontInterrupt: self.calm.on,
+                    typing: self.typing.busy || self.ui.typingInField,
+                    listening: self.listening || self.opened != nil || self.chatVoice?.listening == true,
+                    locked: self.locked,
+                    handsFree: Prefs.handsFree && Power.saved.assistantActive(),
+                    speaking: Speaker.shared.speaking
+                ) else { return }
+                self.ui.notice("Heard you. Say \"Glide\" first.", seconds: 3)
+            }
+        }
         typing = Dictate(ui: ui)
         ui.onFinishDictation = { [weak self] in MainActor.assumeIsolated { self?.typing.finishNow() } }
         ui.onDiscardDictation = { [weak self] in MainActor.assumeIsolated { self?.typing.discard() } }
         typing.canBegin = { [weak self] in self?.listening == false && self?.opened == nil }
-        typing.isWorking = { [weak self] in self?.working == true }
+        typing.isWorking = { [weak self] in self?.working == true || self?.outside?.isLeased == true }
         // Dictated words must never be heard as a request.
         typing.onOpen = { [weak self] in self?.listener.stop(keepingPending: true) }
         typing.onBegin = { [weak self] in
             Speaker.shared.stop()
             self?.unfinished = nil
+            self?.outside?.setDictating(true)
         }
         // The microphone stays open while Glide talks so the user can cut in, unless Glide keeps hearing itself.
         Speaker.shared.onChange = { [weak self] speaking in
@@ -890,7 +936,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !speaking { self.resumeHandsFree() } else if self.listener.hearsItself { self.listener.hold() }
         }
         // A moment later, so typing several Option characters or pressing ⌥Space doesn't restart the microphone each time.
-        typing.onEnd = { [weak self] in MainActor.assumeIsolated { self?.resumeHandsFreeSoon() } }
+        typing.onEnd = { [weak self] in
+            MainActor.assumeIsolated {
+                self?.outside?.setDictating(false)
+                self?.resumeHandsFreeSoon()
+            }
+        }
         // After sleep the old audio session is often dead even though nothing reported it.
         observe(NSWorkspace.didWakeNotification, in: NSWorkspace.shared.notificationCenter) { app in
             app.checkAttention()
@@ -908,6 +959,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { MainActor.assumeIsolated { (NSApp.delegate as? AppDelegate)?.connectionChanged() } }
         }
         observe(NSApplication.didBecomeActiveNotification, in: .default) { $0.checkAttention() }
+        // Not `observe`: any thread that saves a preference posts this.
+        _ = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: nil) { _ in
+            DispatchQueue.main.async { MainActor.assumeIsolated { (NSApp.delegate as? AppDelegate)?.outside?.syncPolicy() } }
+        }
         for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification] {
             observe(name, in: NSWorkspace.shared.notificationCenter) { $0.pauseWhileAway() }
         }
@@ -979,7 +1034,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { MainActor.assumeIsolated { ChatLog.shared.plan = plan } }
         }
         server = MCPServer(tools: Tools(desktop: desktop, presenter: ui, gate: safety, patience: patience, hold: hold, planner: planner, liveSystem: true))
+        OutsideFile.removeStale()
+        outside = OutsideControl(
+            desktop: desktop,
+            presenter: ui,
+            hold: hold,
+            planner: Planner(),
+            liveSystem: true,
+            probe: { [desktop] in await AXProbe.target(for: $0, on: desktop) },
+            frontmost: { await MainActor.run { NSWorkspace.shared.frontmostApplication?.bundleIdentifier } },
+            appName: SafetyGate.runningAppName,
+            canStart: { [weak self] in
+                await MainActor.run {
+                    guard let self else { return "Glide is not ready." }
+                    return self.outsideBusyReason()
+                }
+            },
+            permissionError: { OutsideControl.missingPermissionMessage() },
+            onLeaseStarted: { [weak self] client in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { self?.outsideLeaseStarted(client) }
+                }
+            },
+            onLeaseEnded: { [weak self] reason in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { self?.outsideLeaseEnded(reason) }
+                }
+            },
+            onCancelCard: { [weak self] in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { self?.ui.cancelConfirm() }
+                }
+            }
+        )
         Task { @MainActor in
+            if Prefs.outsideControl && Prefs.outsideControlAllowed() {
+                do { try await outside.startServer() } catch {
+                    VoiceLog.add("outside tool server did not start: \(VoiceLog.describe(error))")
+                }
+            }
             do {
                 try await server.start()
             } catch {
@@ -1024,18 +1117,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.improveIfDue()
         }
         // Hands-free listening alone does not count as use: it picks up again after the reopen. Recent speech does,
-        // since a hands-free request is still being judged or waiting for the rest of the sentence.
-        Updater.shared.start(isIdle: { [weak self] in
+        // since a hands-free request is still being judged or waiting for the rest of the sentence. Talk heard while
+        // nobody touches the Mac stops counting after a while.
+        // macOS refuses to quit while a sheet is open, which would leave the old copy running over the new one.
+        let canQuit: () -> Bool = { NSApp.modalWindow == nil && !NSApp.windows.contains { $0.attachedSheet != nil } }
+        // An automatic update also waits for everything a restart would lose.
+        let free: () -> Bool = { [weak self] in
             guard let self else { return false }
-            return !self.working && self.scriptTask == nil && !self.stopping && !self.listening && !self.dictating && !self.typing.busy
-                && self.unfinished == nil && !SpeechActivity.shared.heard(within: 60)
+            // `localTask`: routines and instant requests. An open Ask bar may hold typed text.
+            return !self.working && self.localTask == nil && !AutoScroller.shared.running
+                && !self.ui.typingInField && !(self.outside?.isLeased ?? false) && !(self.outside?.lease.isStarting ?? false)
+                && !SpeechModelStore.shared.states.values.contains { state in
+                    if case .downloading = state { return true }
+                    return state == .preparing
+                }
+                && self.scriptTask == nil && !self.stopping && !self.listening && !self.dictating && !self.typing.busy
+                && self.unfinished == nil && self.transcribing.isEmpty && !self.retryingRecording
+                && !Updater.speechHolds(heard: SpeechActivity.shared.heard(within: 60), inputIdle: Updater.inputIdle)
+                && !SpeechActivity.shared.isTalking() && self.judging == 0
                 && !self.ui.confirming && !Speaker.shared.speaking && self.chatVoice?.listening != true
-                && self.requests.count == 0 && !NSApp.isActive && self.chat?.draft.isEmpty != false
-        })
+                && self.requests.count == 0 && self.chat?.draft.isEmpty != false
+                && !Updater.answerHolds(cardShown: self.ui.cardShown, replyWantedUntil: self.replyWantedUntil,
+                                        inputIdle: Updater.inputIdle)
+                && canQuit()
+        }
+        Updater.shared.updated = { [weak self] version in self?.ui.flash("Glide updated to \(version)", seconds: 5) }
+        Updater.shared.start(isIdle: { free() && !NSApp.isActive }, isFree: free, canQuit: canQuit)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        MainActor.assumeIsolated { ChatLog.shared.flush() }
+        MainActor.assumeIsolated {
+            ChatLog.shared.flush()
+            outside?.shutdown()
+        }
         // Ends a saved task's running command, which would otherwise go on without its time limit.
         scriptTask?.cancel()
         TaskRunner.Commands.shared.endAll()
@@ -1083,10 +1197,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         takeover.start(hotKey: { [weak self] in
             MainActor.assumeIsolated { self?.shortcut.event ?? (0, []) }
         }, onTouch: { [weak self] kind in
+            guard let self, kind != "escape" else { return }
+            let leasing = self.outside?.isLeased == true
+            let active = self.working || leasing
+            let interruptible = self.working ? self.safety.interruptible : (leasing && self.outside.interruptible)
             // Escape has its own meaning (see installEscapeMonitor).
-            guard let self, kind != "escape", self.working, self.safety.interruptible, self.calm.pausesOnTouch(working: self.working) else { return }
+            guard active, interruptible, self.calm.pausesOnTouch(working: active) else { return }
             self.yieldToUser(auto: true)
         })
+    }
+
+    @MainActor private func outsideBusyReason() -> String? {
+        if !Power.saved.assistantActive() { return "Glide is off or paused." }
+        if locked { return "The Mac is locked." }
+        // No card waits for a person any more, so a dark screen has to be refused here.
+        if CGDisplayIsAsleep(CGMainDisplayID()) != 0 { return "The display is asleep." }
+        if working || scriptTask != nil || localTask != nil || stopping || AutoScroller.shared.running { return "Glide is busy." }
+        if dictating || typing.busy { return "Dictation is active." }
+        if ui.confirming || ui.handingOver { return "Glide is waiting for an answer." }
+        return nil
+    }
+
+    @MainActor private func outsideLeaseStarted(_ client: String) {
+        guard outside?.isLeased == true else { return }
+        // A stop of an earlier session must not hold back what is asked during this one.
+        cancelledByUser = false
+        idleTimer?.invalidate()
+        ui.beginTask()
+        ui.showWorking(OutsideText.workingBar(client: client))
+        updateIcon()
+        updateAwake()
+        guardEscape()
+        menuModel.tick += 1
+    }
+
+    @MainActor private func outsideLeaseEnded(_ reason: String) {
+        // Another session may have started before this one's end arrived: its bar and pause are not ours.
+        guard !leasing else { return }
+        if hold.on {
+            // Paused by hand: the agent must not get past that by starting a new session without a card.
+            if yieldTimer == nil { outside?.forgetApproval() }
+            hold.release()
+            yieldTimer?.invalidate()
+            yieldTimer = nil
+        }
+        ui.cancelConfirm()
+        ui.hide()
+        updateIcon()
+        updateAwake()
+        guardEscape()
+        stopStreamWhenIdle()
+        menuModel.tick += 1
+        if OutsideControl.shouldRunNext(after: reason) {
+            runNext(after: "")
+        } else {
+            // Locked, away or switched off: what was queued must not run hours later.
+            dropWaiting()
+        }
+    }
+
+    @MainActor private func setOutsideControl(_ on: Bool) {
+        if on {
+            guard Prefs.outsideControlAllowed() else {
+                Prefs.outsideControl = false
+                outside?.shutdown()
+                settings?.model.tick += 1
+                return
+            }
+            Task { @MainActor in
+                do {
+                    try await outside?.startServer()
+                } catch {
+                    VoiceLog.add("outside tool server did not start: \(VoiceLog.describe(error))")
+                    Prefs.outsideControl = false
+                    settings?.model.tick += 1
+                    ui.flash("Could not start \(OutsideText.toggleLabel.lowercased()).", seconds: 5)
+                }
+            }
+        } else {
+            outside?.forgetApproval()
+            outside?.shutdown()
+        }
     }
 
     @MainActor private func rearmAfterAccessibilityGrant() {
@@ -1122,7 +1313,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// A saved task with steps of its own.
     @MainActor private func runSteps(of task: SavedTask, askedAs request: String) {
         guard Power.saved.assistantActive() else { return ui.flash("Glide is off. \(Shortcuts.turnOnHint)", seconds: 3) }
-        guard !working, scriptTask == nil else { return doNext(request) }
+        guard !working, outside?.isLeased != true, scriptTask == nil else { return doNext(request) }
         cancelLocal()
         if dictating { endDictation("Dictation is off.") }
         ChatLog.shared.asked(task.name)
@@ -1210,11 +1401,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let queueFull = "Too many requests are waiting. Try again when one is done."
 
     /// Keeps a request that can't start yet. One made after a stop is not part of what was stopped.
-    @MainActor private func doNext(_ text: String, attachments: [Attachment] = []) {
-        if attachments.isEmpty, !stopping, !cancelledByUser {
+    @MainActor private func doNext(_ text: String, attachments: [Attachment] = [], partlyDone: Bool = false) {
+        if attachments.isEmpty, !partlyDone, !stopping, !cancelledByUser {
             guard requests.add(text) else { return ui.flash(Self.queueFull, seconds: 5) }
         } else {
-            afterStop.append((text, attachments))
+            afterStop.append((text, attachments, partlyDone))
         }
         ui.flash("Got it. I'll do this next: \(spokenText(text))", seconds: 4)
     }
@@ -1228,9 +1419,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor private func runWaiting() {
         // Before Glide is ready, run() would only put each one back.
         guard agent != nil || startFailure != nil else { return }
-        while !working,localTask == nil, !afterStop.isEmpty {
+        // Not during a terminal agent's session: run() would only put each one back, forever.
+        while !working, !leasing, localTask == nil, !afterStop.isEmpty {
             let next = afterStop.removeFirst()
-            run(next.text, attachments: next.pictures, asked: AskedAt())
+            run(next.text, attachments: next.pictures, partlyDone: next.partlyDone, asked: AskedAt())
         }
     }
 
@@ -1264,13 +1456,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// A saved task that was changed outside Glide runs only after the user has read it.
     @MainActor private func askToTrust(_ task: SavedTask) {
-        ui.restore(working: working)
+        ui.restore(working: working || leasing)
         guard !SavedTasks.shared.locked else {
             loadTaskKey()
             return ui.flash("Glide can't reach your Keychain yet. Try the task again in a moment.", seconds: 5)
         }
         // A new card answers an open one with No, and a task in progress would do the same to this one.
-        guard !ui.confirming, !working, scriptTask == nil else { return ui.flash("Finish the current task first", seconds: 3) }
+        guard !ui.confirming, !working, outside?.isLeased != true, scriptTask == nil else { return ui.flash("Finish the current task first", seconds: 3) }
         if let problem = task.problem {
             return ui.flash("“\(task.name)” was changed outside Glide and can't run. \(problem)", seconds: 8)
         }
@@ -1295,18 +1487,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         var allowInstant = allowInstant && !partlyDone
         if attachments.isEmpty, !ui.confirming, let on = DoNotInterrupt.command(text) {
-            ui.restore(working: working)
+            ui.restore(working: working || leasing)
             return setDoNotInterrupt(on)
         }
+        if attachments.isEmpty, RequestStart.saysStop(text) { outside?.forgetApproval() }
         // Said to the model, "stop" would only be one more message for it to get to.
-        if attachments.isEmpty, working || localTask != nil, RequestStart.saysStop(text),
+        if attachments.isEmpty, working || localTask != nil || outside?.isLeased == true, RequestStart.saysStop(text),
            !(ui.confirming && ConfirmReply(spokenText(text)) != nil) {
-            ui.restore(working: working)
-            if working {
+            ui.restore(working: working || outside?.isLeased == true)
+            if working || outside?.isLeased == true {
                 if !stopping { stopTask(by: "stop word") }
             } else {
                 stopLocal()
             }
+            return
+        }
+        if ui.confirming, ui.confirmRequiresHardware, attachments.isEmpty, let reply = ConfirmReply(spokenText(text)) {
+            ui.restore(working: working || leasing)
+            if reply == .no { ui.answer(.no) }
+            return
+        }
+        if outside?.isLeased == true {
+            if !text.isEmpty || !attachments.isEmpty { doNext(text, attachments: attachments, partlyDone: partlyDone) }
             return
         }
         // A saved task by name: its own words go to the model, fresh, and through the same checks.
@@ -1323,7 +1525,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Pictures need the model: a shortcut that opens an app would drop them.
         allowInstant = allowInstant && attachments.isEmpty
         guard !text.isEmpty else {
-            ui.restore(working: working)
+            ui.restore(working: working || leasing)
             return
         }
         guard Power.saved.assistantActive() else {
@@ -1336,7 +1538,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if reply == .yes, text.hasPrefix("(heard hands-free)") {
                 ui.flash("Click Do it, or hold \(shortcut.label) and say yes", seconds: 5)
             } else {
-                ui.restore(working: working)
+                ui.restore(working: working || leasing)
                 if reply == .no {
                     ui.answer(.no)
                 } else if !ui.answerYes(since: saidSince ?? ProcessInfo.processInfo.systemUptime) {
@@ -1360,7 +1562,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 ChatLog.shared.ended(.failed(startFailure))
                 return ui.flash(startFailure, seconds: 8)
             }
-            afterStop.append((text, attachments))
+            afterStop.append((text, attachments, partlyDone))
             return ui.flash("Glide is still starting. It will do this in a moment.", seconds: 4)
         }
         cancelLocal()
@@ -1518,7 +1720,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: Early steps while push-to-talk is held
 
     @MainActor private var earlyAllowed: Bool {
-        Prefs.earlyActions && Power.saved.assistantActive() && !working && !stopping && !dictating && !ui.confirming && !hold.on
+        Prefs.earlyActions && Power.saved.assistantActive() && !working && outside?.isLeased != true && !stopping && !dictating && !ui.confirming && !hold.on
     }
 
     @MainActor private func heardPartial(_ partial: String) {
@@ -1584,7 +1786,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The bar and the capture belong to the next recording once that has started.
         if run.actions.cancelled {
             guard !listening else { return true }
-            ui.restore(working: working)
+            ui.restore(working: working || leasing)
             ui.flash("Stopped", seconds: 2)
             stopStreamWhenIdle()
             return true
@@ -1642,6 +1844,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor private func stopTask(by reason: String) {
+        outside?.forgetApproval()
+        if outside?.isLeased == true || outside?.lease.isStarting == true {
+            outside.stop(by: reason)
+            // A request of Glide's own can be running while the start card is open: it has to stop too.
+            if !working, localTask == nil, scriptTask == nil, !AutoScroller.shared.running {
+                cancelledByUser = true
+                dropWaiting()
+                NSSound(named: "Pop")?.play()
+                ui.cancelConfirm()
+                ui.hide()
+                return
+            }
+        }
         AutoScroller.shared.stop()
         cancelEarly()
         cancelLocal()
@@ -1958,9 +2173,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         switch action {
         case .toggleGlide: setPower(power.toggledAll())
-        case .stopTask: if working || localTask != nil || AutoScroller.shared.running { stopTask(by: "shortcut") }
+        case .stopTask:
+            outside?.forgetApproval()
+            if working || localTask != nil || leasing || outside?.lease.isStarting == true || AutoScroller.shared.running { stopTask(by: "shortcut") }
         case .pauseTask:
-            guard working else { return }
+            guard working || outside?.isLeased == true else { return }
             if hold.on { resumeAfterYield() } else { yieldToUser(auto: false) }
         case .openChat: showChat()
         case .typeRequest:
@@ -2142,7 +2359,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         typing.makeWay()
         Speaker.shared.stop()
         captureAsked()
-        let busy = working
+        let busy = working || outside?.isLeased == true
         // Without the permission, macOS would put its question over the guide, whose first request needs no screen.
         if CGPreflightScreenCaptureAccess() {
             Task { busy ? try? await desktop.start() : try? await desktop.followPointer() }
@@ -2201,7 +2418,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let tapped = holdTimer != nil
         dropHold()
         // Pressing the key starts the screen capture; a request that is sent cancels this timer.
-        if !working { stopStreamWhenIdle() }
+        if !working, !leasing { stopStreamWhenIdle() }
         if listening {
             listening = false
             ui.showListening("…")
@@ -2223,7 +2440,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if heard.isEmpty {
                     // The next recording has the bar already.
                     guard !listening else { return }
-                    ui.restore(working: working)
+                    ui.restore(working: working || leasing)
                     ui.flash(voice.whyNothing, seconds: voice.whyNothing.count > 40 ? 8 : 2)
                 } else if !handled {
                     run("(spoken) " + heard, attachments: fromChat ? chat?.draft.takePictures() ?? [] : [], saidSince: since)
@@ -2232,7 +2449,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let slow = await voice.modelNotice() { ui.notice(slow, seconds: 8) }
             }
         } else if tapped {
-            ui.toggleInput(working: working)
+            ui.toggleInput(working: working || leasing)
         }
     }
 
@@ -2298,7 +2515,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             watchForLostRelease()
         } catch {
             resumeHandsFree()
-            if !working { stopStreamWhenIdle() }
+            if !working, !leasing { stopStreamWhenIdle() }
             ui.flash(error.localizedDescription, seconds: 5)
         }
     }
@@ -2308,8 +2525,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         listening = false
         cancelEarly()
         voice.cancel()
-        ui.restore(working: working)
-        if !working { stopStreamWhenIdle() }
+        ui.restore(working: working || leasing)
+        if !working, !leasing { stopStreamWhenIdle() }
         resumeHandsFree()
     }
 
@@ -2363,16 +2580,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             cancelEarly()
             if !transcribing.isEmpty {
                 transcribing = [:]
-                ui.restore(working: false)
+                ui.restore(working: leasing)
             }
             if localTask != nil, !answers { stopLocal() }
         }
-        guard working, !answers else { return }
+        guard working || outside?.isLeased == true, !answers else { return }
         // Paused: Esc ends the task. Acting: one Esc pauses it, and the bar shows that it did.
         // A command can't be paused, so one Esc ends a task's own steps.
         if (scriptTask != nil && askStep == nil) || hold.on || Date().timeIntervalSince(lastEscape) < 0.8 {
             stopTask(by: "escape")
-        } else if safety.interruptible {
+        } else if working ? safety.interruptible : (outside?.interruptible == true) {
             yieldToUser(auto: false)
         }
         lastEscape = Date()
@@ -2386,7 +2603,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// In a password field, or with Terminal's Secure Keyboard Entry, macOS shows keys to no monitor, so Esc could not
     /// stop a task. A hot key still arrives. It takes Esc from every app, so it is held no longer than needed.
     @MainActor private func guardEscape() {
-        let wanted = working && IsSecureEventInputEnabled()
+        let wanted = (working || outside?.isLeased == true) && IsSecureEventInputEnabled()
         if !wanted { escapeBlocked = false }
         guard wanted != (escapeKey != nil) else { return }
         if !wanted {
@@ -2527,7 +2744,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuModel.editSaved = closing { $0.showSettings(.general, scrollTo: "saved") }
         menuModel.status = { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, self.working, let task = self.currentTask else { return nil }
+                guard let self else { return nil }
+                if self.outside?.isLeased == true { return OutsideText.workingBar(client: self.outside.clientName) }
+                guard self.working, let task = self.currentTask else { return nil }
                 return spokenText(task)
             }
         }
@@ -2613,7 +2832,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return Power.saved.assistantActive()
             }
             chat?.hooks.runSaved = { [weak self] task in
-                guard let self, !self.ui.confirming, Power.saved.assistantActive() else {
+                guard let self, !self.ui.confirming, self.outside?.isLeased != true, Power.saved.assistantActive() else {
                     self?.menuModel.runSaved(task)
                     return false
                 }
@@ -2706,6 +2925,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSApp.activate(ignoringOtherApps: true)
                 guard alert.runModal() == .alertSecondButtonReturn else { return }
             }
+            // A new chat hides the bar, so a terminal agent must not go on behind it.
+            if leasing || outside?.lease.isStarting == true {
+                outside.forgetApproval()
+                outside.stop(by: "new chat")
+            }
             AutoScroller.shared.stop()
             cancelLocal()
             stopStreamWhenIdle()
@@ -2769,6 +2993,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.model.askAgainBlocked = { [weak self] in
                 guard let self else { return nil }
                 if !Power.saved.assistantActive() { return "Turn Glide on first" }
+                if self.outside?.isLeased == true { return OutsideText.workingBar(client: self.outside.clientName) }
                 return self.working || self.localTask != nil || self.ui.confirming ? "Wait until Glide is done" : nil
             }
             w.model.improve = { [weak self] arguments in self?.improve(arguments) }
@@ -2776,6 +3001,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.model.takenKeys = { [weak self] in self?.takenKeys ?? [] }
             w.model.setHandsFree = { [weak self] on in
                 MainActor.assumeIsolated { self?.setHandsFree(on) }
+            }
+            w.model.setOutsideControl = { [weak self] on in
+                MainActor.assumeIsolated { self?.setOutsideControl(on) }
             }
             w.model.setPower = { [weak self] power in
                 MainActor.assumeIsolated { self?.setPower(power) }

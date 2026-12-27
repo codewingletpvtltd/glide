@@ -36,6 +36,8 @@ enum ActionOption {
     @TaskLocal static var programApproved = false
     /// Raised when an app did not confirm a press, which may or may not have worked.
     @TaskLocal static var doubt: Doubt?
+    /// Skip the repeat guard for clicks triggered by a detected change in `click_when`.
+    @TaskLocal static var allowRepeat = false
 
     /// Only the one task that performs the step touches it.
     final class Doubt: @unchecked Sendable {
@@ -61,6 +63,8 @@ protocol Desktop: AnyObject {
     func blocker(of id: Int, listed: UIElement) async -> String?
     /// The display frames show now, in global points (top-left origin). Nil when nothing is captured.
     func frameBounds() -> CGRect?
+    /// Incremented each time the screen capture stream starts or restarts.
+    func captureGeneration() -> Int
     /// Why `action` may not run because it would land in an app the user told Glide never to touch. Checked before
     /// the safety gate reads anything there.
     func refusal(for action: Action) async -> String?
@@ -81,6 +85,7 @@ extension Desktop {
         throw GlideError("there is only one display")
     }
     func frameBounds() -> CGRect? { nil }
+    func captureGeneration() -> Int { 0 }
     func refusal(for action: Action) async -> String? { nil }
     func elements() async -> ElementTable? { nil }
     func blocker(of id: Int, listed: UIElement) async -> String? { "elements cannot be checked here" }
@@ -147,6 +152,7 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
     private var tableBounds = CGRect.zero
     /// Apps on the never-touch list that the running stream leaves out of its frames.
     private var excluded = Set<pid_t>()
+    private var captureCount = 0
 
     var pointer: GlidePointer?
     var hold: Hold?
@@ -340,6 +346,7 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
             scale = frameScale(for: bounds.size)
             stream = s
             excluded = Set(untouchable.map(\.processID))
+            captureCount += 1
         }
         do { try await s.startCapture() } catch {
             lock.withLock { if stream === s { stream = nil } }
@@ -640,6 +647,10 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
 
     func frameBounds() -> CGRect? {
         lock.withLock { bounds == .zero ? nil : bounds }
+    }
+
+    func captureGeneration() -> Int {
+        lock.withLock { captureCount }
     }
 
     /// A rectangle in frame pixels as global screen points (top-left origin).

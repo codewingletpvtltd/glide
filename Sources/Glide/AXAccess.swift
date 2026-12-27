@@ -72,4 +72,26 @@ enum AXAccess {
             return bounds.contains(point)
         }
     }
+
+    /// The process owning the topmost visible window at `point` (global points, top-left origin),
+    /// skipping Glide's own windows and pass-through overlays such as the Dock and Window Server.
+    static func topOwner(at point: CGPoint) -> pid_t? {
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        return topOwner(at: point, in: windows)
+    }
+
+    static func topOwner(at point: CGPoint, in windows: [[String: Any]]) -> pid_t? {
+        for info in windows {
+            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != getpid(),
+                  let dict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: dict), bounds.contains(point),
+                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                  !PassThroughWindow.isOne(owner: pid, name: info[kCGWindowOwnerName as String] as? String ?? "")
+            else { continue }
+            return pid
+        }
+        return nil
+    }
 }

@@ -8,13 +8,13 @@ Do not open a public issue. Use GitHub's private reporting instead:
 
 1. Open the repository's **Security** tab.
 2. Click **Report a vulnerability**.
-3. Describe the problem, the steps to reproduce it, the Glide version (menu > About, or the release name) and your macOS version.
+3. Describe the problem, the steps to reproduce it, the Glide version (Settings > General > About, or the release name) and your macOS version.
 
 The report stays private between you and the maintainer. Once it is fixed, the fix ships in the next release and the advisory is published, with credit to you unless you ask not to be named.
 
 ## Supported versions
 
-Only the latest release gets fixes. Glide releases on every change, so update before you report.
+Only the latest release gets fixes. Update before you report.
 
 ## How updates are checked
 

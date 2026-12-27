@@ -442,6 +442,8 @@ final class Listener {
     var onEchoTrouble: (() -> Void)?
     /// Someone talked, but no engine could make out words. Gets the saved audio.
     var onMissed: ((URL) -> Void)?
+    /// Speech was ignored because Glide's name was required and not said.
+    var onDroppedWithoutName: (() -> Void)?
     /// A card is open or Glide is waiting for an answer, so a reply needs no name in front of it.
     var awaitsReply: () -> Bool = { false }
     /// Set after echo trouble: the microphone closes while Glide speaks, as it used to.
@@ -1118,6 +1120,7 @@ final class Listener {
 
     private func droppedWithoutName(_ text: String) {
         VoiceLog.add("hands-free: ignored \(text.count) characters said without Glide's name")
+        onDroppedWithoutName?()
     }
 
     private func deliver(renewing: Bool = true) {
@@ -1547,6 +1550,21 @@ final class MicrophonePulse: Sendable {
     var delivers: Bool { last.withLock { $0 != nil } }
     func stopped(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         last.withLock { $0.map { now - $0 >= Self.limit } ?? false }
+    }
+}
+
+/// Rate-limits the hint shown when hands-free ignores speech said without Glide's name.
+struct NameHint {
+    static let interval: TimeInterval = 60
+    private var lastShown: Date?
+
+    mutating func shouldShow(now: Date = Date(), working: Bool, dictating: Bool, dontInterrupt: Bool,
+                             typing: Bool = false, listening: Bool = false, locked: Bool = false,
+                             handsFree: Bool = true, speaking: Bool = false) -> Bool {
+        guard !working, !dictating, !dontInterrupt, !typing, !listening, !locked, handsFree, !speaking else { return false }
+        if let lastShown, now.timeIntervalSince(lastShown) < Self.interval { return false }
+        lastShown = now
+        return true
     }
 }
 

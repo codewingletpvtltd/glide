@@ -4,6 +4,8 @@ Versions are `major.minor.patch`: `VERSION` holds the first two, and the patch i
 
 ## Publish
 
+Release only from `work`. The patch number is the commit count, so a release from a branch with more commits can be higher than the next releases from `work`, and those copies then stop updating.
+
 Push the commit first, then build from a clean checkout so uncommitted edits are not shipped:
 
 ```sh
@@ -53,9 +55,9 @@ cp ~/.glide-release/updates.pub updates.pub
 
 With **Settings > General > Update automatically** on (the default), Glide:
 
-1. Checks at most once every 6 hours, plus up to 30 minutes, while nothing else is going on. No GitHub account is needed; a signed-in `gh` or saved token is used only if GitHub's anonymous limit is reached.
+1. Checks at most once every 6 hours, plus up to 30 minutes, whether or not Glide is busy. No GitHub account is needed; a signed-in `gh` or saved token is used only if GitHub's anonymous limit is reached.
 2. Checks the signature of `SHA256SUMS.txt`, then downloads the zip. It must match its checksum, be newer, and carry the same app identifier and code signature.
-3. Installs while you are not using Glide, keeps the previous version and reopens.
+3. Installs as soon as no task is running, keeps the previous version and reopens. **Install** restarts right away. **Check for updates** restarts once it has downloaded, after any task started meanwhile.
 4. Puts the previous version back if the new one does not run for 60 seconds or quit normally.
 
 A new major version waits for you to click Install. The log is `~/Library/Logs/Glide/update.log`.

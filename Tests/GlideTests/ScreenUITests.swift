@@ -185,7 +185,7 @@ struct ConfirmCardTests {
         ui.answer(.yes)
         #expect(ui.handingOver && !ui.confirming, "a yes is for questions")
         #expect(!ui.confirmKeys.decide(code: 36))
-        ui.handOverDone()
+        ui.handOverDone(nil)
         #expect(await done.value == .done)
 
         let (stopping, stopped) = await waiting()
@@ -203,6 +203,54 @@ struct ConfirmCardTests {
         #expect(await cancelled.value == .noAnswer)
         #expect(!gone.handingOver)
         #expect(await waiting(0.2).1.value == .noAnswer)
+    }
+
+    @Test func aPressWithoutItsOwnHardwareEventLeavesCardsOpen() async throws {
+        _ = NSApplication.shared
+        let hwCG = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: true))
+        hwCG.setIntegerValueField(.eventSourceUnixProcessID, value: 0)
+        let hardwareEvent = try #require(NSEvent(cgEvent: hwCG))
+        let synthCG = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: true))
+        synthCG.setIntegerValueField(.eventSourceUnixProcessID, value: Int64(getpid()))
+        let syntheticEvent = try #require(NSEvent(cgEvent: synthCG))
+
+        let confirmUI = ScreenUI(desktop: MacDesktop(), headless: true)
+        let confirmTask = Task {
+            await confirmUI.confirm("Allow agent?", canChange: false, allowTitle: "Allow", denyTitle: "Don't allow",
+                                    requireHardwareEvent: true, disableShortcuts: true)
+        }
+        defer { confirmUI.answer(.no) }
+        #expect(await TestSetup.until(3) { confirmUI.confirming })
+        await settle()
+        let allowButton = GlideButton(title: "Allow", primary: true, target: confirmUI, action: #selector(ScreenUI.allowPressed(_:)))
+        allowButton.refusesFirstResponder = false
+        allowButton.performClick(nil)
+        allowButton.performClick(allowButton)
+        #expect(confirmUI.confirming)
+        #expect(!confirmUI.answerYes(since: ProcessInfo.processInfo.systemUptime), "a spoken or typed yes is not a press")
+        allowButton.keyDown(with: syntheticEvent)
+        #expect(confirmUI.confirming && allowButton.hardwarePressed == nil)
+        let keyCards = NSApp.windows.compactMap { $0 as? NSPanel }.filter { $0.isVisible && $0.canBecomeKey }
+        #expect(!keyCards.isEmpty)
+        allowButton.keyDown(with: hardwareEvent)
+        #expect(!confirmUI.confirming && allowButton.hardwarePressed == nil)
+        #expect(keyCards.contains { !$0.isVisible }, "the answered card holds no keyboard when the typing starts")
+        #expect(await confirmTask.value == .yes)
+
+        let handOverUI = ScreenUI(desktop: MacDesktop(), headless: true)
+        let handOverTask = Task { await handOverUI.handOver("Sign in", seconds: 60, requireHardwareEvent: true) }
+        defer { handOverUI.beginTask() }
+        #expect(await TestSetup.until(3) { handOverUI.handingOver })
+        let doneButton = GlideButton(title: "Done", primary: true, target: handOverUI, action: #selector(ScreenUI.handOverDone(_:)))
+        doneButton.refusesFirstResponder = false
+        doneButton.performClick(nil)
+        doneButton.performClick(doneButton)
+        #expect(handOverUI.handingOver)
+        doneButton.keyDown(with: syntheticEvent)
+        #expect(handOverUI.handingOver && doneButton.hardwarePressed == nil)
+        doneButton.keyDown(with: hardwareEvent)
+        #expect(!handOverUI.handingOver && doneButton.hardwarePressed == nil)
+        #expect(await handOverTask.value == .done)
     }
 
     @Test func aLongQuestionCannotBeApprovedBeforeItsEndWasSeen() async {

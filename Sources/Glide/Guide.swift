@@ -346,7 +346,7 @@ struct GuideView: View {
         case .access:
             VStack(spacing: 16) {
                 header("lock.open.fill", "Let Glide see and use your screen",
-                       "During a task, Glide sends pictures of your screen to the AI you picked, so it can decide what to do. macOS asks you to allow each one.")
+                       "During a task, Glide sends screen pictures to the AI you picked, to decide what to do. macOS asks you to allow each.")
                 permissionRows
             }
         case .claude:
@@ -404,6 +404,10 @@ struct GuideView: View {
                     place(Image(systemName: "hand.raised.fill"), "Safety", Prefs.ultraFree || Prefs.unrestricted
                         ? "You chose when Glide asks first. Change it in Settings > Safety."
                         : "Glide asks before it pays, and before it sends or deletes something you didn't ask for. Change this in Settings > Safety.")
+                    // Left out where this copy cannot, or was told not to, update itself.
+                    if Updater.shared.isOn && Updater.shared.policy.autoUpdate && Prefs.autoUpdate {
+                        place(Image(systemName: "arrow.down.circle"), "Updates", "Glide installs new versions by itself and reopens when it's free.")
+                    }
                 }
                 .padding(14)
                 .cardSurface(radius: DS.Radius.tile)
@@ -424,7 +428,7 @@ struct GuideView: View {
     private var aiStatus: String {
         if checkingThisMac { return "Looking for AI programs on this Mac. Nothing is sent to an AI." }
         if model.connected, let chosen = connections.chosen { return "\(chosen.name) is ready to use." }
-        return "Pick the one you already use or pay for."
+        return "Pick the one you use. No AI yet? Choose Claude Code and press Install."
     }
 
     /// Said before the first real task, so nobody finds out later where their screen went.

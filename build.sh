@@ -163,10 +163,12 @@ if [ -n "$package" ]; then
   exit 0
 fi
 # -a because Glide itself starts this script for a self-made fix, and pgrep leaves out its own ancestors.
-if pgrep -a -x Glide >/dev/null; then
+# A terminal agent's `Glide --mcp` is not the app: it keeps running through an install.
+app_running() { ps -o command= -p "$(pgrep -a -x Glide | paste -sd, -)" 2>/dev/null | grep -qv -- ' --mcp'; }
+if app_running; then
   osascript -e 'with timeout of 30 seconds' -e 'tell application id "dev.glide.app" to quit' -e 'end timeout' || true
-  for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -a -x Glide >/dev/null || break; sleep 1; done
-  if pgrep -a -x Glide >/dev/null; then
+  for _ in 1 2 3 4 5 6 7 8 9 10; do app_running || break; sleep 1; done
+  if app_running; then
     echo "Glide did not quit, so nothing was installed. Quit it and run this again." >&2
     exit 1
   fi
