@@ -5,7 +5,7 @@ let package = Package(
     name: "Glide",
     platforms: [.macOS(.v14)],
     dependencies: [
-        .package(url: "https://github.com/argmaxinc/WhisperKit", exact: "1.1.1"),
+        .package(url: "https://github.com/argmaxinc/WhisperKit", exact: "1.2.0"),
         .package(url: "https://github.com/FluidInference/FluidAudio", exact: "0.18.7"),
     ],
     targets: [
