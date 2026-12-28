@@ -209,7 +209,7 @@ struct UpdaterTests {
 
     @Test func theTokenGoesOnlyToTheAPIOverHTTPS() throws {
         let token = try #require(GitHubToken("ghp_x"))
-        let api = try #require(URL(string: "https://api.github.com/repos/cw-achovatiya/glide/releases/assets/1"))
+        let api = try #require(URL(string: "https://api.github.com/repos/codewingletpvtltd/glide/releases/assets/1"))
         #expect(ReleaseFeed.request(api, token: token, accept: "application/octet-stream")?.value(forHTTPHeaderField: "Authorization") == "Bearer ghp_x")
         for other in ["http://api.github.com/x", "https://api.github.com.evil.com/x", "https://github.com/x", "https://api.github.com:8443/x",
                       "https://user@api.github.com/x"] {
@@ -219,7 +219,7 @@ struct UpdaterTests {
 
     @Test func aRedirectOffTheAPILosesTheToken() throws {
         let token = try #require(GitHubToken("ghp_x"))
-        let api = try #require(URL(string: "https://api.github.com/repos/cw-achovatiya/glide/releases/assets/1"))
+        let api = try #require(URL(string: "https://api.github.com/repos/codewingletpvtltd/glide/releases/assets/1"))
         var request = try #require(ReleaseFeed.request(api, token: token, accept: "application/octet-stream"))
         request.url = URL(string: "https://objects.githubusercontent.com/release-asset?sig=abc")
         let cdn = try #require(ReleaseFeed.redirected(request))
@@ -238,7 +238,7 @@ struct UpdaterTests {
     }
 
     @Test func anAnonymousRequestGoesOnlyToListedHosts() throws {
-        for allowed in ["https://api.github.com/x", "https://github.com/cw-achovatiya/glide/releases/latest/download/SHA256SUMS.txt"] {
+        for allowed in ["https://api.github.com/x", "https://github.com/codewingletpvtltd/glide/releases/latest/download/SHA256SUMS.txt"] {
             let url = try #require(URL(string: allowed))
             let request = try #require(ReleaseFeed.request(url, token: nil, accept: "*/*"))
             #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
@@ -249,7 +249,7 @@ struct UpdaterTests {
     }
 
     @Test func refusedAccessIsToldApartFromARateLimitAndAPassingFault() throws {
-        let url = try #require(URL(string: "https://api.github.com/repos/cw-achovatiya/glide/releases/latest"))
+        let url = try #require(URL(string: "https://api.github.com/repos/codewingletpvtltd/glide/releases/latest"))
         func access(_ status: Int, _ headers: [String: String] = [:], _ at: URL? = nil) -> ReleaseFeed.Access {
             ReleaseFeed.access(HTTPURLResponse(url: at ?? url, statusCode: status, httpVersion: nil, headerFields: headers)!)
         }
@@ -588,10 +588,10 @@ final class FakeGitHub: URLProtocol {
 
 @Suite(.serialized)
 struct UpdaterDownloadTests {
-    static let api = "https://api.github.com/repos/cw-achovatiya/glide/releases/latest"
-    static let probe = "https://api.github.com/repos/cw-achovatiya/glide/releases?per_page=1"
-    static let page = "https://github.com/cw-achovatiya/glide/releases/download/v2.0.6/"
-    static let latestPage = "https://github.com/cw-achovatiya/glide/releases/latest/download/"
+    static let api = "https://api.github.com/repos/codewingletpvtltd/glide/releases/latest"
+    static let probe = "https://api.github.com/repos/codewingletpvtltd/glide/releases?per_page=1"
+    static let page = "https://github.com/codewingletpvtltd/glide/releases/download/v2.0.6/"
+    static let latestPage = "https://github.com/codewingletpvtltd/glide/releases/latest/download/"
     static let storage = "https://release-assets.githubusercontent.com/asset/"
 
     /// A signed release for 2.0.6 as GitHub serves it: each file at `base`, redirected to the storage host.
@@ -608,7 +608,7 @@ struct UpdaterDownloadTests {
     }
 
     private static func releaseJSON(_ names: [String]) -> Data {
-        let assets = names.map { #"{"name":"\#($0)","url":"https://api.github.com/repos/cw-achovatiya/glide/releases/assets/1","browser_download_url":"\#(page + $0)"}"# }
+        let assets = names.map { #"{"name":"\#($0)","url":"https://api.github.com/repos/codewingletpvtltd/glide/releases/assets/1","browser_download_url":"\#(page + $0)"}"# }
         return Data(#"{"tag_name":"v2.0.6","assets":[\#(assets.joined(separator: ","))]}"#.utf8)
     }
 

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs, updates, rolls back or removes Glide:
-#   curl -fsSL https://raw.githubusercontent.com/cw-achovatiya/glide/work/scripts/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/cw-achovatiya/glide/work/scripts/install.sh | sh -s -- --check
+#   curl -fsSL https://raw.githubusercontent.com/codewingletpvtltd/glide/work/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/codewingletpvtltd/glide/work/scripts/install.sh | sh -s -- --check
 # The repository is public, so no GitHub account is needed. Run it with --help for the options.
 # A download made this way is not marked for Gatekeeper, so Apple's check does not run. The zip is
 # checked against the release's checksum list. That list is checked against the project's signature only
@@ -13,7 +13,7 @@
 # weaken a real install.
 set -eu
 
-repo=cw-achovatiya/glide
+repo=codewingletpvtltd/glide
 api=https://api.github.com/repos/$repo
 downloads=https://github.com/$repo/releases/download
 proto='--proto =https --proto-redir =https'

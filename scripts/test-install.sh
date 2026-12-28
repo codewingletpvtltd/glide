@@ -17,15 +17,15 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 
-mkdir -p "$T/srv/repos/cw-achovatiya/glide/releases" "$T/srv/repos/cw-achovatiya/glide/download" "$T/tmp" "$T/home" "$T/shim"
+mkdir -p "$T/srv/repos/codewingletpvtltd/glide/releases" "$T/srv/repos/codewingletpvtltd/glide/download" "$T/tmp" "$T/home" "$T/shim"
 port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 python3 -I -m http.server "$port" --bind 127.0.0.1 --directory "$T/srv" >/dev/null 2>&1 &
 server=$!
-api=http://127.0.0.1:$port/repos/cw-achovatiya/glide
+api=http://127.0.0.1:$port/repos/codewingletpvtltd/glide
 
 release() {
   v=$1
-  d=$T/srv/repos/cw-achovatiya/glide/download/v$v
+  d=$T/srv/repos/codewingletpvtltd/glide/download/v$v
   mkdir -p "$d" "$T/build/$v/Glide.app/Contents/MacOS"
   cat >"$T/build/$v/Glide.app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -37,12 +37,12 @@ EOF
   echo "fake $v" >"$T/build/$v/Glide.app/Contents/MacOS/Glide"
   ditto -c -k --keepParent "$T/build/$v/Glide.app" "$d/Glide-$v-macos-universal.zip"
   (cd "$d" && shasum -a 256 "Glide-$v-macos-universal.zip" >SHA256SUMS.txt)
-  mkdir -p "$T/srv/repos/cw-achovatiya/glide/releases/tags"
+  mkdir -p "$T/srv/repos/codewingletpvtltd/glide/releases/tags"
   printf '{"tag_name":"v%s","name":"Glide %s","body":"line1\\nline2\\u001b[31mred\\nline3\\nline4\\nline5\\nline6\\nline7\\nline8\\nline9\\nline10\\nline11\\nline12"}\n' \
-    "$v" "$v" >"$T/srv/repos/cw-achovatiya/glide/releases/tags/v$v"
+    "$v" "$v" >"$T/srv/repos/codewingletpvtltd/glide/releases/tags/v$v"
 }
 
-set_latest() { printf '{"tag_name":"v%s"}\n' "$1" >"$T/srv/repos/cw-achovatiya/glide/releases/latest"; }
+set_latest() { printf '{"tag_name":"v%s"}\n' "$1" >"$T/srv/repos/codewingletpvtltd/glide/releases/latest"; }
 
 place() { # folder version: an installed fake app
   mkdir -p "$1"
@@ -79,7 +79,7 @@ has() {
 
 release 1.0.0; release 2.0.9; release 2.0.10; release 3.0.0
 set_latest 2.0.10
-printf '[{"tag_name":"v3.0.0"},{"tag_name":"v2.0.10"},{"tag_name":"v2.0.9"},{"tag_name":"v1.0.0"}]\n' >"$T/srv/repos/cw-achovatiya/glide/releases/index.html"
+printf '[{"tag_name":"v3.0.0"},{"tag_name":"v2.0.10"},{"tag_name":"v2.0.9"},{"tag_name":"v1.0.0"}]\n' >"$T/srv/repos/codewingletpvtltd/glide/releases/index.html"
 prev=$T/home/Library/Application\ Support/Glide/previous
 
 echo "fresh install"
@@ -113,7 +113,7 @@ has "truncates the notes" "  ..."
 has "prints a notes line" "line10"
 case $out in *line11*) failed=$((failed + 1)); echo "  FAIL  notes not truncated" ;; *) passed=$((passed + 1)); echo "  ok    line 11 cut" ;; esac
 case $out in *"$(printf '\033')"*) failed=$((failed + 1)); echo "  FAIL  escape char printed" ;; *) passed=$((passed + 1)); echo "  ok    control characters stripped" ;; esac
-has "prints verified checksum" "SHA-256 verified: $(awk '{print $1}' "$T/srv/repos/cw-achovatiya/glide/download/v2.0.10/SHA256SUMS.txt")"
+has "prints verified checksum" "SHA-256 verified: $(awk '{print $1}' "$T/srv/repos/codewingletpvtltd/glide/download/v2.0.10/SHA256SUMS.txt")"
 ok "previous copy kept" "$(ls "$prev")" Glide-2.0.9.app
 
 echo "newer than latest -> untouched"
@@ -149,7 +149,7 @@ ok "old app kept" "$(version_in "$D")" 2.0.9
 
 echo "checksum mismatch"
 rm -rf "$D"; place "$D" 2.0.9
-sums=$T/srv/repos/cw-achovatiya/glide/download/v2.0.10/SHA256SUMS.txt
+sums=$T/srv/repos/codewingletpvtltd/glide/download/v2.0.10/SHA256SUMS.txt
 good=$(cat "$sums")
 printf '%s  Glide-2.0.10-macos-universal.zip\n' 0000000000000000000000000000000000000000000000000000000000000000 >"$sums"
 run --dir "$D" --no-launch
@@ -161,7 +161,7 @@ printf '%s\n' "$good" >"$sums"
 
 echo "mirror"
 zipname=$(awk '{print $2}' "$sums")
-fake=$T/srv/repos/cw-achovatiya/glide/mirror
+fake=$T/srv/repos/codewingletpvtltd/glide/mirror
 mkdir -p "$fake" && cp "$(dirname "$sums")/$zipname" "$fake/"
 mv "$(dirname "$sums")/$zipname" "$T/held.zip"
 rm -rf "$D"; place "$D" 2.0.9
@@ -202,7 +202,7 @@ if [ -z "$ssl" ]; then
 else
   "$ssl" genpkey -algorithm ed25519 -out "$T/k.pem" 2>/dev/null
   pub=$("$ssl" pkey -in "$T/k.pem" -pubout -outform DER 2>/dev/null | tail -c 32 | base64)
-  d=$T/srv/repos/cw-achovatiya/glide/download/v2.0.10
+  d=$T/srv/repos/codewingletpvtltd/glide/download/v2.0.10
   "$ssl" pkeyutl -sign -rawin -inkey "$T/k.pem" -in "$d/SHA256SUMS.txt" -out "$T/sig.bin" 2>/dev/null
   base64 <"$T/sig.bin" >"$d/SHA256SUMS.txt.sig"
   rm -rf "$D"; place "$D" 2.0.9

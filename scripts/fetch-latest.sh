@@ -3,7 +3,7 @@
 # `fetch-latest.sh --schedule` runs it at login and every hour from then on.
 # The repository is private, so this needs a GitHub account with access: gh signed in, or its token in GH_TOKEN.
 set -eu
-api=https://api.github.com/repos/cw-achovatiya/glide
+api=https://api.github.com/repos/codewingletpvtltd/glide
 folder="$HOME/Glide-latest"
 
 if [ "${1:-}" = "--schedule" ]; then

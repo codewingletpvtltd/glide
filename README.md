@@ -8,7 +8,7 @@
 
 A menu bar assistant for macOS that hears your request, looks at your screen, then clicks and types for you.
 
-[![Latest release](https://img.shields.io/github/v/release/cw-achovatiya/glide)](https://github.com/cw-achovatiya/glide/releases/latest)
+[![Latest release](https://img.shields.io/github/v/release/codewingletpvtltd/glide)](https://github.com/codewingletpvtltd/glide/releases/latest)
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-000000?logo=apple)
 ![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-required-555555)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue)](LICENSE)
@@ -34,7 +34,7 @@ https://github.com/user-attachments/assets/0f5516a8-121d-4fa2-81c1-45304ee450fc
 Open **Terminal**, paste this line and press Return:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/cw-achovatiya/glide/work/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/codewingletpvtltd/glide/work/scripts/install.sh | sh
 ```
 
 No GitHub account is needed. The installer checks the download, installs Glide, opens it and tells you what is left to do. Run the same line again to update.
@@ -80,7 +80,7 @@ Exit codes: 0 done, 1 failed, 2 wrong usage, 3 network, 4 checksum or signature,
 <details>
 <summary><b>Install without Terminal</b></summary>
 
-1. Download the zip from the [latest release](https://github.com/cw-achovatiya/glide/releases/latest), unzip it and move **Glide** to **Applications**.
+1. Download the zip from the [latest release](https://github.com/codewingletpvtltd/glide/releases/latest), unzip it and move **Glide** to **Applications**.
 2. Open Glide. When macOS says it could not verify it, click **Done**, not Move to Bin.
 3. Open **System Settings > Privacy & Security** and click **Open Anyway**.
 
@@ -216,7 +216,7 @@ Glide updates itself and only installs releases signed by this project. Still st
 Turn off **Open Glide when I log in**, then run:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/cw-achovatiya/glide/work/scripts/install.sh | sh -s -- --uninstall --purge
+curl -fsSL https://raw.githubusercontent.com/codewingletpvtltd/glide/work/scripts/install.sh | sh -s -- --uninstall --purge
 ```
 
 This asks once, then also removes your history, settings, the keys Glide saved in your Keychain and its permissions. Leave out `--purge` to keep them.

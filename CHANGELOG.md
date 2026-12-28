@@ -80,7 +80,7 @@ Next version: 2.0.
 - Password managers are on the Never touch list from the start.
 - Glide never presses the keys that lock the Mac, log you out or force apps to quit, and leaves macOS password and permission boxes to you. An OK button in a box about deleting or paying asks first.
 - A stop button on the "Listening" pill turns hands-free off in one click.
-- The repository is public, so installing needs no GitHub account: `curl -fsSL https://raw.githubusercontent.com/cw-achovatiya/glide/work/scripts/install.sh | sh` installs, updates when a newer release exists, and leaves a current install alone. It also has `--check`, `--list`, `--rollback`, `--json`, `--uninstall`, a version pin or auto-update-off policy file, an install log, and cleanup of leftovers from an interrupted run.
+- The repository is public, so installing needs no GitHub account: `curl -fsSL https://raw.githubusercontent.com/codewingletpvtltd/glide/work/scripts/install.sh | sh` installs, updates when a newer release exists, and leaves a current install alone. It also has `--check`, `--list`, `--rollback`, `--json`, `--uninstall`, a version pin or auto-update-off policy file, an install log, and cleanup of leftovers from an interrupted run.
 - Glide updates itself without a GitHub login: signed checksums, one previous copy kept with automatic rollback if the new version does not start, a policy file that can pin a version or turn updates off, a log, and a confirmation before a new major version.
 - MIT licence.
 - `scripts/install.sh`, a one-line installer, and correct steps for opening a downloaded copy.
@@ -144,5 +144,5 @@ Next version: 2.0.
 - Dictation, push-to-talk and hands-free overlapping, and a lost key release leaving Glide listening.
 - Retrying a speech recogniser that cannot run.
 
-[Unreleased]: https://github.com/cw-achovatiya/glide/compare/v1.56...HEAD
-[1.56]: https://github.com/cw-achovatiya/glide/releases/tag/v1.56
+[Unreleased]: https://github.com/codewingletpvtltd/glide/compare/v1.56...HEAD
+[1.56]: https://github.com/codewingletpvtltd/glide/releases/tag/v1.56
