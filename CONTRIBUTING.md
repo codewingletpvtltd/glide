@@ -13,7 +13,7 @@ Thanks for helping. Glide clicks and types on a real Mac, so a hang or a crash s
 You need macOS 14 or later and Swift 6 (Xcode or the Command Line Tools). To run tasks, Glide also needs an AI, such as [Claude Code](https://claude.com/claude-code), installed and signed in.
 
 ```sh
-git clone https://github.com/cw-achovatiya/glide.git
+git clone https://github.com/codewingletpvtltd/glide.git
 cd glide
 ./build.sh
 ```

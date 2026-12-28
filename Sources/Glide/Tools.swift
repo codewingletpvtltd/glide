@@ -82,6 +82,10 @@ final class Tools {
     private let tasks: SavedTasks
     private let lock = NSLock()
     private var confirming = false
+    /// What the screen did after the last call's click, so a watch sent in a later call still sees a short flash.
+    private var recorder: Task<[Recorded], Never>?
+    private var recorded: [Recorded] = []
+    private var drops = 0
     /// The last frame handed to the model after an action, to tell it when nothing changed instead of sending the same picture again.
     private var shown: (frame: Data, at: Date)?
     /// What the model last knew of the screen: the element list, screen text read by OCR when the list was thin
@@ -303,6 +307,7 @@ final class Tools {
     }
 
     func call(_ name: String, _ args: [String: Any], normalized: Bool = false) async -> [String: Any] {
+        await stopRecording()
         let reply = await respond(name, args, normalized: normalized)
         guard normalized, let size = try? await frameSize() else { return reply }
         var out = reply
@@ -556,7 +561,7 @@ final class Tools {
                         }
                         if let why = Self.minRegionError(for: clipped) { throw GlideError(why) }
                     }
-                    let seconds = min(max(a["seconds"] == nil ? 10 : try num("seconds", in: a), 1), verb == "watch" ? 60 : 15)
+                    let seconds = min(max(a["seconds"] == nil ? 10 : try num("seconds", in: a), 1), verb == "watch" ? Self.watchMaxSeconds : 15)
                     let start: CGPoint?
                     if a["start_x"] != nil || a["start_y"] != nil {
                         guard a["start_x"] != nil, a["start_y"] != nil else { throw GlideError("'start_x' and 'start_y' must be given together") }
@@ -605,9 +610,35 @@ final class Tools {
             var notes: [String] = []
             var watchImages: [Data] = []
             let budget = WatchBudget()
+            // Every way out: old frames must not be replayed, and a call that failed or was stopped records nothing.
+            var finished = false
+            defer {
+                lock.withLock {
+                    recorded = []
+                    if !finished || Task.isCancelled {
+                        recorder?.cancel()
+                        recorder = nil
+                    }
+                }
+            }
             do {
                 try await gate.acting {
-                    for (i, step) in steps.enumerated() {
+                    var clickJustRan = false, skipped = 0.0
+                    for (i, given) in steps.enumerated() {
+                        var step = given
+                        // A skipped wait is added to the watch, so it still covers the same time.
+                        if skipped > 0, case let .watch(region, start, seconds) = step.move {
+                            step = Step(move: .watch(region, start: start, seconds: min(seconds + skipped, Self.watchMaxSeconds)), expect: step.expect)
+                            skipped = 0
+                        }
+                        // What a click starts can flash and be over during a wait; a watch without a start waits for
+                        // stillness itself.
+                        if clickJustRan, step.expect == nil, i + 1 < steps.count, case .action(.wait(let pause)) = step.move,
+                           pause <= 2, case .watch(_, start: nil, _) = steps[i + 1].move {
+                            notes.append("Step \(i + 1): the wait was skipped, so the watch began at once. If what changed was only the page loading, watch again.")
+                            skipped = pause
+                            continue
+                        }
                         if let pauseBeforeStep { try await pauseBeforeStep() }
                         if hold.on { throw GlideError("steps 1-\(i) ran, then the user started using the Mac, so the rest did not run. Call look: it returns when they hand the Mac back.") }
                         if lock.withLock({ confirming }) { throw GlideError(Self.confirmWaitError) }
@@ -615,6 +646,18 @@ final class Tools {
                             let doubt = ActionOption.Doubt()
                             let outcome = try await ActionOption.$doubt.withValue(doubt) { try await carryOut(step, isFirst: i == 0, budget: budget) }
                             if let note = outcome.note { notes.append("Step \(i + 1): \(note)") }
+                            switch step.move {
+                            case .clickWhen: clickJustRan = true
+                            default: clickJustRan = Self.startsSomething(step.move)
+                            }
+                            // From the click itself, not the end of the call: what it starts can be over by then.
+                            // A step with `expect` does its own waiting, for something that stays.
+                            if Self.startsSomething(step.move), step.expect == nil, steps[(i + 1)...].allSatisfy(\.isWait), !Task.isCancelled {
+                                lock.withLock {
+                                    recorder?.cancel()
+                                    recorder = record()
+                                }
+                            }
                             if let image = outcome.image { watchImages.append(image) }
                             if doubt.raised {
                                 notes.append("Step \(i + 1): the app did not confirm this press. Check on the screen that it worked before you call it done or press again.")
@@ -662,6 +705,7 @@ final class Tools {
                     notes.append("This has been tried \(times) times with no visible effect. Choose another way, or ask the user.")
                 }
             }
+            finished = failure == nil
             let extra = (notes.isEmpty ? [] : [Self.text(notes.joined(separator: "\n"))]) + watchImages.map(Self.image)
             guard let table else {
                 if let failure { throw GlideError(failure) }
@@ -703,6 +747,8 @@ final class Tools {
                 try await gate.check(open, ask: ask)
                 approved = approvedToRun(open)
             }
+            // What it changes must not show up in a later watch as something the recording's click did.
+            dropRecording()
             let result = await ActionOption.$programApproved.withValue(approved) {
                 await gate.acting { await NativeExecutor(system: native).run(action) }
             }
@@ -932,9 +978,10 @@ final class Tools {
 
     private func waitForStillness(in region: CGRect, deadline: Date, limitSeconds: Double,
                                   display: inout CGRect?, owner: inout pid_t?, center: inout CGPoint?,
-                                  budget: WatchBudget) async throws -> (raster: Raster, generation: Int) {
-        var previous = try Raster(jpeg: try await desktop.capture())
-        var generation = desktop.captureGeneration()
+                                  budget: WatchBudget, queued: inout [Recorded]) async throws -> (raster: Raster, generation: Int) {
+        let first = try await nextFrame(&queued, pause: false)
+        var previous = try Raster(jpeg: first.data)
+        var generation = first.generation
         let clipped = region.intersection(CGRect(x: 0, y: 0, width: previous.width, height: previous.height))
         if clipped.isNull || clipped.isEmpty {
             throw GlideError("the region is outside the frame, which is \(previous.width)x\(previous.height) pixels")
@@ -945,25 +992,29 @@ final class Tools {
         if center == nil { center = Self.globalPoint(for: CGPoint(x: region.midX, y: region.midY), on: display) }
         if owner == nil, let center { owner = windowOwner(center) }
         try requireSameDisplay(as: display)
-        var stillSince = Date()
-        while Date().timeIntervalSince(stillSince) < Self.stillSeconds {
-            if Date() >= deadline {
+        var stillSince = first.at, seenAt = first.at
+        var deadline = deadline, replaying = !queued.isEmpty
+        while seenAt.timeIntervalSince(stillSince) < Self.stillSeconds {
+            if replaying, queued.isEmpty {
+                replaying = false
+                deadline = Date().addingTimeInterval(limitSeconds)
+            }
+            if !replaying, Date() >= deadline {
                 throw GlideError("the region did not stay still within \(Int(limitSeconds)) seconds")
             }
-            try await Task.sleep(nanoseconds: Self.pollInterval())
+            let frame = try await nextFrame(&queued, pause: true)
             try checkPoll(display: display, owner: owner, center: center, budget: budget)
-            let now = try Raster(jpeg: try await desktop.capture())
-            let nowGeneration = desktop.captureGeneration()
-            try requireSameDisplay(as: display)
+            let now = try Raster(jpeg: frame.data)
+            seenAt = frame.at
             latest = now
-            if nowGeneration != generation {
-                generation = nowGeneration
-                stillSince = Date()
+            if frame.generation != generation {
+                generation = frame.generation
+                stillSince = frame.at
                 previous = now
                 continue
             }
             if !now.spots(changedFrom: previous, in: region, threshold: Raster.stillThreshold).isEmpty {
-                stillSince = Date()
+                stillSince = frame.at
                 previous = now
             }
         }
@@ -1001,6 +1052,82 @@ final class Tools {
         return (resting, generation)
     }
 
+    private struct Recorded {
+        let data: Data
+        let generation: Int
+        let at: Date
+    }
+
+    private static let watchMaxSeconds: Double = 60
+    private static let recordSeconds: TimeInterval = 10
+    private static let recordedMaxAge: TimeInterval = 20
+    /// The screen stream gives 15 frames a second, so asking more often only costs.
+    private static let recordPollNanoseconds: UInt64 = 66_000_000
+
+    private static func startsSomething(_ move: Move) -> Bool {
+        switch move {
+        case .action(.click), .action(.key), .element(.press, _), .menu: true
+        default: false
+        }
+    }
+
+    private func record() -> Task<[Recorded], Never> {
+        let desktop = desktop, hold = hold
+        return Task {
+            var frames: [Recorded] = []
+            let end = Date().addingTimeInterval(Self.recordSeconds)
+            while !Task.isCancelled, !hold.on, Date() < end, let data = try? await desktop.capture() {
+                // A still screen gives the same bytes again and again, which are kept once.
+                let same = frames.last.flatMap { $0.data == data ? $0.data : nil }
+                frames.append(Recorded(data: same ?? data, generation: desktop.captureGeneration(), at: Date()))
+                try? await Task.sleep(nanoseconds: Self.recordPollNanoseconds)
+            }
+            // The user took over, so what follows is their doing.
+            return hold.on ? [] : frames
+        }
+    }
+
+    private func stopRecording() async {
+        let (running, before) = lock.withLock {
+            defer { recorder = nil }
+            return (recorder, drops)
+        }
+        guard let running else { return }
+        running.cancel()
+        let frames = await running.value
+        // A Stop that came while waiting wins.
+        lock.withLock { if drops == before { recorded = frames } }
+    }
+
+    /// Ends a recording and forgets it: after Stop, the end of a task, or a change made some other way.
+    /// A look keeps it: models look between the click and the watch.
+    func dropRecording() {
+        lock.withLock {
+            recorder?.cancel()
+            recorder = nil
+            recorded = []
+            drops += 1
+        }
+    }
+
+    private func takeRecorded() -> [Recorded] {
+        let generation = desktop.captureGeneration()
+        return lock.withLock {
+            defer { recorded = [] }
+            guard let last = recorded.last, last.generation == generation,
+                  Date().timeIntervalSince(last.at) < Self.recordedMaxAge else { return [] }
+            return recorded
+        }
+    }
+
+    /// The next recorded frame while there is one, then the live screen.
+    private func nextFrame(_ queued: inout [Recorded], pause: Bool) async throws -> Recorded {
+        if !queued.isEmpty { return queued.removeFirst() }
+        if pause { try await Task.sleep(nanoseconds: Self.pollInterval()) }
+        let data = try await desktop.capture()
+        return Recorded(data: data, generation: desktop.captureGeneration(), at: Date())
+    }
+
     private func watch(region: CGRect, start: CGPoint?, seconds: Double, isFirst: Bool, budget: WatchBudget) async throws -> (note: String, image: Data?) {
         if start != nil, await gate.isCodeAppInFront() {
             throw GlideError("Terminal agents cannot click inside apps that run code.")
@@ -1017,6 +1144,8 @@ final class Tools {
                 var owner = center.flatMap(windowOwner)
                 try checkPoll(display: chosenOn, owner: owner, center: center, budget: budget)
                 var deadline = Date().addingTimeInterval(seconds)
+                var queued: [Recorded] = []
+                var liveSince = Date.distantPast
                 let initial: (raster: Raster, generation: Int)
                 if let start {
                     initial = try await clickStart(start, region: region, isFirst: isFirst, budget: budget, started: &started,
@@ -1024,29 +1153,44 @@ final class Tools {
                     // The wait for a confirmation is not time spent watching.
                     deadline = Date().addingTimeInterval(seconds)
                 } else {
+                    if isFirst { queued = takeRecorded() }
+                    let replayed = !queued.isEmpty
                     initial = try await waitForStillness(in: region, deadline: deadline, limitSeconds: seconds,
-                                                         display: &chosenOn, owner: &owner, center: &center, budget: budget)
+                                                         display: &chosenOn, owner: &owner, center: &center, budget: budget, queued: &queued)
+                    // The stillness used up the recording, so the live screen still has all of its time.
+                    if replayed, queued.isEmpty {
+                        liveSince = Date()
+                        deadline = liveSince.addingTimeInterval(seconds)
+                    }
                 }
                 var resting = initial.raster
                 var generation = initial.generation
                 var active: [(bounds: CGRect, goneSince: Date?)] = []
                 var lastActivity: Date?
                 var previous = resting
+                var replaying = !queued.isEmpty
+                var decoded: (data: Data, raster: Raster)?
                 var changedHeldSince: Date?
                 var firstChangeAt: Date?
                 var firstChangeStillSince: Date?
                 var firstChangeFrame: (data: Data, raster: Raster)?
                 var firstSettledImage: Data?
 
-                while Date() < deadline, events.count < Self.watchMaxEvents {
-                    try await Task.sleep(nanoseconds: Self.pollInterval())
+                while !queued.isEmpty || replaying || Date() < deadline, events.count < Self.watchMaxEvents {
+                    // The replay is not time spent watching: the live screen gets the whole of it.
+                    if replaying, queued.isEmpty {
+                        replaying = false
+                        liveSince = Date()
+                        deadline = liveSince.addingTimeInterval(seconds)
+                    }
+                    let frame = try await nextFrame(&queued, pause: true)
+                    let data = frame.data
+                    // A still screen repeats the same bytes, and a replay must not spend its time decoding them.
+                    let now = try decoded?.data == data ? decoded!.raster : Raster(jpeg: data)
+                    decoded = (data, now)
                     try checkPoll(display: chosenOn, owner: owner, center: center, budget: budget)
-                    let data = try await desktop.capture()
-                    let now = try Raster(jpeg: data)
-                    let nowGeneration = desktop.captureGeneration()
-                    try checkPoll(display: chosenOn, owner: owner, center: center, budget: budget)
-                    if nowGeneration != generation {
-                        generation = nowGeneration
+                    if frame.generation != generation {
+                        generation = frame.generation
                         if firstSettledImage == nil, let changeFrame = firstChangeFrame {
                             firstSettledImage = changeFrame.data
                         }
@@ -1056,7 +1200,7 @@ final class Tools {
                         previous = now
                         continue
                     }
-                    let tick = Date()
+                    let tick = frame.at
                     let hadEvents = !events.isEmpty
                     let spots = now.spots(changedFrom: resting, in: region)
                     var appeared = false
@@ -1121,10 +1265,12 @@ final class Tools {
                         changedHeldSince = tick
                         previous = now
                     }
-                    if !events.isEmpty, let lastActivity, tick.timeIntervalSince(lastActivity) >= Self.watchQuietSeconds { break }
+                    // Quiet inside the recording says nothing about now, so only the live screen can end the watch.
+                    if !replaying, !events.isEmpty, let lastActivity,
+                       tick.timeIntervalSince(max(lastActivity, liveSince)) >= Self.watchQuietSeconds { break }
                 }
-                guard !events.isEmpty else { return ("nothing changed there. Very short flashes can be missed.", nil) }
-                let cut = lastActivity.map { Date().timeIntervalSince($0) < Self.watchQuietSeconds } ?? false
+                guard !events.isEmpty else { return ("nothing changed there. It may have happened before the watch began.", nil) }
+                let cut = !queued.isEmpty || lastActivity.map { Date().timeIntervalSince($0) < Self.watchQuietSeconds } ?? false
                 let picture = (firstSettledImage ?? firstChangeFrame?.data).flatMap { Self.crop($0, to: region) }
                 return ("changed, in order: \(Self.formatEvents(events))" + (cut ? " (stopped while it was still changing, so later changes are missing)" : ""), picture)
             } catch let e as CancellationError {
@@ -1167,8 +1313,10 @@ final class Tools {
                     if isFirst, let at {
                         try await requireSameScreen(under: .click(x: at.x, y: at.y, button: "left", count: 1, modifiers: []))
                     }
+                    // Only the live screen: a click must never answer a change that is already over.
+                    var none: [Recorded] = []
                     let initial = try await waitForStillness(in: region, deadline: Date().addingTimeInterval(seconds), limitSeconds: seconds,
-                                                             display: &chosenOn, owner: &owner, center: &center, budget: budget)
+                                                             display: &chosenOn, owner: &owner, center: &center, budget: budget, queued: &none)
                     baseline = initial.raster
                     generation = initial.generation
                 }
@@ -1228,7 +1376,8 @@ final class Tools {
                                 if sawSmallChange {
                                     throw GlideError("timed out after \(Int(seconds)) seconds (only saw changes smaller than the minimum \(Raster.minSpotCells) cells of \(Raster.spotCell)x\(Raster.spotCell) px, i.e. \(Raster.minSpotPixels) square pixels)")
                                 }
-                                throw GlideError("timed out after \(Int(seconds)) seconds")
+                                let already = start == nil && clicked == 0 ? ". If the target was already there, click it directly" : ""
+                                throw GlideError("timed out after \(Int(seconds)) seconds\(already)")
                             }
                             try await Task.sleep(nanoseconds: Self.pollInterval())
                         }
@@ -1514,6 +1663,8 @@ final class Tools {
         let move: Move
         let expect: Expectation?
         var byKeys = false
+
+        var isWait: Bool { if case .action(.wait) = move { true } else { false } }
 
         /// What the step does, for telling when it is done over and over. Nil for steps that are fine to repeat.
         var signature: String? {

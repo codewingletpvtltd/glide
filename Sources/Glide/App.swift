@@ -2712,7 +2712,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard let app else { return }
                     if !app.ui.typingInField { app.ui.messageEnded() }
                     app.ui.showCard(Self.reportNote, persistent: true, action: CardAction(title: "Open bug form") {
-                        if let form = URL(string: "https://github.com/cw-achovatiya/glide/issues/new?template=bug_report.yml") { NSWorkspace.shared.open(form) }
+                        if let form = URL(string: "https://github.com/codewingletpvtltd/glide/issues/new?template=bug_report.yml") { NSWorkspace.shared.open(form) }
                     })
                 }
             }

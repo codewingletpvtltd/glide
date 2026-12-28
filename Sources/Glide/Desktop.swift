@@ -445,9 +445,14 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
             throw GlideError("A window was just minimised, so the app now in front was not chosen and nothing was typed. Open or click the window you want to type into first.")
         }
         let front = await frontmost()
-        let glideIsKey = await MainActor.run { NSApplication.shared.keyWindow != nil }
+        let (glideIsKey, typing) = await MainActor.run {
+            let window = NSApplication.shared.keyWindow
+            // A key just pressed counts too: a box opened this moment is still empty.
+            let justTyped = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown) < 5
+            return (window != nil, justTyped || (window?.firstResponder as? NSTextView)?.string.isEmpty == false)
+        }
         if Self.keysGoToGlide(front: front?.processIdentifier, glideIsKey: glideIsKey) {
-            throw GlideError("the user is typing in Glide, so nothing was typed. Look again in a moment.")
+            throw GlideError(Self.keyboardInGlide(userTyping: typing))
         }
         guard let target = lock.withLock({ keyTarget }), front?.processIdentifier == target else {
             throw GlideError("Focus is on \(front?.localizedName ?? "another app"), which is not the app these keys were meant for, so nothing was typed. Look at the screen; click or open the right window first.")
@@ -507,6 +512,13 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
         glideIsKey || front == getpid()
     }
 
+    /// Glide keeps the keyboard after a typed request. Told only to wait, the model waits for ever.
+    static func keyboardInGlide(userTyping: Bool) -> String {
+        userTyping
+            ? "the user is typing in Glide, so nothing was typed. Look again in a moment."
+            : "Glide's own window has the keyboard, so nothing was typed. Click the window you meant to type into, then type again."
+    }
+
     func frame() async throws -> Data {
         await retarget()
         return try await capture()
@@ -514,6 +526,8 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
 
     func capture() async throws -> Data {
         let image = CIImage(cvPixelBuffer: try await newest())
+        // Read under the lock: a recording captures while a display switch may be writing them.
+        let (bounds, scale) = lock.withLock { (self.bounds, self.scale) }
         let target = bounds.width * scale
         let k = target / image.extent.width
         return try jpeg(image.transformed(by: CGAffineTransform(scaleX: k, y: k), highQualityDownsample: true))

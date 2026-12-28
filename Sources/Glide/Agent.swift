@@ -883,6 +883,7 @@ final class Agent {
         // What the fast session could not do goes to the selected model, with the message.
         let mayGoOn = tier == nil || !(failed || ModelTier.gaveUp(text))
         let goesOn = mayGoOn && messagesOnTheWay > 0
+        if !goesOn { server.tools.dropRecording() }
         let handler = onEvent
         DispatchQueue.main.async {
             // Looked at again here, where the app sends: a message can be handed over while this is on its way.

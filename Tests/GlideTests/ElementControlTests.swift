@@ -577,6 +577,8 @@ private final class WatchDesktop: Desktop {
         captureTimes.append(Date())
         let call = captures
         onCapture?(call)
+        // One copy, since a test may swap the script while a recording is still capturing.
+        let script = self.script
         let index = min(call, max(0, script.count - 1))
         captures += 1
         let size = CGRect(x: 0, y: 0, width: 320, height: 200)
@@ -697,13 +699,92 @@ struct WatchAndClickWhenTests {
         #expect(points.count == 1)
     }
 
+    @Test func watchInALaterCallSeesAFlashThatIsAlreadyOver() async throws {
+        let spot = CGRect(x: 40, y: 50, width: 32, height: 32)
+        desktop.setScript(Array(repeating: [], count: 15) + [[(spot, 0)], [(spot, 0)], [(spot, 0)], []])
+        let tools = tools()
+        _ = await tools.call("act", ["actions": [["do": "click", "x": 10, "y": 10]]])
+        try await Task.sleep(nanoseconds: 2_000_000_000)
+        _ = await tools.call("look", [:])
+        let reply = await tools.call("act", ["actions": [["do": "watch", "x": 20, "y": 30, "width": 120, "height": 100, "seconds": 2]]])
+        #expect(words(reply).contains("changed, in order: @"), "\(words(reply))")
+    }
+
+    @Test func recordingStartsAtTheClickNotAfterTheWaitThatFollowsIt() async throws {
+        _ = await tools().call("act", ["actions": [["do": "click", "x": 10, "y": 10], ["do": "wait", "seconds": 1]]])
+        let clicked = try #require(desktop.clickTimes.first)
+        #expect(desktop.captureTimes.contains { $0 > clicked && $0.timeIntervalSince(clicked) < 0.6 })
+    }
+
+    @Test func anActThatFailsLeavesNoRecordingForALaterWatch() async throws {
+        let spot = CGRect(x: 40, y: 50, width: 32, height: 32)
+        desktop.setScript(Array(repeating: [], count: 15) + [[(spot, 0)], [(spot, 0)], [(spot, 0)], []])
+        let tools = tools()
+        _ = await tools.call("act", ["actions": [["do": "click", "x": 10, "y": 10]]])
+        try await Task.sleep(nanoseconds: 2_000_000_000)
+        desktop.setScript([[]])
+        let failed = await tools.call("act", ["actions": [["do": "key", "keys": "a"],
+                                                          ["do": "click_when", "x": 200, "y": 100, "width": 40, "height": 40, "seconds": 1]]])
+        #expect(words(failed).contains("step 2 failed"), "\(words(failed))")
+        let reply = await tools.call("act", ["actions": [["do": "watch", "x": 20, "y": 30, "width": 120, "height": 100, "seconds": 1]]])
+        #expect(!words(reply).contains("@"), "\(words(reply))")
+    }
+
+    @Test func aRecordingGoesOnPastItsQuietAndIsDroppedOnStop() async throws {
+        let early = CGRect(x: 40, y: 50, width: 32, height: 32), late = CGRect(x: 100, y: 90, width: 32, height: 32)
+        let gap = Array(repeating: [(rect: CGRect, grey: CGFloat)](), count: 28)
+        let script = Array(repeating: [], count: 14) + [[(early, 0)], [(early, 0)], [(early, 0)]] + gap
+            + [[(late, 0)], [(late, 0)], [(late, 0)], []]
+        let click: [String: Any] = ["actions": [["do": "click", "x": 10, "y": 10]]]
+        let watch: [String: Any] = ["actions": [["do": "watch", "x": 20, "y": 30, "width": 150, "height": 120, "seconds": 1]]]
+        let tools = tools()
+        desktop.setScript(script)
+        _ = await tools.call("act", click)
+        try await Task.sleep(nanoseconds: 4_000_000_000)
+        let both = await tools.call("act", watch)
+        #expect(words(both).components(separatedBy: "@").count == 3, "\(words(both))")
+
+        // Quiet at the end of the recording must not end the watch before the live screen is looked at.
+        desktop.setScript(Array(repeating: [], count: 14) + [[(early, 0)], [(early, 0)], [(early, 0)], []])
+        _ = await tools.call("act", click)
+        try await Task.sleep(nanoseconds: 4_000_000_000)
+        desktop.setScript(Array(repeating: [], count: 8) + [[(late, 0)], [(late, 0)], [(late, 0)], []])
+        let live = await tools.call("act", watch)
+        #expect(words(live).components(separatedBy: "@").count == 3, "\(words(live))")
+
+        desktop.setScript(script)
+        _ = await tools.call("act", click)
+        try await Task.sleep(nanoseconds: 4_000_000_000)
+        tools.dropRecording()
+        desktop.setScript([[]])
+        let dropped = await tools.call("act", watch)
+        #expect(!words(dropped).contains("@"), "\(words(dropped))")
+    }
+
     @Test func watchReturnsCroppedImageOfFirstChangeAndNoneWhenQuiet() async throws {
         let region = CGRect(x: 20, y: 30, width: 120, height: 100)
         desktop.script = [[]]
         let quiet = await tools().call("act", ["actions": [["do": "watch", "x": 20, "y": 30, "width": 120, "height": 100, "seconds": 1]]])
         #expect(words(quiet).contains("nothing changed there."))
-        #expect(words(quiet).lowercased().contains("short flashes"))
+        #expect(words(quiet).contains("before the watch began"))
         #expect(images(quiet).count == 1)
+
+        let watch: [String: Any] = ["do": "watch", "x": 20, "y": 30, "width": 120, "height": 100, "seconds": 1]
+        let click: [String: Any] = ["do": "click", "x": 10, "y": 10]
+        var stepsRun = 0
+        let counting = Tools(desktop: desktop, presenter: presenter,
+                             gate: SafetyGate(probe: { _ in nil }, askBeforeSending: { false }, secureInput: { false }),
+                             elementControl: { false }, windowOwner: { _ in 42 }, pauseBeforeStep: { stepsRun += 1 })
+        let waited = await counting.call("act", ["actions": [click, ["do": "wait", "seconds": 2], watch]])
+        #expect(stepsRun == 2, "the wait is skipped, so a flash cannot end during it")
+        #expect(waited["isError"] as? Bool != true)
+
+        stepsRun = 0
+        var clicking = watch
+        clicking["start_x"] = 80
+        clicking["start_y"] = 80
+        _ = await counting.call("act", ["actions": [click, ["do": "wait", "seconds": 1], clicking]])
+        #expect(stepsRun == 3, "a watch that clicks for itself may need the wait for its page")
 
         let spot = CGRect(x: 40, y: 50, width: 32, height: 32)
         desktop.setScript(Array(repeating: [], count: 10) + [[(spot, 0)], [(spot, 0)], [(spot, 0)], []])

@@ -452,13 +452,13 @@ enum UpdateLog {
 /// Releases live in the public repository. The API is asked first, anonymously; a token is optional and only raises its
 /// rate limit. When the API is rate limited, the files come from the release page's fixed download links instead.
 enum ReleaseFeed {
-    static let releases = URL(string: "https://api.github.com/repos/cw-achovatiya/glide/releases?per_page=1")
-    static let latest = URL(string: "https://api.github.com/repos/cw-achovatiya/glide/releases/latest")
+    static let releases = URL(string: "https://api.github.com/repos/codewingletpvtltd/glide/releases?per_page=1")
+    static let latest = URL(string: "https://api.github.com/repos/codewingletpvtltd/glide/releases/latest")
     static let sums = "SHA256SUMS.txt", signature = "SHA256SUMS.txt.sig"
 
     /// The latest release's file by name, without the API. Names are checked before they get here, so none holds a "/".
     static func download(_ name: String) -> URL? {
-        URL(string: "https://github.com/cw-achovatiya/glide/releases/latest/download/\(name)")
+        URL(string: "https://github.com/codewingletpvtltd/glide/releases/latest/download/\(name)")
     }
 
     /// GitHub serves release files from the first two and redirects downloads to the last two.
