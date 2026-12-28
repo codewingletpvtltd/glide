@@ -759,6 +759,7 @@ final class OutsideControl {
         gate.halt()
         patience.end()
         server?.cancelCalls()
+        tools.dropRecording()
         if ended != nil || hadStart { onCancelCard() }
         if let ended {
             log.end(session: ended.session, client: ended.client, reason: reason)

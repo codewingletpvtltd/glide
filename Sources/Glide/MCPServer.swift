@@ -61,10 +61,13 @@ final class MCPServer {
     }
 
     func cancelCalls() {
+        tools.dropRecording()
         queue.async {
             for call in self.calls.values where !call.isEndControl {
                 call.task.cancel()
             }
+            // An act finishing its click just now may have started a recording after the first drop.
+            self.tools.dropRecording()
         }
     }
 

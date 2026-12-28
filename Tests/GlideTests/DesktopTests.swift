@@ -20,6 +20,8 @@ struct DesktopTests {
         #expect(MacDesktop.keysGoToGlide(front: getpid(), glideIsKey: false))
         #expect(MacDesktop.keysGoToGlide(front: 1, glideIsKey: true))
         #expect(!MacDesktop.keysGoToGlide(front: 1, glideIsKey: false))
+        #expect(MacDesktop.keyboardInGlide(userTyping: false).contains("Click the window"))
+        #expect(!MacDesktop.keyboardInGlide(userTyping: true).contains("Click"), "a click would take the keyboard from the user")
     }
 
     @Test func nothingIsDoneWhileTheMacIsLocked() async {
