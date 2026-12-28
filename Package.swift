@@ -6,7 +6,7 @@ let package = Package(
     platforms: [.macOS(.v14)],
     dependencies: [
         .package(url: "https://github.com/argmaxinc/WhisperKit", exact: "1.1.1"),
-        .package(url: "https://github.com/FluidInference/FluidAudio", exact: "0.18.7"),
+        .package(url: "https://github.com/FluidInference/FluidAudio", exact: "0.18.8"),
     ],
     targets: [
         .target(name: "ObjCExceptionCatcher"),
