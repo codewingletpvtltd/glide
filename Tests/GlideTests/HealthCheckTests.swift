@@ -73,6 +73,14 @@ struct HealthCheckTests {
         #expect(HealthCheck.item(found, on: .bedrock).actionTitle == "Sign in")
     }
 
+    @Test func glideOffOrPausedNeedsAttention() {
+        let now = Date()
+        #expect(HealthCheck.power(Power(assistant: true, dictation: false), at: now).status == .ok)
+        #expect(HealthCheck.power(Power(assistant: false, dictation: true), at: now).detail.hasPrefix("The assistant is off"))
+        let paused = HealthCheck.power(Power(assistant: true, dictation: true, pausedUntil: now.addingTimeInterval(60)), at: now)
+        #expect(HealthCheck.summary([paused]) == "1 thing needs attention")
+    }
+
     @Test func beingOfflineIsNotBlamedOnAServerTheUserDoesNotHave() {
         let found = Detection(provider: .claude, path: "/bin/claude", problem: .noServer)
         #expect(HealthCheck.item(found, on: .apiKey).fix?.contains("internet") == true)

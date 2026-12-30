@@ -136,9 +136,10 @@ enum Usage {
 
     /// Plain millions and thousands, the same in every region: 1.2M, 340K, 85.
     static func short(_ n: Int) -> String {
+        // Each starts where the one below would round up to it: "1000K", "10.0K".
         switch n {
-        case 1_000_000...: return String(format: "%.1fM", Double(n) / 1_000_000)
-        case 10_000...: return String(format: "%.0fK", Double(n) / 1_000)
+        case 999_500...: return String(format: "%.1fM", Double(n) / 1_000_000)
+        case 9_950...: return String(format: "%.0fK", Double(n) / 1_000)
         case 1_000...: return String(format: "%.1fK", Double(n) / 1_000)
         default: return "\(n)"
         }

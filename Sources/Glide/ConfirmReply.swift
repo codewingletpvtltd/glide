@@ -18,8 +18,11 @@ enum ConfirmReply: Equatable {
     ]
 
     init?(_ text: String, language: String = Prefs.language) {
+        // "Yes?" asks back.
+        guard !text.contains(where: "?？؟".contains) else { return nil }
+        // A number is kept: "yes 2" picks something, and is not a plain yes.
         let kept = text.lowercased().unicodeScalars.filter {
-            $0.properties.isAlphabetic || $0.properties.generalCategory == .nonspacingMark || $0.properties.isWhitespace
+            $0.properties.isAlphabetic || $0.properties.numericType != nil || $0.properties.generalCategory == .nonspacingMark || $0.properties.isWhitespace
         }
         let words = String(String.UnicodeScalarView(kept)).split(whereSeparator: \.isWhitespace).joined(separator: " ")
         let own = SpokenWords.of(language)
@@ -47,6 +50,8 @@ struct SpokenWords {
         self.no = phrases(no)
         self.stop = phrases(stop)
     }
+
+    static var languages: [String] { Array(table.keys) }
 
     /// `language` as in `Prefs.language`, e.g. "es-MX".
     static func of(_ language: String) -> SpokenWords? {

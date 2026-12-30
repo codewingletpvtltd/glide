@@ -63,6 +63,7 @@ struct CodexSafetyTests {
         #expect(Codex.servers("not json") == nil)
         #expect(Codex.servers(#"[{"name":"a b","enabled":true}]"#) == nil)
         #expect(Codex.servers(#"[{"name":"x\"=1","enabled":true}]"#) == nil)
+        #expect(Codex.servers(#"[{"name":"a b","enabled":false},{"name":"glide"}]"#) == ["glide": true], "one that is off needs no flag")
         #expect(Codex.servers("[]") == [:])
         #expect(Codex.onlyGlide(["glide": true, "chrome-devtools": false]))
         #expect(!Codex.onlyGlide(["glide": true, "chrome-devtools": true]))
@@ -602,8 +603,9 @@ struct CodexLinkTests {
         _ = l.receive(["id": 4, "result": ["turn": ["id": "u1"]]])
         let done = l.receive(["method": "turn/completed", "params": ["threadId": "t1", "turn":
             ["id": "u1", "status": "failed", "error": ["message": #"{"error":{"message":"No such model"}}"#]]]])
-        for case .finished(_, let error, _, _) in done { #expect(error == "No such model") }
-        #expect(!done.isEmpty)
+        var errors: [String?] = []
+        for case .finished(_, let error, _, _) in done { errors.append(error) }
+        #expect(errors == ["No such model"])
     }
 
     @Test func theModelListLeavesOutHiddenOnesAndSaysWhereTheNextPageStarts() throws {

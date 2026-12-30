@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import PDFKit
 import Testing
 @testable import Glide
 
@@ -88,12 +89,87 @@ struct WindowPickTests {
         let area = CGRect(x: 0, y: 0, width: 800, height: 600)
         let windows = [window(1, pid: 9, layer: 25, area), window(2, pid: 7, area), window(3, pid: 9, alpha: 0, area),
                        window(4, pid: 9, CGRect(x: 0, y: 0, width: 400, height: 600)), window(5, pid: 8, area)]
-        func at(_ x: Double) -> CGWindowID? { AreaPicker.window(at: CGPoint(x: x, y: 100), in: windows, own: 7)?.id }
+        func at(_ x: Double, blocked: pid_t? = nil) -> CGWindowID? {
+            AreaPicker.snapWindows(windows, own: 7, blocked: { $0 == blocked }).first { $0.bounds.contains(CGPoint(x: x, y: 100)) }?.id
+        }
         #expect(at(100) == 4)
         #expect(at(500) == 5)
         #expect(at(900) == nil)
+        #expect(at(100, blocked: 9) == 5, "a never-touch window is not in the frozen picture, so the one behind it lights up")
+        #expect(at(500, blocked: 8) == nil)
         #expect(AreaPicker.frontWindow(of: 8, in: windows, own: 7)?.id == 5)
         #expect(AreaPicker.frontWindow(of: 7, in: windows, own: 7) == nil, "never one of Glide's own")
+    }
+
+    @Test func theBoxIsCutFromTheFrozenPictureInItsOwnPixels() {
+        let above = CGRect(x: -200, y: -1080, width: 1920, height: 1080)
+        func crop(_ rect: CGRect, scale: CGFloat) -> CGRect? {
+            AreaPicker.cropRect(rect, display: above, pixels: CGSize(width: 1920 * scale, height: 1080 * scale))
+        }
+        let box = CGRect(x: -100, y: -1000, width: 300, height: 200)
+        #expect(crop(box, scale: 1) == CGRect(x: 100, y: 80, width: 300, height: 200))
+        #expect(crop(box, scale: 2) == CGRect(x: 200, y: 160, width: 600, height: 400))
+        #expect(crop(CGRect(x: 1600, y: -100, width: 400, height: 400), scale: 2) == CGRect(x: 3600, y: 1960, width: 240, height: 200),
+                "what hangs over onto another display is left out")
+        #expect(crop(CGRect(x: 0, y: 10, width: 300, height: 200), scale: 2) == nil)
+    }
+
+    @Test func noPictureWhenANeverTouchAppCouldNotBeLeftOut() {
+        #expect(AreaPicker.leavesOut([], excluded: []))
+        #expect(AreaPicker.leavesOut([4], excluded: [4, 9]))
+        #expect(!AreaPicker.leavesOut([4, 5], excluded: [4]))
+        #expect(!AreaPicker.leavesOut(nil, excluded: [4]), "the windows could not be listed")
+    }
+
+    @Test func theBarStaysOnScreenAndOffTheBoxWhereItCan() {
+        let screen = NSRect(x: 0, y: 0, width: 1000, height: 800), bar = NSSize(width: 288, height: 36)
+        func origin(_ box: NSRect) -> NSPoint { AreaView.barOrigin(box: box, bar: bar, in: screen) }
+        #expect(origin(NSRect(x: 300, y: 300, width: 400, height: 100)) == NSPoint(x: 412, y: 254))
+        #expect(origin(NSRect(x: 0, y: 20, width: 100, height: 100)) == NSPoint(x: 10, y: 130), "no room under the box, so above it")
+        #expect(origin(NSRect(x: 800, y: 0, width: 200, height: 800)) == NSPoint(x: 702, y: 10), "a box as tall as the screen keeps the bar inside")
+    }
+
+    @Test func aBoxIsResizedByItsHandlesAndMovedInsideTheScreen() {
+        let screen = NSRect(x: 0, y: 0, width: 1000, height: 800), box = NSRect(x: 100, y: 100, width: 200, height: 100)
+        #expect(AreaView.handle(at: NSPoint(x: 303, y: 196), on: box) == AreaView.Handle(x: 1, y: 1))
+        #expect(AreaView.handle(at: NSPoint(x: 200, y: 104), on: box) == AreaView.Handle(x: 0, y: -1))
+        #expect(AreaView.handle(at: NSPoint(x: 200, y: 150), on: box) == nil)
+        #expect(AreaView.handle(at: NSPoint(x: 8, y: 8), on: NSRect(x: 0, y: 0, width: 16, height: 16)) == nil, "a small box keeps a middle to move it by")
+        #expect(AreaView.resized(box, by: .init(x: 1, y: 1), to: NSPoint(x: 400, y: 300), in: screen) == NSRect(x: 100, y: 100, width: 300, height: 200))
+        #expect(AreaView.resized(box, by: .init(x: -1, y: 0), to: NSPoint(x: 50, y: 700), in: screen) == NSRect(x: 50, y: 100, width: 250, height: 100),
+                "a side handle moves one edge only")
+        #expect(AreaView.resized(box, by: .init(x: -1, y: 0), to: NSPoint(x: 350, y: 0), in: screen) == NSRect(x: 300, y: 100, width: 50, height: 100),
+                "pulled past the far edge")
+        #expect(AreaView.resized(box, by: .init(x: 1, y: 1), to: NSPoint(x: 1200, y: 900), in: screen) == NSRect(x: 100, y: 100, width: 900, height: 700))
+        #expect(AreaView.moved(box, to: NSPoint(x: 900, y: -50), in: screen) == NSRect(x: 800, y: 0, width: 200, height: 100))
+    }
+
+    @MainActor @Test func aBoxMeansTheClickedWindowOnlyUntilItIsChanged() throws {
+        let window = NSRect(x: 100, y: 100, width: 300, height: 200)
+        let view = AreaView(frame: NSRect(x: 0, y: 0, width: 1000, height: 800))
+        view.windowAt = { window.contains($0) ? window : nil }
+        func mouse(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: y), modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                                            eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        func drag(from: (CGFloat, CGFloat), to: (CGFloat, CGFloat)?) throws {
+            view.mouseDown(with: try mouse(.leftMouseDown, from.0, from.1))
+            if let to { view.mouseDragged(with: try mouse(.leftMouseDragged, to.0, to.1)) }
+            view.mouseUp(with: try mouse(.leftMouseUp, (to ?? from).0, (to ?? from).1))
+        }
+        try drag(from: (200, 200), to: nil)
+        #expect(view.box == window && view.clicked == NSPoint(x: 200, y: 200))
+        try drag(from: (250, 200), to: nil)
+        #expect(view.clicked != nil, "a press that moves nothing")
+        try drag(from: (250, 200), to: (260, 200))
+        #expect(view.settled && view.clicked == nil, "moved")
+        try drag(from: (800, 700), to: nil)
+        try drag(from: (200, 200), to: nil)
+        try drag(from: (400, 300), to: (450, 350))
+        #expect(view.settled && view.clicked == nil, "resized")
+        try drag(from: (800, 700), to: nil)
+        try drag(from: (50, 50), to: (450, 350))
+        #expect(view.settled && view.clicked == nil, "drawn by hand")
     }
 
     @Test func aNeverTouchAppOrASwitchedOffDisplayIsRefused() {
@@ -159,6 +235,8 @@ struct AttachmentTests {
         #expect(Attachments.isOwn(name))
         let saved = try #require(Attachments.url(name, in: dir))
         #expect(Pointing.pixelSize(of: try Data(contentsOf: saved)) == CGSize(width: 1568, height: 784))
+        let shown = try #require(NSBitmapImageRep(data: try Data(contentsOf: saved))?.colorAt(x: 700, y: 300)?.usingColorSpace(.sRGB))
+        #expect(shown.redComponent > 0.95 && shown.blueComponent > 0.95, "a transparent picture must not turn black")
         let folderMode = try FileManager.default.attributesOfItem(atPath: dir.path)[.posixPermissions] as? Int
         let fileMode = try FileManager.default.attributesOfItem(atPath: saved.path)[.posixPermissions] as? Int
         #expect(folderMode == 0o700)
@@ -198,6 +276,19 @@ struct AttachmentTests {
         #expect(draft.text == "half a message")
     }
 
+    /// Send waits while something is being prepared, so a picture must have its place before it is there.
+    @MainActor @Test func aWindowHasItsPlaceInTheMessageBeforeItsPictureArrives() async {
+        let window = AreaPicker.WindowPick(id: 1, pid: 1, app: "Notes", title: "", bounds: .zero)
+        let draft = ChatDraft()
+        draft.add(AreaPicker.Picked(image: {
+            try await Task.sleep(for: .milliseconds(100))
+            throw GlideError("No picture.")
+        }, rect: .zero, window: window, text: { "words" }))
+        #expect(draft.preparing == 2)
+        #expect(await TestSetup.until(10) { draft.preparing == 0 })
+        #expect(draft.pictures.isEmpty && draft.problem == "No picture.", "its text does not go alone")
+    }
+
     @Test func aPDFAndATextFileAreKeptAsTheyAreAndOthersRefused() throws {
         let dir = folder()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -228,9 +319,9 @@ struct AttachmentTests {
             #expect((sent.first?["text"] as? String)?.contains("4200") == true)
         }
         #expect(throws: GlideError.self) { try Attachments.store(try file("a.docx", Data([0x50, 0x4B, 3, 4, 0, 0])), in: dir) }
-        func word(_ name: String, _ text: String) throws -> Attachments.Source {
+        func word(_ name: String, _ text: String, _ type: NSAttributedString.DocumentType = .officeOpenXML) throws -> Attachments.Source {
             let whole = NSRange(location: 0, length: (text as NSString).length)
-            return try file(name, try NSAttributedString(string: text).data(from: whole, documentAttributes: [.documentType: NSAttributedString.DocumentType.officeOpenXML]))
+            return try file(name, try NSAttributedString(string: text).data(from: whole, documentAttributes: [.documentType: type]))
         }
         func stored(_ source: Attachments.Source) throws -> String {
             let name = try Attachments.store(source, in: dir)
@@ -238,11 +329,89 @@ struct AttachmentTests {
             return try String(contentsOf: try #require(Attachments.url(name, in: dir)), encoding: .utf8)
         }
         #expect(try stored(try word("letter.docx", "Dear Priya,\nsee you at four")) == "Dear Priya,\nsee you at four")
+        #expect(try stored(try word("letter.rtf", "Dear Priya", .rtf)) == "Dear Priya")
+        #expect(try stored(try word("letter.doc", "Dear Priya", .docFormat)).hasPrefix("Dear Priya"))
         #expect(throws: GlideError.self) { try Attachments.store(try word("empty.docx", " "), in: dir) }
         let long = try stored(try word("long.docx", String(repeating: "नमस्ते ", count: 40_000)))
         #expect(long.utf8.count <= Attachments.maxTextBytes && long.hasSuffix("Tell the user.)"))
         #expect(throws: GlideError.self) { try Attachments.store(try file("big.docx", Data([0x50, 0x4B]) + Data(count: Attachments.maxBytes)), in: dir) }
         #expect(throws: GlideError.self) { try Attachments.store(try file("big.txt", Data(repeating: 97, count: Attachments.maxTextBytes + 1)), in: dir) }
+    }
+}
+
+struct PDFWordsTests {
+    /// A PDF with one line of text on each page; nil for an empty page, as in a scan.
+    private func pdf(_ pages: [String?], password: String? = nil) throws -> Data {
+        let data = NSMutableData()
+        var bounds = CGRect(x: 0, y: 0, width: 400, height: 100)
+        let options = password.map { [kCGPDFContextOwnerPassword: $0, kCGPDFContextUserPassword: $0] as CFDictionary }
+        let context = try #require(CGDataConsumer(data: data).flatMap { CGContext(consumer: $0, mediaBox: &bounds, options) })
+        for page in pages {
+            context.beginPDFPage(nil)
+            context.textPosition = CGPoint(x: 20, y: 50)
+            if let page { CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: page)), context) }
+            context.endPDFPage()
+        }
+        context.closePDF()
+        return data as Data
+    }
+
+    private func store(_ data: Data, in folder: URL) throws -> String {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appendingPathComponent("guests.pdf")
+        try data.write(to: url)
+        return try Attachments.store(.file(url), in: folder)
+    }
+
+    @Test func aPDFTooLongToSendWholeIsSentAsItsPagesText() throws {
+        let dir = TestSetup.workdir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let long = try pdf((1...Attachments.maxPDFPages + 1).map { "guest \($0)" })
+        let name = try store(long, in: dir)
+        #expect(name.hasSuffix(".txt"))
+        let text = try String(contentsOf: try #require(Attachments.url(name, in: dir)), encoding: .utf8)
+        #expect(text.contains("[Page 101]\nguest 101"))
+    }
+
+    @Test func aPDFThatCannotBeReadSaysWhy() throws {
+        let dir = TestSetup.workdir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func problem(_ data: Data) throws -> String {
+            do { return try store(data, in: dir) } catch { return error.localizedDescription }
+        }
+        #expect(try problem(try pdf(["secret"], password: "made-up")).contains("locked with a password"))
+        #expect(try problem(Data("%PDF-1.7 broken".utf8)).contains("damaged"))
+        #expect(try problem(try pdf(Array(repeating: nil, count: Attachments.maxPDFPages + 1))).contains("no text"))
+        #expect(try problem(Data()).contains("empty"))
+        do {
+            _ = try Attachments.store(.file(dir.appendingPathComponent("gone.pdf")), in: dir)
+            Issue.record("a missing file was stored")
+        } catch { #expect(error.localizedDescription.contains("no longer there")) }
+    }
+
+    @Test func theWordsSayWhichPagesAreMissing() throws {
+        let document = try #require(PDFDocument(data: try pdf(["one", nil, "three", "four"])))
+        #expect(Attachments.text(in: document).contains("1 of the 4 pages hold no text"))
+        let cut = Attachments.text(in: document, limit: 20)
+        #expect(cut.contains("page 3 of 4") && !cut.contains("four"), "\(cut)")
+    }
+
+    @Test func pdfsTooLongTogetherAreReducedToWords() async throws {
+        let dir = TestSetup.workdir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let half = try pdf((1...60).map { "row \($0)" })
+        let first = try store(half, in: dir), second = try store(half, in: dir)
+        #expect(!Attachments.pdfsFit([first, second], in: dir))
+        let words = try Attachments.reduceToWords(second, in: dir)
+        #expect(words.hasSuffix(".txt") && Attachments.pdfsFit([first, words], in: dir) && Attachments.textsFit([first, words], in: dir))
+        #expect(Attachments.load([Attachment(file: second)], in: dir).isEmpty)
+    }
+
+    @Test func theModelIsToldWhereTheFilesAreAndWhichAreGone() {
+        let here = Attachment(file: "a.pdf", name: "a.pdf"), gone = Attachment(file: "b.pdf", name: "guests.pdf")
+        let notes = Attachments.notes(for: [here, gone], loaded: [here])
+        #expect(notes.count == 2 && notes[0].contains("in this message") && notes[1].contains("guests.pdf"))
+        #expect(Attachments.notes(for: [], loaded: []).isEmpty)
     }
 }
 
@@ -289,5 +458,12 @@ struct MarkAreaShortcutTests {
         Shortcuts.set(m, for: .newChat, d)
         #expect(Shortcuts.shortcut(for: .markArea, d) == nil)
         #expect(Shortcuts.shortcut(for: .newChat, d)?.label == m.label)
+    }
+
+    @MainActor @Test func theSizeLabelStaysOnScreen() {
+        let screen = NSRect(x: 0, y: 0, width: 1000, height: 800), label = NSSize(width: 80, height: 24)
+        #expect(AreaView.sizeLabelOrigin(box: NSRect(x: 300, y: 300, width: 200, height: 100), label: label, in: screen) == NSPoint(x: 420, y: 268))
+        #expect(AreaView.sizeLabelOrigin(box: NSRect(x: 0, y: 0, width: 30, height: 100), label: label, in: screen) == NSPoint(x: 8, y: 8))
+        #expect(AreaView.sizeLabelOrigin(box: NSRect(x: 900, y: 10, width: 100, height: 50), label: label, in: screen) == NSPoint(x: 912, y: 18))
     }
 }

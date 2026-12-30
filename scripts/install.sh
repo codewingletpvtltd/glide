@@ -583,6 +583,10 @@ do_rollback() {
   mv "$apps/Glide.app.new" "$app"
   rm -rf "$pdir"/Glide-*.app
   mv "$apps/Glide.app.old" "$pdir/Glide-${current:-unknown}.app" || rm -rf "$apps/Glide.app.old"
+  # Automatic updates would bring the version just left back within hours. Check for updates still offers it.
+  if [ -n "$current" ] && [ "$test_mode" = 0 ]; then
+    defaults write "$bundle_id" updateSkipVersion "$current" || echo "Glide: turn off automatic updates in Settings to stay on $prevver." >&2
+  fi
   latest=$prevver
   status=rolled-back
   out "Rolled back Glide ${current:-(unknown version)} to $prevver in $apps"

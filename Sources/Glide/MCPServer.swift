@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import os
 
 /// The smallest MCP server Claude Code will talk to: JSON-RPC over HTTP POST on localhost, bearer token.
 final class MCPServer {
@@ -20,11 +21,17 @@ final class MCPServer {
     let tools: Tools
     private let outside: OutsideControl?
     private var calls: [UUID: ActiveCall] = [:]
+    private let held = OSAllocatedUnfairLock(initialState: false)
+
+    /// While the AI writes a summary of a long chat, every tool call is refused before it does anything.
+    func holdTools(_ on: Bool) { held.withLock { $0 = on } }
 
     init(tools: Tools, outside: OutsideControl? = nil) {
         self.tools = tools
         self.outside = outside
     }
+
+    deinit { listener?.cancel() }
 
     func start() async throws {
         let params = NWParameters.tcp
@@ -50,8 +57,10 @@ final class MCPServer {
                 case .ready:
                     l?.stateUpdateHandler = nil
                     cont.resume(returning: l?.port?.rawValue ?? 0)
-                case .failed(let e):
+                // Left waiting, it may never be ready; the caller tries again.
+                case .failed(let e), .waiting(let e):
                     l?.stateUpdateHandler = nil
+                    l?.cancel()
                     cont.resume(throwing: e)
                 default: break
                 }
@@ -163,6 +172,9 @@ final class MCPServer {
                 }
                 let session = Self.validSession(headers["x-glide-session"]) ?? ""
                 let proxyPID = Self.validPID(headers["x-glide-proxy-pid"])
+                if let outside, let client = headers["x-glide-client"]?.removingPercentEncoding, !client.isEmpty {
+                    outside.setClient(session: session, name: client)
+                }
                 if let outside, requestLine.hasPrefix("POST /mcp/end ") {
                     if !session.isEmpty { outside.sessionEnded(session) }
                     send(c, status: "200 OK", body: Data(#"{"ok":true}"#.utf8), close: true) { c.cancel() }
@@ -254,7 +266,7 @@ final class MCPServer {
             if let outside, let client = (params["clientInfo"] as? [String: Any])?["name"] as? String {
                 outside.setClient(session: session, name: client)
             }
-            response["result"] = [
+            response["result"] = outside != nil ? OutsideControl.initializeResult(params) : [
                 "protocolVersion": params["protocolVersion"] as? String ?? "2025-06-18",
                 "capabilities": ["tools": [String: Any]()],
                 "serverInfo": ["name": "glide", "version": "1.0"],
@@ -262,12 +274,15 @@ final class MCPServer {
         case "ping":
             response["result"] = [String: Any]()
         case "tools/list":
-            response["result"] = ["tools": outside?.toolsList() ?? tools.available]
+            response["result"] = ["tools": outside?.toolsList(normalized: normalized) ?? tools.available]
         case "tools/call":
             let name = params["name"] as? String ?? ""
             let args = params["arguments"] as? [String: Any] ?? [:]
             if let outside {
                 response["result"] = await outside.callTool(name, args: args, session: session, normalized: normalized)
+            } else if held.withLock({ $0 }) {
+                response["result"] = ["content": [["type": "text", "text": "Not done: the task is paused while this conversation is summarised."]],
+                                      "isError": true] as [String: Any]
             } else {
                 response["result"] = await tools.call(name, args, normalized: normalized)
             }

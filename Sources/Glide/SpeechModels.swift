@@ -240,7 +240,9 @@ final class SpeechModelStore: ObservableObject {
                 if !cancelled { self?.log("speech model \(model.rawValue) was not installed: \(VoiceLog.describe(error))") }
                 self?.states[model] = cancelled ? .notInstalled : .failed(Self.explain(error, preparing: preparing))
                 // Checking the new model may have replaced the one in use.
-                if let self { self.use(self.selected) }
+                if let self {
+                    if self.selected == model, !FileManager.default.fileExists(atPath: target.path) { self.select(.apple) } else { self.use(self.selected) }
+                }
             }
             self?.tasks[model] = nil
         }
@@ -308,6 +310,7 @@ final class SpeechModelStore: ObservableObject {
         if model.isVoice {
             selectedVoice = model
             defaults.set(model.rawValue, forKey: "voiceModel")
+            if model != .kokoro { Speaker.shared.forget() }
             return
         }
         selected = model
@@ -371,6 +374,8 @@ actor SpeechService {
     /// Passes in a row that ran out of time.
     private var slowInARow = 0
     private var notice: String?
+    /// The newest pass, cancelled or not. A model takes one at a time, so the next waits for it to really end.
+    private var lastPass: Task<String?, Never>?
 
     init(root: URL, timeout: TimeInterval = 8, log: @escaping @Sendable (String) -> Void = { _ in }, load: @escaping SpeechModelStore.Loader) {
         self.root = root
@@ -383,6 +388,10 @@ actor SpeechService {
         let run = try await load(model, root.appendingPathComponent(model.rawValue))
         _ = try await run([Float](repeating: 0, count: 16_000))
         loaded = (model, run)
+        lastPass = nil
+        guard wanted == model else { return }
+        notice = nil
+        slowInARow = 0
     }
 
     /// Starts loading the model. The task, if one was needed, gives the reason it could not be loaded.
@@ -391,6 +400,8 @@ actor SpeechService {
         if wanted != model {
             slowInARow = 0
             notice = nil
+            // One that never ends must not hold up another model.
+            lastPass = nil
         }
         wanted = model
         if loaded?.model == model { return nil }
@@ -414,7 +425,9 @@ actor SpeechService {
     }
 
     private func finishLoading(_ model: SpeechModel, _ run: @escaping Transcribe) {
-        if wanted == model { loaded = (model, run) }
+        guard wanted == model else { return }
+        loaded = (model, run)
+        notice = nil
     }
 
     var isReady: Bool { loaded != nil && loaded?.model == wanted }
@@ -444,13 +457,18 @@ actor SpeechService {
         let clip = whisper ? samples + [Float](repeating: 0, count: Int(SpeechAudio.rate)) : samples
         // Not a task group: that waits for every child, and a stuck model doesn't answer to cancellation.
         let once = Once()
-        let log = self.log
+        let log = self.log, before = lastPass
         let work = Task { () -> String? in
-            do { return try await run(clip) } catch {
+            _ = await before?.value
+            do {
+                try Task.checkCancellation()
+                return try await run(clip)
+            } catch {
                 if !Task.isCancelled { log("speech model \(loaded.model.rawValue) failed: \(VoiceLog.describe(error))") }
                 return nil
             }
         }
+        lastPass = work
         let (heard, late): (String?, Bool) = await withTaskCancellationHandler {
             await withCheckedContinuation { c in
                 Task {

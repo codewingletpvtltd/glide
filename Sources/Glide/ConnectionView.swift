@@ -13,7 +13,23 @@ extension ConnectionState {
     }
 
     /// Ready to be picked. A used-up limit comes back by itself.
-    var canUse: Bool { self == .connected || self == .limitReached }
+    var canUse: Bool { whyNot == nil }
+
+    /// What to do before it can be picked. Nil when it can.
+    var whyNot: String? {
+        switch self {
+        case .connected, .limitReached: return nil
+        case .notSetUp: return "Set this up first."
+        case .notChecked: return "Check it first."
+        case .checking: return "Wait for the check to finish."
+        case .signInNeeded: return "Sign in first."
+        case .notInstalled: return "Install it first."
+        case .updateNeeded: return "Update it first."
+        case .keyRejected: return "Its key was rejected. Add a new one first."
+        case .cantReach: return "Glide can't reach it. Check it again first."
+        case .noAnswer: return "The last check didn't work. Check it again first."
+        }
+    }
 }
 
 extension Connection {
@@ -76,7 +92,7 @@ struct ConnectionDrafts: Equatable {
     }
 }
 
-/// The ways to connect on top, and a card for the one being looked at below.
+/// The ways to connect. A click on one opens its details under its row, one at a time.
 struct ConnectionView: View {
     @ObservedObject var connections: Connections
     @State private var open: Connection?
@@ -88,6 +104,7 @@ struct ConnectionView: View {
     @State private var profiles: [String] = []
     @State private var removing: Connection?
     @AppStorage(Theme.key) private var theme = Theme.standard
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(connections: Connections? = nil, open: Connection? = nil) {
         let connections = connections ?? .shared
@@ -97,13 +114,19 @@ struct ConnectionView: View {
         _listedAddress = State(initialValue: KeyCheck.address(connections.customAddress))
     }
 
-    private var viewed: Connection { open ?? connections.chosen ?? .claudeCode }
+    /// Read only by the details, which are there only while one is open.
+    private var viewed: Connection { open ?? .claudeCode }
     private var busy: Bool { connections.busy.contains(viewed) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.Space.xl) {
-            list
-            detail
+        ScrollViewReader { page in
+            list.onChange(of: open) { _, opened in
+                guard let opened else { return }
+                // Closing a tall one above can push the clicked row out of sight. Only once the new layout is there.
+                DispatchQueue.main.async {
+                    withAnimation(Motion.scroll(reduceMotion: reduceMotion)) { page.scrollTo(opened) }
+                }
+            }
         }
         .confirmationDialog("Remove this key?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { connection in
             Button("Remove", role: .destructive) {
@@ -119,14 +142,20 @@ struct ConnectionView: View {
     // MARK: The list
 
     private var list: some View {
-        SettingsCard("Connection", footer: "Click a circle to choose what Glide uses. Click a row to see its details below.") {
+        SettingsCard("Connection", footer: "Click a circle to choose what Glide uses. Click a row to see its details.") {
             automaticRow
             CardDivider()
             ForEach(connections.shown) { connection in
-                row(connection)
+                VStack(alignment: .leading, spacing: 0) {
+                    row(connection).id(connection)
+                    if connection == open { detail }
+                }
+                .background {
+                    if connection == open { RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous).fill(DS.hover) }
+                }
                 CardDivider()
             }
-            SettingsRow("Find what's on this Mac", detail: "Glide only looks when you press the button.") {
+            SettingsRow("Find what's on this Mac", detail: "Glide also looks when you open this page.") {
                 BusyButton("Check this Mac", busy: !connections.busy.isDisjoint(with: [.claudeCode, .codex, .antigravity])) {
                     testIsOld.formUnion([.claudeCode, .codex, .antigravity])
                     Task { await connections.checkThisMac() }
@@ -138,9 +167,9 @@ struct ConnectionView: View {
 
     private static let rowHeight: CGFloat = 48
 
-    private func circle(_ on: Bool, faint: Bool = false) -> some View {
-        Image(systemName: on ? "checkmark.circle.fill" : "circle").font(.system(size: 14))
-            .foregroundStyle(on ? theme.ink : faint ? DS.disabled : DS.secondary)
+    private func circle(_ on: Bool, blocked: Bool = false) -> some View {
+        Image(systemName: on ? "checkmark.circle.fill" : blocked ? "circle.dashed" : "circle").font(.system(size: 14))
+            .foregroundStyle(on ? theme.ink : blocked ? DS.disabled : DS.secondary)
             .frame(width: 18)
             .padding(.horizontal, DS.Space.m)
             .frame(height: Self.rowHeight)
@@ -166,50 +195,52 @@ struct ConnectionView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .hoverRow()
         .accessibilityAddTraits(connections.isAutomatic ? .isSelected : [])
     }
 
-    /// The circle chooses; the rest of the row only shows its card. One that can't be used yet shows its card either way.
+    private func show(_ connection: Connection?) {
+        withAnimation(Motion.disclosure(reduceMotion: reduceMotion)) { open = connection }
+    }
+
+    /// The circle chooses; the rest of the row opens and closes its details. The circle of one that can't be used yet opens them.
     private func row(_ connection: Connection) -> some View {
         let picked = connections.chosen == connection && !connections.isAutomatic, state = connections.state(connection)
+        let isOpen = connection == open
         return HStack(spacing: 0) {
             Button {
-                open = connection
-                if state.canUse { connections.use(connection) }
-            } label: { circle(picked, faint: !state.canUse) }
+                if state.canUse { connections.use(connection) } else { show(connection) }
+            } label: { circle(picked, blocked: !state.canUse) }
                 .buttonStyle(.plain)
-                .help(picked ? "Glide uses this one" : state.canUse ? "Use this for your next request" : "Check it first")
-                .accessibilityLabel("Use \(connection.name)")
+                .hoverRow()
+                .help(picked ? "Glide uses this one" : state.whyNot.map { "You can't use this yet. \($0)" } ?? "Use this for your next request")
+                .accessibilityLabel(picked || state.canUse ? "Use \(connection.name)" : "Show why you can't use \(connection.name) yet")
                 .accessibilityAddTraits(picked ? .isSelected : [])
-            Button { open = connection } label: {
+            Button { show(isOpen ? nil : connection) } label: {
                 HStack(spacing: DS.Space.s) {
                     words(connection.name, connection.detail)
                     StatusChip(state.chip, state.label)
-                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(DS.secondary)
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(DS.secondary)
+                        .rotationEffect(.degrees(isOpen ? 90 : 0))
+                        .frame(width: 12)
                 }
                 .padding(.trailing, DS.Space.m)
                 .frame(height: Self.rowHeight)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Show its details below")
+            .hoverRow()
+            .help(isOpen ? "Hide its details" : "Show its details")
             .accessibilityLabel("\(connection.name), \(connection.detail)")
-            .accessibilityValue(picked ? "\(state.label), in use" : state.label)
-            .accessibilityAddTraits(connection == open ? .isSelected : [])
-        }
-        .background {
-            // Only a row the user clicked: marked from the start, it would look chosen beside the circle that is.
-            if connection == open {
-                RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous).fill(DS.selected).padding(DS.Space.xs)
-            }
+            .accessibilityValue("\(state.label)\(picked ? ", in use" : ""), \(isOpen ? "Open" : "Closed")")
         }
     }
 
-    // MARK: The card
+    // MARK: The details
 
     private var detail: some View {
         let recipient = viewed.recipient(customAddress: drafts.address, account: connections.results[viewed]?.account)
-        return SettingsCard(viewed.name, footer: viewed.keychainService == nil ? recipient : "\(recipient) Glide keeps the key in your Mac's Keychain.") {
+        return VStack(alignment: .leading, spacing: 0) {
             Group {
                 switch viewed {
                 case .apiKey: apiKeyFields
@@ -218,10 +249,16 @@ struct ConnectionView: View {
                 case .claudeCode, .terminalSetup, .codex, .antigravity: program
                 }
             }
+            .blockedCursor()
             .disabled(busy)
             CardDivider()
             result
             actions
+            Text(viewed.keychainService == nil ? recipient : "\(recipient) Glide keeps the key in your Mac's Keychain.")
+                .font(DS.Font.caption).foregroundStyle(DS.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, DS.Space.m)
+                .padding(.bottom, DS.Space.m)
         }
     }
 
@@ -250,7 +287,7 @@ struct ConnectionView: View {
                 Text("Bedrock API key").tag(BedrockSetup.SignIn.apiKey)
                 Text("AWS profile").tag(BedrockSetup.SignIn.profile)
             }
-            .pickerStyle(.segmented).menuWidth(240)
+            .themedSegments().menuWidth(240)
         }
         CardDivider()
         if usesProfile {
@@ -284,7 +321,7 @@ struct ConnectionView: View {
             })) {
                 ForEach(ServerPreset.allCases) { Text($0.name).tag($0) }
             }
-            .pickerStyle(.segmented).menuWidth(320)
+            .themedSegments().menuWidth(320)
         }
         CardDivider()
         SettingsRow("Server address") {
@@ -334,8 +371,8 @@ struct ConnectionView: View {
                     Text("••••••••\(saved.ending.map { " \($0)" } ?? "")").font(DS.Font.body).foregroundStyle(DS.secondary).lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .accessibilityLabel(saved.ending.map { "\(title), saved, ends in \($0)" } ?? "\(title), saved")
-                    Button("Replace") { key.wrappedValue.replacing = true }.buttonStyle(.glideSecondary)
-                    Button("Remove", role: .destructive) { removing = connection }.buttonStyle(.glideSecondary)
+                    Button("Replace") { key.wrappedValue.replacing = true }.buttonStyle(.glideSecondary).accessibilityLabel("Replace the \(title)")
+                    Button("Remove", role: .destructive) { removing = connection }.buttonStyle(.glideSecondary).accessibilityLabel("Remove the \(title)")
                 } else {
                     GlideField(title, text: key.typed, prompt: prompt, secure: true)
                     if saved != nil {
@@ -370,8 +407,7 @@ struct ConnectionView: View {
 
     private var advice: String? {
         switch connections.fixTitle(viewed) {
-        case "Sign in": return "Sign in opens Terminal. Follow the steps there, then come back."
-        case "Update": return "Update opens Terminal and updates it."
+        case "Sign in", "Update": return "Terminal opens. Follow the steps there, then come back."
         case "Install": return "Install opens the download page."
         default: return nil
         }
@@ -394,7 +430,7 @@ struct ConnectionView: View {
                     CopyButton("Copy details") { connections.copyDetails(viewed) }
                         .id(viewed)
                         .disabled(connections.results[viewed] == nil)
-                        .help("Copies what this check did, to send to whoever helps you")
+                        .help(connections.results[viewed] == nil ? "Nothing to copy until this has been checked." : "Copies what this check did, to send to whoever helps you")
                 }
             }
             .buttonStyle(.glideSecondary)
@@ -409,27 +445,31 @@ struct ConnectionView: View {
         // On Automatic the one in use can still be pressed, which makes it the choice.
         let fixed = connections.chosen == viewed && !connections.isAutomatic
         let canTest = drafts.canTest(viewed, saved: saved(viewed) != nil)
+        let wait = busy ? ConnectionState.checking.whyNot : nil
         return HStack(spacing: DS.Space.s) {
             if hasFields {
                 Button("Test and save") { save(anyway: false) }
                     .buttonStyle(GlideButtonStyle(primary: true, minWidth: 108))
                     .disabled(busy || !canTest)
+                    .help(wait ?? (canTest ? "" : "Fill in the fields above first."))
             }
             Button(fixed ? "In use" : "Use this") { connections.use(viewed) }
                 .buttonStyle(GlideButtonStyle(primary: !hasFields && !fixed && state.canUse, minWidth: 80))
                 .disabled(busy || fixed || !state.canUse)
-                .help(fixed ? "Glide uses this one" : state.canUse ? "Use this for your next request" : "Check it first")
+                .help(fixed ? "Glide uses this one" : state.whyNot ?? "Use this for your next request")
             BusyButton("Check", busy: busy) {
                 testIsOld.insert(viewed)
                 Task { [viewed] in await connections.check(viewed) }
             }
             .buttonStyle(.glideSecondary)
             .disabled(!connections.isSetUp(viewed))
+            .help(wait ?? (connections.isSetUp(viewed) ? "" : "Set this up first."))
             Spacer(minLength: 0)
             if let title = connections.fixTitle(viewed) {
                 Button(title) { connections.fix(viewed) }
                     .buttonStyle(GlideButtonStyle(primary: !hasFields, minWidth: 80))
                     .disabled(busy)
+                    .help(wait ?? "")
             }
         }
         .padding(.horizontal, DS.Space.m)
@@ -530,6 +570,12 @@ struct GlideTextBox: View {
             .scrollContentBackground(.hidden)
             .scrollIndicators(.never)
             .focused($focused)
+            // Tab leaves the box, as in `CommandText`. Shift-Tab arrives as its own character.
+            .onKeyPress(characters: CharacterSet(charactersIn: "\t\u{19}"), phases: .down) { press in
+                guard press.modifiers.isDisjoint(with: [.command, .control, .option]) else { return .ignored }
+                if press.modifiers.contains(.shift) { NSApp.keyWindow?.selectPreviousKeyView(nil) } else { NSApp.keyWindow?.selectNextKeyView(nil) }
+                return .handled
+            }
             .frame(height: height)
             .overlay(alignment: .topLeading) {
                 // 5 pt is the text view's own margin.
@@ -555,7 +601,10 @@ private struct FieldSurface: ViewModifier {
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
         content
-            .background(DS.window, in: shape)
+            // The card around a field may set a quieter colour for its own notes.
+            .foregroundStyle(DS.text)
+            .tint(theme.ink)
+            .background(DS.field, in: shape)
             .overlay(shape.strokeBorder(focused ? theme.ink : DS.controlStroke, lineWidth: focused ? 2 : 1).allowsHitTesting(false))
             .opacity(enabled ? 1 : 0.6)
     }
@@ -580,7 +629,7 @@ struct AISettings: View {
 
     private var provider: Provider { connections.chosen?.provider ?? .claude }
     /// Codex and Antigravity get only Glide's own tools.
-    private var hasOwnTools: Bool { provider == .claude || provider == .custom }
+    private var hasOwnTools: Bool { connections.usesClaudeCode }
     private var hasWeb: Bool { provider != .codex && connections.chosen?.hasWebSearch != false }
 
     private var abilityNote: String? {
@@ -594,6 +643,8 @@ struct AISettings: View {
     var body: some View {
         SettingsPage {
             ConnectionView(connections: connections).settingsSection(.connection, model)
+                .task { await connections.checkIfDue() }
+            ConnectorsLink(title: "Use Glide from your terminal", model: model)
             thinking.settingsSection(.model, model)
             abilities.settingsSection(.abilities, model)
             SettingsCard("Always keep in mind", footer: "For example: my browser is Chrome. Sign emails as Sam. Reply in English.") {
@@ -605,11 +656,40 @@ struct AISettings: View {
         }
     }
 
+    @ViewBuilder private func bedrockModel(_ options: [ChatModel.Option]) -> some View {
+        let hasFast = options.count > 1
+        let usesFast = hasFast && Prefs.model == ModelTier.fast
+        SettingsRow("Model", detail: hasFast ? "These are the models you set for Bedrock." : "Uses the model you set for Bedrock.") {
+            if hasFast {
+                Picker("Model", selection: model.binding({ ChatModel.onBedrock(Prefs.model, options) }, { [model] in
+                    Prefs.model = $0
+                    model.modelChanged(ChatModel.title(of: $0))
+                })) {
+                    ForEach(options, id: \.id) { Text($0.title).tag($0.id) }
+                }
+                .menuWidth()
+            } else {
+                Text(connections.bedrock.model).foregroundStyle(DS.secondary).lineLimit(1).truncationMode(.middle)
+                    .frame(width: 200, alignment: .trailing).help(connections.bedrock.model)
+            }
+        }
+        CardDivider()
+        Toggle(isOn: model.binding({ Prefs.fastModelForSimple }, { Prefs.fastModelForSimple = $0 }, while: hasFast && !usesFast)) {
+            SettingsLabel("Use a faster, cheaper model for simple requests", detail: !hasFast ? "Set a fast model for Bedrock first."
+                            : usesFast ? "You already use the fast model." : "Open, scroll or play use the fast model. Anything harder uses your model.")
+        }
+        .disabled(!hasFast || usesFast)
+        CardDivider()
+    }
+
     private var thinking: some View {
         SettingsCard("Model") {
-            if provider == .claude {
+            if provider == .claude, let bedrock = ChatModel.bedrock() {
+                bedrockModel(bedrock)
+            } else if provider == .claude {
                 SettingsRow("Model", detail: "Sonnet is fast and accurate. Opus for the hardest tasks.",
-                            more: "Sonnet is fast and accurate. Opus for the hardest tasks. Opus plan: Opus plans long jobs and Sonnet does the steps. Haiku makes more mistakes. You can also change it in Chat. The new model takes over from your next message, with a short summary of the chat.") {
+                            more: "Sonnet is fast and accurate. Opus for the hardest tasks. Opus plan: Opus plans long jobs and Sonnet does the steps. Haiku makes more mistakes. You can also change it in Chat. The new model takes over from your next message, with a short summary of the chat.",
+                            detailLines: 2) {
                     Picker("Model", selection: model.binding({ Prefs.model }, { [model] in
                         Prefs.model = $0
                         model.modelChanged(ChatModel.title(of: $0))
@@ -623,7 +703,8 @@ struct AISettings: View {
                 }
                 CardDivider()
                 Toggle(isOn: model.binding({ Prefs.fastModelForSimple }, { Prefs.fastModelForSimple = $0 }, while: Prefs.model != ModelTier.fast)) {
-                    SettingsLabel("Use a faster, cheaper model for simple requests", detail: "Open, scroll or play use Haiku. Anything harder uses your model.")
+                    SettingsLabel("Use a faster, cheaper model for simple requests", detail: Prefs.model == ModelTier.fast ? "You already use Haiku, the fastest model."
+                                    : "Open, scroll or play use Haiku. Anything harder uses your model.")
                 }
                 .disabled(Prefs.model == ModelTier.fast)
                 CardDivider()
@@ -659,24 +740,25 @@ struct AISettings: View {
     }
 
     private var abilities: some View {
-        SettingsCard("Glide can", footer: abilityNote) {
+        let notAvailable = connections.chosen.map { "Not available with \($0.name)." }
+        return SettingsCard("Glide can", footer: abilityNote) {
             Toggle(isOn: model.binding({ Prefs.fileAccess }, { Prefs.fileAccess = $0 }, while: hasOwnTools)) {
-                SettingsLabel("Read and save files", detail: "In Downloads, Documents and Desktop.",
+                SettingsLabel("Read and save files", detail: hasOwnTools ? "In Downloads, Documents and Desktop." : notAvailable,
                               more: "In Downloads, Documents and Desktop. For jobs like \"skip anyone already in leads.csv\" or saving a list.")
             }
             .disabled(!hasOwnTools)
             CardDivider()
             Toggle(isOn: model.binding({ Prefs.terminalAndFiles }, { Prefs.terminalAndFiles = $0 }, while: hasOwnTools)) {
-                SettingsLabel("Run terminal commands and edit files", detail: "For developers. Can change or delete files.",
+                SettingsLabel("Run terminal commands and edit files", detail: hasOwnTools ? "For developers. Can change or delete files." : notAvailable,
                               more: "Your AI can then run any command on this Mac and change files in any folder. Claude Code checks these commands. The choice in Settings > Safety does not.")
             }
             .disabled(!hasOwnTools)
             CardDivider()
-            Toggle(isOn: model.binding({ Prefs.web }, { Prefs.web = $0 }, while: hasWeb)) { SettingsLabel("Search the web") }
+            Toggle(isOn: model.binding({ Prefs.web }, { Prefs.web = $0 }, while: hasWeb)) { SettingsLabel("Search the web", detail: hasWeb ? nil : notAvailable) }
                 .disabled(!hasWeb)
             CardDivider()
             Toggle(isOn: model.binding({ Prefs.helpers }, { Prefs.helpers = $0 }, while: hasOwnTools)) {
-                SettingsLabel("Split long jobs into parts", detail: "Helpers work on the parts at the same time.")
+                SettingsLabel("Split long jobs into parts", detail: hasOwnTools ? "Helpers work on the parts at the same time." : notAvailable)
             }
                 .disabled(!hasOwnTools)
         }
@@ -699,8 +781,16 @@ enum AppNotes {
         (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([String: Note].self, from: $0) } ?? [:]
     }
 
+    /// Notes that cannot be read were loaded as none, so a damaged file is kept beside the new one and never written over.
     @discardableResult
     static func save(_ notes: [String: Note], to url: URL = file) -> Bool {
+        if FileManager.default.fileExists(atPath: url.path) {
+            guard let old = try? Data(contentsOf: url) else {
+                VoiceLog.add("Could not save the notes for apps: the file they are in can't be read")
+                return false
+            }
+            if (try? JSONDecoder().decode([String: Note].self, from: old)) == nil, !DamagedFile.setAside(url) { return false }
+        }
         do {
             try JSONEncoder().encode(notes).write(to: url, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
@@ -730,6 +820,7 @@ struct AppNotesSection: View {
     @State private var notes: [String: AppNotes.Note]
     private let save: ([String: AppNotes.Note]) -> Bool
     @State private var editing: Editing?
+    @State private var removing: Editing?
     /// What could not be saved, kept for another try.
     @State private var unsaved: [String: AppNotes.Note]?
 
@@ -742,8 +833,8 @@ struct AppNotesSection: View {
         SettingsCard("Notes for one app") {
             ForEach(notes.sorted { $0.value.name.localizedCaseInsensitiveCompare($1.value.name) == .orderedAscending }, id: \.key) { bundle, note in
                 AppRow(bundle: bundle, name: note.name, detail: note.text) {
-                    Button("Edit") { editing = Editing(id: bundle, note: note) }
-                    RowIconButton("trash", "Remove the note for \(note.name)") { change { $0[bundle] = nil } }
+                    Button("Edit") { editing = Editing(id: bundle, note: note) }.accessibilityLabel("Edit the note for \(note.name)")
+                    RowIconButton("trash", "Remove the note for \(note.name)") { removing = Editing(id: bundle, note: note) }
                 }
                 CardDivider()
             }
@@ -754,9 +845,17 @@ struct AppNotesSection: View {
             }
         }
         .sheet(item: $editing) { subject in
-            AppNoteEditor(name: subject.note.name, text: subject.note.text) { text in
+            AppNoteEditor(name: subject.note.name, start: subject.note.text, text: subject.note.text) { text in
                 change { $0[subject.id] = text.isEmpty ? nil : AppNotes.Note(name: subject.note.name, text: text) }
             }
+        }
+        .confirmationDialog("Remove the note for \(removing?.note.name ?? "this app")?",
+                            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { subject in
+            // After this dialog has closed, so a failed save can show its alert.
+            Button("Remove", role: .destructive) { DispatchQueue.main.async { change { $0[subject.id] = nil } } }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("You can't undo this.")
         }
         .alert("Glide couldn't save your notes", isPresented: Binding(get: { unsaved != nil && editing == nil }, set: { if !$0 { unsaved = nil } }), presenting: unsaved) { kept in
             // After this alert has closed, so a second failure can show it again.
@@ -789,8 +888,11 @@ struct AppNotesSection: View {
 
 private struct AppNoteEditor: View {
     let name: String
+    /// The note the sheet opened with.
+    let start: String
     @State var text: String
     let save: (String) -> Void
+    @State private var discarding = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -801,7 +903,13 @@ private struct AppNoteEditor: View {
                 Text("\(text.count) of \(AppNotes.longest) characters").font(DS.Font.caption)
                     .foregroundStyle(text.count > AppNotes.longest ? DS.error : DS.secondary).monospacedDigit()
                 Spacer()
-                Button("Cancel") { dismiss() }.buttonStyle(.glideSecondary).keyboardShortcut(.cancelAction)
+                // Esc is this button too, and must not throw away a note unasked.
+                Button("Cancel") { if text != start { discarding = true } else { dismiss() } }
+                    .buttonStyle(.glideSecondary).keyboardShortcut(.cancelAction)
+                    .confirmationDialog("Discard your changes?", isPresented: $discarding) {
+                        Button("Discard", role: .destructive) { dismiss() }
+                        Button("Keep editing", role: .cancel) {}
+                    }
                 Button("Save note") {
                     save(text.trimmingCharacters(in: .whitespacesAndNewlines))
                     dismiss()
@@ -809,6 +917,7 @@ private struct AppNoteEditor: View {
                 .buttonStyle(.glidePrimary)
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(text.count > AppNotes.longest)
+                .help(text.count > AppNotes.longest ? "Shorten the note first." : "")
             }
         }
         .padding(DS.Space.xl)

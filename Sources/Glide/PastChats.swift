@@ -38,7 +38,7 @@ enum PastChats {
     /// `reopening`: the past chat about to be opened, which must not be the one that makes room.
     @discardableResult
     static func add(_ turns: [ChatLog.Turn], in folder: URL, at date: Date = Date(), reopening: String? = nil) -> Bool {
-        guard turns.contains(where: { $0.notice != true }), let data = try? JSONEncoder().encode(turns) else { return false }
+        guard turns.contains(where: { $0.notice != true }), let data = try? JSONEncoder().encode(turns.map(\.withoutSecrets)) else { return false }
         let fm = FileManager.default
         try? fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let name = String(format: "%013lld", Int64(date.timeIntervalSince1970 * 1000)) + "-" + UUID().uuidString + ".json"
@@ -62,6 +62,7 @@ enum PastChats {
         let url = folder.appendingPathComponent(name)
         let files = keepingFiles ? [] : Attachments.named(in: url) ?? []
         guard (try? FileManager.default.removeItem(at: url)) != nil else { return }
+        SecretsCleanup.removeBackups(ofChat: name, in: folder.deletingLastPathComponent())
         Attachments.remove(Array(files), in: folder.deletingLastPathComponent().appendingPathComponent("attachments"))
     }
 
@@ -100,10 +101,14 @@ enum PastChats {
 
 /// A saved file Glide cannot understand is moved aside, never written over: it may be from a newer Glide.
 enum DamagedFile {
-    /// Keeps the newest one only. False when it could not be moved, and then it must not be written over.
-    static func setAside(_ url: URL, at date: Date = Date()) -> Bool {
-        let older = copies(of: url)
-        let copy = url.appendingPathExtension("damaged-\(Int64(date.timeIntervalSince1970 * 1000))")
+    /// Keeps the newest one only, unless `keepingOlder`. False when it could not be moved, and then it must not be
+    /// written over.
+    static func setAside(_ url: URL, at date: Date = Date(), keepingOlder: Bool = false) -> Bool {
+        let older = keepingOlder ? [] : copies(of: url)
+        var stamp = Int64(date.timeIntervalSince1970 * 1000)
+        var copy: URL { url.appendingPathExtension("damaged-\(stamp)") }
+        // Another copy may be from the same millisecond, and a move onto it fails.
+        while FileManager.default.fileExists(atPath: copy.path) { stamp += 1 }
         guard (try? FileManager.default.moveItem(at: url, to: copy)) != nil else { return false }
         for old in older { try? FileManager.default.removeItem(at: old) }
         return true
@@ -141,10 +146,9 @@ struct PastChatsView: View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: DS.Space.s) {
                 Text("Past chats").font(DS.Font.heading).accessibilityAddTraits(.isHeader)
-                TextField("Search past chats", text: $search)
-                    .textFieldStyle(.roundedBorder)
-                    .font(DS.Font.label)
+                GlideField("Search past chats", text: $search, prompt: "Search past chats")
                     .disabled(chats?.isEmpty != false)
+                    .help(chats?.isEmpty == true ? "There are no past chats to search" : "")
             }
             .padding(DS.Space.m)
             line
@@ -169,14 +173,22 @@ struct PastChatsView: View {
     }
 
     private func row(_ chat: PastChat) -> some View {
-        HStack(spacing: DS.Space.s) {
+        let shape = RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+        return HStack(spacing: DS.Space.s) {
             Button { reading = chat } label: {
-                VStack(alignment: .leading, spacing: DS.Space.xxs) {
-                    Text(chat.title).font(DS.Font.label).foregroundStyle(DS.text).lineLimit(1).truncationMode(.tail)
-                    Text(chat.date.formatted(date: .abbreviated, time: .shortened)).font(DS.Font.caption).foregroundStyle(DS.secondary)
+                HStack(spacing: DS.Space.s) {
+                    VStack(alignment: .leading, spacing: DS.Space.xxs) {
+                        Text(chat.title).font(DS.Font.label).foregroundStyle(DS.text).lineLimit(1).truncationMode(.tail)
+                        Text(chat.date.formatted(date: .abbreviated, time: .shortened)).font(DS.Font.caption).foregroundStyle(DS.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(DS.secondary)
+                        .accessibilityHidden(true)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, DS.Space.s)
+                .frame(height: 44)
                 .contentShape(Rectangle())
+                .hoverRow()
             }
             .buttonStyle(.plain)
             .help(chat.title)
@@ -197,9 +209,10 @@ struct PastChatsView: View {
             }
             .frame(width: 56, alignment: .trailing)
         }
-        .padding(.horizontal, DS.Space.s)
+        .padding(.trailing, DS.Space.s)
         .frame(height: 44)
-        .background(DS.tile, in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+        .background(DS.menuTile, in: shape)
+        .overlay(shape.strokeBorder(DS.stroke).allowsHitTesting(false))
     }
 
     private func delete(_ chat: PastChat) {
@@ -227,7 +240,11 @@ struct PastChatsView: View {
                 LazyVStack(alignment: .leading, spacing: DS.Space.l) {
                     ForEach(chat.turns) { turn in
                         VStack(alignment: .leading, spacing: DS.Space.xs) {
-                            Text(spokenText(turn.request, limit: 1000)).font(DS.Font.label.weight(.semibold))
+                            if let summary = turn.summary {
+                                SummaryDivider(label: turn.request, summary: summary)
+                            } else {
+                                Text(spokenText(turn.request, limit: 1000)).font(DS.Font.label.weight(.semibold))
+                            }
                             switch turn.outcome {
                             case .replied(let reply): if !reply.isEmpty { ReplyText(text: reply) }
                             case .failed(let why): Text(why).font(DS.Font.label).foregroundStyle(DS.error)

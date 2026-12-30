@@ -19,6 +19,7 @@ struct TaskStep: Codable, Hashable {
 
     /// Short enough for the dangerous-command scan to read all of it.
     static let commandLimit = 50_000
+    static let longestTimeout = 999_999
 
     /// The whole step in words, as the user must see it before allowing it.
     var described: String {
@@ -33,10 +34,33 @@ struct TaskStep: Codable, Hashable {
 
 extension SavedTask {
     /// A question about the whole task, each step on a line of its own with anything unreadable made visible.
-    func card(_ question: String) -> String {
+    func card(_ question: String, note: String? = nil) -> String {
         // The count is said up front, so a long line that wraps to look like one more step stands out.
         let count = steps.count == 1 ? "1 step:" : "\(steps.count) steps:"
-        return ([question, count] + steps.enumerated().map { "\($0.offset + 1). \($0.element.described)" }).map(Self.readable).joined(separator: "\n")
+        return ([question, note, count].compactMap { $0 } + steps.enumerated().map { "\($0.offset + 1). \($0.element.described)" }).map(Self.readable).joined(separator: "\n")
+    }
+
+    /// The question before this takes the place of `old`: every step, which of them are new, and what goes.
+    /// `trusted`: the user has seen `old` as it is now, so what stayed the same needs no second look.
+    func card(changing old: SavedTask, trusted: Bool) -> String {
+        let question = "Change your saved task “\(old.name)”\(name == old.name ? "" : " and call it “\(name)”")? Nothing runs now."
+        let before = old.unsigned.steps, difference = steps.difference(from: before)
+        let new = difference.insertions.map { change -> String in
+            guard case let .insert(offset, _, _) = change else { return "" }
+            return "\(offset + 1)"
+        }
+        let gone = difference.removals.map { change -> String in
+            guard case let .remove(offset, step, _) = change else { return "" }
+            return Self.readable("Taken out, step \(offset + 1) before: \(step.described)")
+        }
+        let note = if !trusted {
+            "“\(old.name)” \(old.whyUntrusted). Check every step."
+        } else if !new.isEmpty {
+            "New or changed: step \(new.joined(separator: ", "))."
+        } else {
+            gone.isEmpty ? "The steps stay the same." : "No step is new or changed."
+        }
+        return ([card(question, note: note)] + gone).joined(separator: "\n")
     }
 
     /// Past this a card is too slow to draw and too long to read.
@@ -74,11 +98,80 @@ extension SavedTask {
             if kind == .command {
                 step.folder = item["folder"] as? String ?? ""
                 step.keepRunning = item["keeps_running"] as? Bool ?? false
+                step.timeout = min(max(0, item["timeout"] as? Int ?? 0), TaskStep.longestTimeout)
             }
             return step
         }
         let task = SavedTask(name: name.trimmingCharacters(in: .whitespacesAndNewlines), steps: steps)
         if let problem = task.problem { throw GlideError(problem) }
+        return task
+    }
+
+    static let hiddenSecret = "[secret hidden by Glide]"
+
+    static func hidingSecrets(_ text: String) -> String {
+        let clean = Redact.clean(text)
+        // A mark of its own: a script can hold "[key]" itself.
+        return clean == text ? text : clean.replacingOccurrences(of: "[key]", with: hiddenSecret)
+    }
+
+    /// A key or password is written out in a step. One that Glide hid, or that a script reads from somewhere, is not.
+    var spellsOutSecret: Bool {
+        steps.flatMap { [$0.text, $0.folder] }.contains { text in
+            // `Redact` leaves its own mark as it is.
+            let rest = text.replacingOccurrences(of: Self.hiddenSecret, with: "[key]")
+                .replacingOccurrences(of: #"(?<=[=:"' ])(?:[$`<]|\[key\])[^"'\s]{0,300}"#, with: "[key]", options: .regularExpression)
+            return Redact.clean(rest) != rest
+        }
+    }
+
+    /// The task as `save_task` takes it, on one line, without its secrets.
+    func forModel() throws -> String {
+        let listed = steps.map { step -> [String: Any] in
+            var item: [String: Any] = ["kind": step.kind.rawValue, "text": Self.hidingSecrets(step.text)]
+            if !step.folder.isEmpty { item["folder"] = Self.hidingSecrets(step.folder) }
+            if step.keepRunning { item["keeps_running"] = true }
+            if step.asksFirst { item["ask_first"] = true }
+            if step.timeout > 0 { item["timeout"] = step.timeout }
+            return item
+        }
+        let data = try JSONSerialization.data(withJSONObject: ["name": name, "steps": listed] as [String: Any], options: [.sortedKeys, .withoutEscapingSlashes])
+        // The fence around it rewrites these, and a copied command must stay exact.
+        return String(decoding: data, as: UTF8.self).replacingOccurrences(of: ">>", with: ">\\u003e").replacingOccurrences(of: "<<", with: "<\\u003c")
+    }
+
+    /// Puts back what `forModel` hid in steps that were copied unchanged. `source` is looked in first, then `others`.
+    func fillingInSecrets(from source: SavedTask?, others: [SavedTask]) throws -> SavedTask {
+        guard steps.contains(where: { ($0.text + $0.folder).contains(Self.hiddenSecret) }) else { return self }
+        // By kind too: a command's secret must not end up in words that are sent to the AI.
+        struct Hidden: Hashable {
+            let kind: TaskStep.Kind
+            let isFolder: Bool
+            let text: String
+        }
+        func originals(in tasks: [SavedTask]) -> [Hidden: Set<String>] {
+            var found = [Hidden: Set<String>]()
+            for step in tasks.flatMap(\.steps) {
+                for (text, isFolder) in [(step.text, false), (step.folder, true)] {
+                    found[Hidden(kind: step.kind, isFolder: isFolder, text: Self.tidied(Self.hidingSecrets(text))), default: []].insert(text)
+                }
+            }
+            return found
+        }
+        let known = [originals(in: source.map { [$0] } ?? []), originals(in: others)]
+        func filled(_ text: String, kind: TaskStep.Kind, isFolder: Bool) throws -> String {
+            guard text.contains(Self.hiddenSecret) else { return text }
+            for saved in known.compactMap({ $0[Hidden(kind: kind, isFolder: isFolder, text: text)] }) {
+                if saved.count == 1, let only = saved.first { return only }
+            }
+            throw GlideError("Glide can't fill in the hidden secret in this step. Send the step exactly as saved_tasks gave it, or tell the user to choose Duplicate or Edit beside the task in Settings > Saved tasks and change that step there.")
+        }
+        var task = self
+        for i in task.steps.indices {
+            let kind = task.steps[i].kind
+            task.steps[i].text = try filled(task.steps[i].text, kind: kind, isFolder: false)
+            task.steps[i].folder = try filled(task.steps[i].folder, kind: kind, isFolder: true)
+        }
         return task
     }
 }

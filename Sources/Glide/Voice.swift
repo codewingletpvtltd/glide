@@ -15,7 +15,7 @@ enum VoicePrefs {
     private static var newInstall: Bool { d.bool(forKey: "startedWithConnections") }
     /// Hands-free acts only on what is said to "Glide".
     static var handsFreeNeedsName: Bool {
-        get { d.object(forKey: "handsFreeNeedsName") as? Bool ?? newInstall }
+        get { d.bool(forKey: "handsFreeNeedsName") }
         set { d.set(newValue, forKey: "handsFreeNeedsName") }
     }
     /// Voice typing writes Hindi in Roman letters ("Chrome kholo") instead of Hindi script.
@@ -70,6 +70,41 @@ struct SpeechPause {
     }
 }
 
+/// The last value made for a language, used again for as long as it is good.
+struct KeptByLanguage<Value> {
+    private var kept: (language: String, value: Value)?
+
+    mutating func value(for language: String, isGood: (Value) -> Bool, make: () -> Value?) -> Value? {
+        if let kept, kept.language == language, isGood(kept.value) { return kept.value }
+        let made = make()
+        if let made { kept = (language, made) }
+        return made
+    }
+
+    mutating func forget() { kept = nil }
+}
+
+/// Apple's recognisers. macOS never lets go of one, so a new one for each recording would pile up.
+@MainActor enum AppleRecogniser {
+    /// Each has its own: they can listen at the same time.
+    enum Use { case key, handsFree, savedAudio, status }
+
+    private static var kept: [Use: KeptByLanguage<SFSpeechRecognizer>] = [:]
+
+    /// `language` nil: the system's own.
+    // shortcut: a language Apple only recognises online still gets a new one each time, so that a speech pack that has
+    // arrived is noticed; keep those too once macOS is known to update `supportsOnDeviceRecognition` in place.
+    static func of(_ language: String?, for use: Use) -> SFSpeechRecognizer? {
+        kept[use, default: KeptByLanguage()].value(for: language ?? "", isGood: { $0.isAvailable && $0.supportsOnDeviceRecognition }) {
+            guard let language else { return SFSpeechRecognizer() }
+            return SFSpeechRecognizer(locale: Locale(identifier: language))
+        }
+    }
+
+    /// After a failure, which a new one may not have.
+    static func forget(_ use: Use) { kept[use]?.forget() }
+}
+
 /// Push-to-talk dictation with Apple's recognizer, on device when the Mac supports it. If that can't run
 /// and a speech model is downloaded, the model does it alone.
 @MainActor
@@ -109,12 +144,22 @@ final class Voice {
     /// Stands in for the microphone and Apple's recogniser in tests, which have no permission to use either.
     private let testMicrophone: (() throws -> AVAudioFormat)?
 
+    private let testStop: (@Sendable () -> Void)?
+    private let stops: MicrophoneStops
+    /// Stops the open microphone, called away from the main thread; nil when none is open.
+    private var stopOpen: (@Sendable () -> Void)?
+    private var openMicrophone: OpenMicrophone?
+    /// Which wait for the last microphone to stop is the current one.
+    private var opening = 0
+
     init(backup: AudioBackup = .shared, models: SpeechModelStore? = nil, tail: TimeInterval = 0.15,
-         testMicrophone: (() throws -> AVAudioFormat)? = nil) {
+         testMicrophone: (() throws -> AVAudioFormat)? = nil, testStop: (@Sendable () -> Void)? = nil, stops: MicrophoneStops? = nil) {
         self.backup = backup
         self.models = models ?? .shared
         self.tail = tail
         self.testMicrophone = testMicrophone
+        self.testStop = testStop
+        self.stops = stops ?? .shared
         guard testMicrophone == nil else { return }
         // The one that was silent may work again.
         AudioRoute.onInputChange { [weak self] in MainActor.assumeIsolated { self?.silentMicrophone = nil } }
@@ -129,6 +174,10 @@ final class Voice {
         takes += 1
         cancel()
         guard testMicrophone != nil || AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            // Never asked, as in `prepare`.
+            if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined, Bundle.main.bundleIdentifier != nil {
+                AVCaptureDevice.requestAccess(for: .audio) { @Sendable _ in }
+            }
             throw GlideError("Turn on Microphone in Glide's Settings > Permissions")
         }
         var apple: (SFSpeechRecognizer?, SFSpeechAudioBufferRecognitionRequest)?
@@ -144,8 +193,8 @@ final class Voice {
         pause.withLock { $0 = SpeechPause() }
         heardSound = false
         feed.set(r)
-        let format: AVAudioFormat
-        do { format = try startEngine() } catch {
+        let format: AVAudioFormat?
+        do { format = stops.busy ? nil : try startEngine() } catch {
             feed.set(nil)
             backingUp = false
             backup.discard()
@@ -155,18 +204,27 @@ final class Voice {
         self.onPartial = onPartial
         // A Bluetooth headset switching to its call profile, or a mic plugged in, stops the engine.
         observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] note in
-            MainActor.assumeIsolated {
-                guard let self, self.recording, !self.ending, note.object as? AVAudioEngine === self.engine else { return }
+            // Letting go of the engine inside its own notice can deadlock, so this waits for the notice to end and holds
+            // the old engine until the new one runs.
+            let changed = note.object as? AVAudioEngine
+            DispatchQueue.main.async { MainActor.assumeIsolated {
+                guard let self, self.recording, !self.ending, let changed, changed === self.engine else { return }
                 // Pointing the engine at another microphone can report a change of its own as it starts.
                 if self.redirected != nil, Date().timeIntervalSince(self.engineStarted) < 1 { return }
                 self.log("key: the audio device changed, restarting the microphone")
                 self.restartEngine()
-            }
+            } }
         }
-        restartWhileSilent(take: takes, tries: 3)
+        if let format {
+            restartWhileSilent(take: takes, tries: 3)
+            log("key: listening on \(AudioRoute.microphoneName(redirected)), \(Int(format.sampleRate)) Hz\(apple == nil ? ", Apple speech unavailable" : "")")
+        }
         watchForStop()
-        log("key: listening on \(AudioRoute.microphoneName(redirected)), \(Int(format.sampleRate)) Hz\(apple == nil ? ", Apple speech unavailable" : "")")
         if let (recognizer, r) = apple { listen(recognizer, r) }
+        if format == nil {
+            log("key: waiting for the last microphone to stop")
+            restartEngine()
+        }
     }
 
     /// Sound that stops coming in the middle of a recording, which no notification reports.
@@ -309,12 +367,23 @@ final class Voice {
     /// Stops the microphone and starts it again on whatever device is current, once more after 0.5 s if that fails.
     /// `watching` checks that the new one is not silent; false when that check is what restarted it.
     func restartEngine(retry: Bool = true, watching: Bool = true) {
-        if testMicrophone == nil {
-            // The engine may already be stopped by the change, with its tap still installed.
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
+        stopAudio()
+        pulse.reset()
+        opening += 1
+        let take = takes, turn = opening
+        stops.whenFree { [weak self] free in
+            guard let self, self.opening == turn, self.takes == take, self.recording, !self.ending else { return }
+            guard free else {
+                self.log("key: the Mac's audio does not answer")
+                self.onMicrophoneLost?()
+                return
+            }
+            self.reopen(take: take, retry: retry, watching: watching)
         }
-        let before = format, take = takes
+    }
+
+    private func reopen(take: Int, retry: Bool, watching: Bool) {
+        let before = format
         do {
             let now = try startEngine()
             if watching {
@@ -322,7 +391,13 @@ final class Voice {
                 restartWhileSilent(take: take, tries: 3)
             }
             // A new sample rate mid-request can confuse the recogniser, so the words so far are kept and a new one starts.
-            if let before, before.sampleRate != now.sampleRate || before.channelCount != now.channelCount { renew() }
+            if endedInRestart {
+                endedInRestart = false
+                cutShort = false
+                renew()
+            } else if let before, before.sampleRate != now.sampleRate || before.channelCount != now.channelCount {
+                renew()
+            }
         } catch {
             log("key: restart failed: \(error.localizedDescription)")
             guard retry else {
@@ -339,15 +414,19 @@ final class Voice {
     /// A fresh engine each time: a reused one keeps a stale tap after the microphone changes.
     private func startEngine(redirecting: Bool = true) throws -> AVAudioFormat {
         pulse.reset()
-        if let testMicrophone { return try testMicrophone() }
+        if let testMicrophone {
+            let format = try testMicrophone()
+            stopOpen = testStop
+            return format
+        }
         engine = AVAudioEngine()
-        let engine = self.engine, input = engine.inputNode
+        let engine = self.engine, input = engine.inputNode, microphone = OpenMicrophone(engine)
         redirected = redirecting ? AudioRoute.redirect(input, except: silentMicrophone) : nil
         let format = AudioRoute.format(of: input, redirected: redirected != nil), take = intake()
         do {
             guard format.sampleRate > 0, format.channelCount > 0 else { throw GlideError(AudioRoute.noMicrophone) }
             try catching {
-                input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in take(buffer) }
+                input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in microphone.pass { take(buffer) } }
                 engine.prepare()
                 try engine.start()
             }
@@ -359,6 +438,8 @@ final class Voice {
             }
             return try startEngine(redirecting: false)
         }
+        openMicrophone = microphone
+        stopOpen = { microphone.stop() }
         engineStarted = Date()
         self.format = format
         return format
@@ -392,12 +473,12 @@ final class Voice {
             }
             throw GlideError("Turn on Speech Recognition in Glide's Settings > Permissions")
         }
-        let chosen = SFSpeechRecognizer(locale: Locale(identifier: Prefs.language))
+        let chosen = AppleRecogniser.of(Prefs.language, for: .key)
         if chosen == nil {
             languageMissing = Prefs.language
             VoiceLog.add("key: no Apple recogniser for \(Prefs.language), using the system language")
         }
-        guard let recognizer = chosen ?? SFSpeechRecognizer(), recognizer.isAvailable
+        guard let recognizer = chosen ?? AppleRecogniser.of(nil, for: .key), recognizer.isAvailable
         else { throw GlideError("Your Mac can't turn speech into text right now. Check your internet, then try again in a minute") }
         self.recognizer = recognizer
         return (recognizer, Self.request(for: recognizer))
@@ -416,6 +497,7 @@ final class Voice {
     /// Server recognition stops after about a minute, so a long dictation goes on in a new request.
     /// What was heard so far is kept; the microphone is re-pointed through `feed` without a gap.
     private func renew() {
+        if let testRenew { return testRenew() }
         guard request != nil, let recognizer, recognizer.isAvailable else {
             cutShort = true
             return
@@ -433,6 +515,7 @@ final class Voice {
     private func listen(_ recognizer: SFSpeechRecognizer?, _ r: SFSpeechAudioBufferRecognitionRequest) {
         request = r
         requestStarted = Date()
+        endedInRestart = false
         task = recognizer?.recognitionTask(with: r) { [weak self] result, error in
             let heard = result?.bestTranscription.formattedString
             // On device, a pause closes a segment and the next result starts again from empty.
@@ -442,23 +525,38 @@ final class Voice {
                 guard let self, self.request === r else { return }
                 if let error {
                     self.failure = error.localizedDescription
+                    if !error.localizedDescription.localizedCaseInsensitiveContains("no speech") { AppleRecogniser.forget(.key) }
                     VoiceLog.add("key: Apple speech error: \(VoiceLog.describe(error))")
                 }
                 if let heard { self.heard(heard, segmentDone: segmentDone) }
-                guard ended else { return }
-                // A request that ends within seconds is broken, not timed out; renewing it would only loop.
-                if self.recording, !self.ending, self.engine.isRunning, Date().timeIntervalSince(self.requestStarted) > 5 {
-                    self.renew()
-                } else {
-                    if self.recording, !self.ending { self.cutShort = true }
-                    self.release()
-                }
+                if ended { self.requestEnded() }
             }
         }
     }
 
+    func requestEnded(at now: Date = Date()) {
+        // A request that ends within seconds is broken, not timed out; renewing it would only loop.
+        let lasted = now.timeIntervalSince(requestStarted) > 5
+        if recording, !ending, lasted, engine.isRunning {
+            renew()
+        } else {
+            if recording, !ending {
+                cutShort = true
+                // The engine is being replaced: `reopen` starts the new request.
+                endedInRestart = lasted && !engine.isRunning
+            }
+            release()
+        }
+    }
+
+    private var endedInRestart = false
+    /// Stands in for `renew` in tests, which have no recogniser.
+    var testRenew: (() -> Void)?
+
     func heard(_ words: String, segmentDone: Bool) {
         guard !words.isEmpty, words != lastSegment else { return }
+        // Something new is being said, which may come to the same words again.
+        lastSegment = ""
         text = committed.isEmpty ? words : committed + " " + words
         onPartial(text)
         if segmentDone {
@@ -629,10 +727,11 @@ final class Voice {
     /// Apple's recogniser on a saved file, on device when the Mac supports it, as live dictation does.
     private func appleText(_ url: URL) async -> String {
         guard SFSpeechRecognizer.authorizationStatus() == .authorized,
-              let recognizer = SFSpeechRecognizer(locale: Locale(identifier: Prefs.language)) ?? SFSpeechRecognizer(),
+              let recognizer = AppleRecogniser.of(Prefs.language, for: .savedAudio) ?? AppleRecogniser.of(nil, for: .savedAudio),
               recognizer.isAvailable
         else { return "" }
         guard let text = await SavedSpeech.appleText(url, recognizer: recognizer) else {
+            AppleRecogniser.forget(.savedAudio)
             VoiceLog.add("key: Apple speech did not answer on the saved audio in time")
             return ""
         }
@@ -681,6 +780,7 @@ final class Voice {
         lastSegment = ""
         failure = nil
         cutShort = false
+        endedInRestart = false
         release()
     }
 
@@ -690,9 +790,12 @@ final class Voice {
     }
 
     private func stopAudio() {
-        guard engine.isRunning else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        guard let stopOpen else { return }
+        self.stopOpen = nil
+        openMicrophone?.close()
+        openMicrophone = nil
+        stops.stop(stopOpen)
+        engine = AVAudioEngine()
     }
 }
 

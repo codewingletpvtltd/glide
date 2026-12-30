@@ -4,11 +4,30 @@ import Testing
 @testable import Glide
 
 struct ShortcutsTests {
+    @Test func aTakenKeyIsRefusedWhileAnotherCanStillBePressed() {
+        let ask = Shortcut(code: UInt32(kVK_Space), modifiers: UInt32(controlKey | optionKey | shiftKey), label: "⌃⌥⇧Space")
+        let free = Shortcut(code: UInt32(kVK_F5), modifiers: UInt32(controlKey | optionKey | shiftKey), label: "⌃⌥⇧F5")
+        #expect(Shortcuts.conflict(ask, for: .openChat, askKey: ask, isFree: { _ in true })?.contains("Ask Glide") == true)
+        #expect(Shortcuts.conflict(free, for: .openChat, askKey: ask, isFree: { _ in false })?.contains("Another app") == true)
+        #expect(Shortcuts.conflict(free, for: .openChat, askKey: ask, isFree: { _ in true }) == nil)
+    }
+
     @Test func standardKeysApplyUntilChanged() {
         let d = TestSetup.defaults()
         #expect(Shortcuts.shortcut(for: .toggleGlide, d)?.label == "⌃⌥G")
         #expect(Shortcuts.shortcut(for: .openChat, d)?.code == 8)
         #expect(Shortcuts.shortcut(for: .newChat, d) == nil)
+    }
+
+    @Test func whatIsOffIsNamedWithTheKeyThatBringsItBack() {
+        let now = Date(), later = now.addingTimeInterval(60)
+        let assistantOff = Shortcuts.whyOff(Power(assistant: false, dictation: true), at: now)
+        #expect(assistantOff.hasPrefix("The assistant is off. "))
+        #expect(!assistantOff.contains(Shortcuts.turnOnHint) || Shortcuts.label(.toggleGlide) == nil, "the main key would turn voice typing off")
+        #expect(Shortcuts.whyOff(Power(assistant: false, dictation: false), at: now) == "Glide is off. \(Shortcuts.turnOnHint)")
+        #expect(Shortcuts.whyOff(Power(assistant: true, dictation: true, main: false), at: now) == "Glide is off. \(Shortcuts.turnOnHint)")
+        #expect(Shortcuts.whyOff(Power(assistant: true, dictation: true, pausedUntil: later), at: now) == "Glide is paused. \(Shortcuts.turnOnHint)")
+        #expect(Shortcuts.offState(Power(assistant: true, dictation: true, main: false, pausedUntil: later), at: now) == "Glide is off")
     }
 
     @Test func keySymbolsAreSpelledOut() {

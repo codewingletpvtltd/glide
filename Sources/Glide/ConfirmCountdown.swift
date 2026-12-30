@@ -5,23 +5,28 @@ import SwiftUI
 /// The clock is passed in, so it is tested without waiting.
 struct ConfirmCountdown {
     static let duration: TimeInterval = 60
+    /// VoiceOver has to read the whole question before the user can find a button.
+    static func duration(voiceOver: Bool) -> TimeInterval { voiceOver ? 3 * duration : duration }
     /// A pointer that has not moved for this long is parked, not a hand on the card.
     static let idleAfter: TimeInterval = 5
     /// One tick never counts for more than this, so a sleeping Mac does not wake to a card that has already said no.
     static let longestTick: TimeInterval = 1
 
+    /// The full time of this question.
+    let total: TimeInterval
     private(set) var remaining: TimeInterval
     private var last: Date
     private var pointer: CGPoint?
     private var pointerMoved: Date
 
     init(now: Date, duration: TimeInterval = ConfirmCountdown.duration) {
+        total = duration
         remaining = duration
         last = now
         pointerMoved = .distantPast
     }
 
-    var fraction: Double { max(0, min(1, remaining / Self.duration)) }
+    var fraction: Double { max(0, min(1, remaining / total)) }
     var secondsLeft: Int { max(0, Int(remaining.rounded(.up))) }
 
     /// Moves the clock on. Returns true once time is up, which must act exactly like pressing "no".
@@ -32,7 +37,7 @@ struct ConfirmCountdown {
         if pointer != location { pointerMoved = now }
         pointer = location
         if pointerInside, now.timeIntervalSince(pointerMoved) < Self.idleAfter {
-            remaining = Self.duration
+            remaining = total
             return false
         }
         remaining -= step

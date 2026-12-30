@@ -59,6 +59,30 @@ final class SpeechActivity {
     }
 }
 
+/// Dictated text is typed one utterance after another, in the order it was said. What was said in one dictation never
+/// reaches the next, which can be in another app. Used on the main thread only.
+final class DictationTurns {
+    private(set) var on = false
+    private var number = 0
+    private var last: Task<Void, Never>?
+
+    func start() {
+        on = true
+        number += 1
+    }
+
+    func end() { on = false }
+
+    @MainActor func add(_ work: @escaping @MainActor (_ isCurrent: @MainActor () -> Bool) async -> Void) {
+        let before = last, mine = number
+        let isCurrent = { @MainActor [self] in on && number == mine }
+        last = Task { @MainActor in
+            await before?.value
+            if isCurrent() { await work(isCurrent) }
+        }
+    }
+}
+
 /// Dictation: what is said is typed as it is, until the user says to send it or to stop. No model is involved,
 /// so only whole utterances count as commands; the same words inside a sentence are just text.
 enum Dictation: Equatable {
@@ -92,9 +116,13 @@ enum Dictation: Equatable {
 func statusReply(task: String, step: String?, seconds: Int, queued: Int) -> String {
     var lines = ["Working on: \(spokenText(task))"]
     if let step, !step.isEmpty { lines.append("Right now: \(step)") }
-    lines.append(seconds < 60 ? "\(seconds) seconds so far" : "\(seconds / 60) min \(seconds % 60) s so far")
+    lines.append("\(soFar(seconds)) so far")
     if queued > 0 { lines.append(queued == 1 ? "1 more request waiting" : "\(queued) more requests waiting") }
     return lines.joined(separator: "\n")
+}
+
+func soFar(_ seconds: Int) -> String {
+    seconds < 60 ? "\(seconds) \(seconds == 1 ? "second" : "seconds")" : "\(seconds / 60) min \(seconds % 60) s"
 }
 
 /// A request as the user said it, without the marker that records how it arrived.

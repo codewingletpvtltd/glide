@@ -30,9 +30,45 @@ private final class ClickDesktop: Desktop {
     }
     func settle() async {}
     func context() async -> String { "" }
+    /// Where the keyboard is, one answer per question; the last one stays. Empty: no browser is in front.
+    var inBar: [Bool] = []
+    func addressBarHasKeyboard() async -> Bool? { inBar.count > 1 ? inBar.removeFirst() : inBar.first }
 }
 
 struct CarefulTests {
+    private func press(_ combo: String, checks: ActionOption.CheckAgain?) async throws -> CarefulDesktop {
+        let careful = CarefulDesktop(desktop, userIsTalking: { false })
+        try await ActionOption.$checkAgain.withValue(checks) { try await careful.perform(.key(combo, times: 1)) }
+        return careful
+    }
+
+    @Test func anAddressBarThatAlreadyHadTheKeyboardIsNotADeadShortcut() async throws {
+        desktop.inBar = [true]
+        try await press("cmd+l", checks: nil).perform(.type("glide"))
+        #expect(desktop.performed == 2)
+    }
+
+    @Test func aMissedAddressBarShortcutIsPressedOnceMoreThroughTheGate() async throws {
+        var checked = 0
+        desktop.inBar = [false, true]
+        let careful = try await press("cmd+l", checks: .init { checked += 1 })
+        #expect(checked == 1 && desktop.performed == 2)
+        try await careful.perform(.type("glide"))
+
+        desktop.performed = 0
+        desktop.inBar = [false]
+        await #expect(throws: GlideError.self) { _ = try await press("cmd+l", checks: .init { throw GlideError("refused") }) }
+        #expect(desktop.performed == 1)
+        await #expect(throws: GlideError.self) { try await press("cmd+l", checks: .init {}).perform(.type("glide")) }
+    }
+
+    @Test func aNewTabIsNeverAskedForTwice() async throws {
+        // Typing now would replace the address of the tab that was already open.
+        desktop.inBar = [true]
+        await #expect(throws: GlideError.self) { try await press("cmd+t", checks: .init {}).perform(.type("glide")) }
+        #expect(desktop.performed == 1)
+    }
+
     private let desktop = ClickDesktop()
 
     private func click(_ x: Double = 100) -> Action { .click(x: x, y: 100, button: "left", count: 1, modifiers: []) }
@@ -53,6 +89,14 @@ struct CarefulTests {
         try await careful.perform(.key("cmd+l", times: 1))
         await #expect(throws: GlideError.self) { try await careful.perform(.type("glide")) }
         try await careful.perform(.type("glide"))
+    }
+
+    @Test(arguments: ["cmd+end", "cmd+home", "ctrl+pageup", "cmd+pagedown", "cmd+b", "cmd+i", "cmd+u", "ctrl+e", "ctrl+k"])
+    func typingGoesOnAfterAShortcutThatOnlyMovesOrFormats(combo: String) async throws {
+        let careful = CarefulDesktop(desktop, userIsTalking: { false })
+        try await careful.perform(.key(combo, times: 1))
+        try await careful.perform(.type("glide"))
+        #expect(desktop.performed == 2)
     }
 
     @Test func aSmallMoveThatWorkedIsNotRepeated() async throws {

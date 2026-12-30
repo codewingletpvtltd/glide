@@ -132,6 +132,7 @@ enum InstalledApps {
     /// Nil when nothing or more than one thing fits; that is for the model to work out.
     static func match(_ spoken: [String], in names: [String]) -> String? {
         guard !spoken.isEmpty else { return nil }
+        let spoken = ["vscode", "vs code"].contains(spoken.joined(separator: " ")) ? ["visual", "studio", "code"] : spoken
         func words(_ name: String) -> [String] {
             name.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
         }
@@ -157,6 +158,7 @@ enum Instant {
         "next tab": .key("ctrl+tab"), "go to the next tab": .key("ctrl+tab"),
         "previous tab": .key("ctrl+shift+tab"), "go to the previous tab": .key("ctrl+shift+tab"),
         "new tab": .key("cmd+t"), "open a new tab": .key("cmd+t"),
+        "open new tab": .key("cmd+t"), "go to new tab": .key("cmd+t"),
         "reload the page": .key("cmd+r"), "refresh the page": .key("cmd+r"),
         // "minimise this tab" is left to the model: a tab cannot be minimised, and guessing could close it.
         "minimise this": .window(.minimized), "minimize this": .window(.minimized),

@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import os
 import Testing
 @testable import Glide
 
@@ -73,6 +74,36 @@ struct SpeechServiceTests {
         let start = Date()
         #expect(await s.text(for: speech, builtIn: "what macOS heard") == "what macOS heard")
         #expect(Date().timeIntervalSince(start) < 5)
+    }
+
+    @Test func aModelNeverRunsTwoPassesAtOnce() async throws {
+        let running = OSAllocatedUnfairLock(initialState: (now: 0, most: 0))
+        let s = service(timeout: 0.2) { samples in
+            if samples.allSatisfy({ $0 == 0 }) { return "" }
+            running.withLock { $0.now += 1; $0.most = max($0.most, $0.now) }
+            // Goes on after the cancel, as a model does until its own next step.
+            await withCheckedContinuation { c in DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { c.resume() } }
+            running.withLock { $0.now -= 1 }
+            return "late"
+        }
+        try await ready(s)
+        let clip = Array(speech.prefix(6_000))
+        for _ in 0..<3 { _ = await s.text(for: clip, builtIn: "") }
+        #expect(running.withLock { $0.most } == 1)
+    }
+
+    @Test func aStuckModelDoesNotHoldUpTheNextOne() async throws {
+        let s = SpeechService(root: FileManager.default.temporaryDirectory, timeout: 0.2) { model, _ in
+            { samples in
+                if samples.allSatisfy({ $0 == 0 }) { return "" }
+                if model == .parakeet { await withCheckedContinuation { c in DispatchQueue.global().asyncAfter(deadline: .now() + 20) { c.resume() } } }
+                return "from the new model"
+            }
+        }
+        try await ready(s)
+        #expect(await s.text(for: speech, builtIn: "built in") == "built in")
+        _ = await s.use(.whisperSmall)?.value
+        #expect(await s.text(for: speech, builtIn: "built in") == "from the new model")
     }
 
     @Test func silenceIsNeverSentToAModel() async throws {
@@ -191,7 +222,7 @@ struct SpeechAudioTests {
 
 @MainActor
 final class SpeechModelStoreTests {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent("glide-models-\(UUID().uuidString)")
+    private let root = Journal.home.appendingPathComponent("glide-models-\(UUID().uuidString)")
     private let defaults = TestSetup.defaults()
 
     deinit { try? FileManager.default.removeItem(at: root) }

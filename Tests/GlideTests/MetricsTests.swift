@@ -7,6 +7,8 @@ struct MetricsTests {
 
     @Test func rowHoldsTimingsCountsAndTokens() {
         var b = MetricsBuilder(began: t0, lane: "model")
+        b.provider = "claude"
+        b.model = "sonnet"
         b.turn(id: "m1", promptTokens: 1000)
         b.toolUse("mcp__glide__look", at: t0.addingTimeInterval(1))
         b.toolUse("mcp__glide__act", at: t0.addingTimeInterval(2.5))
@@ -21,6 +23,7 @@ struct MetricsTests {
         #expect(row.inputPerTurn == [1010, 1800])
         #expect(row.cacheRead == 3000 && row.output == 70 && row.input == 5 && row.cacheWrite == 9)
         #expect(row.lane == "model" && row.outcome == "finished")
+        #expect(row.app == glideVersion && row.provider == "claude" && row.model == "sonnet")
     }
 
     @Test func noActMeansNoFirstActionAndStopsCountAsCancelled() {

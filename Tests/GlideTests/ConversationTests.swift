@@ -89,3 +89,21 @@ struct ConversationTests {
         #expect(statusReply(task: "(spoken) rename it", step: nil, seconds: 8, queued: 0) == "Working on: rename it\n8 seconds so far")
     }
 }
+
+/// "Stop typing", then a new dictation in another app: what was still waiting belongs to the first.
+@MainActor @Test func whatWasSaidInOneDictationNeverReachesTheNext() async {
+    let turns = DictationTurns()
+    var typed: [String] = []
+    turns.start()
+    turns.add { isCurrent in
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(!isCurrent())
+    }
+    turns.add { _ in typed.append("old") }
+    await Task.yield()
+    turns.end()
+    turns.start()
+    turns.add { _ in typed.append("new") }
+    #expect(await TestSetup.until(3) { typed.contains("new") })
+    #expect(typed == ["new"])
+}

@@ -18,7 +18,7 @@ cd glide
 ./build.sh
 ```
 
-`./build.sh` builds Glide, replaces `/Applications/Glide.app` and opens it. macOS asks for Screen Recording, Accessibility, Microphone and Speech Recognition the first time.
+`./build.sh` builds Glide, replaces `/Applications/Glide.app` and opens it. macOS asks for Screen Recording, Accessibility, Microphone and Speech Recognition the first time. macOS 27 calls Accessibility **Device Control and Data Access**; on 27.3 and later it is **System & App Protection Override**, where you add Glide with **+**.
 
 ## Run the tests
 

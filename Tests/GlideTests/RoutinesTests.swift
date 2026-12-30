@@ -8,7 +8,7 @@ private final class SilentSystem: NativeSystem {
     func frontmostBundleID() async -> String? { nil }
     func run(_ tool: String, _ arguments: [String], timeout: Double) async -> String? { "" }
     func press(_ combo: String, layoutAware: Bool) async throws {}
-    func spotlight(_ words: [String], limit: Int, within seconds: Double) async -> [String] { [] }
+    func spotlight(_ words: [String], limit: Int, within seconds: Double) async -> [String]? { [] }
     func fileExists(_ path: String) -> Bool { false }
 }
 
@@ -31,6 +31,19 @@ final class RoutinesTests {
 
     private let request = "show my quarterly dashboard"
     private let actions: [Action] = [.open("https://dashboard.example", app: nil), .wait(2), .key("cmd+2", times: 1)]
+
+    @Test func aReplayedStepAsksLikeAnyOtherAndANoEndsIt() async throws {
+        let desktop = TableDesktop(), gate = SafetyGate(probe: { _ in nil }, askBeforeSending: { false }, ultraFree: { false }, unrestricted: { false })
+        gate.begin(request: "start zoom meeting")
+        let steps = try ["zoommtg://zoom.us/join", "https://zoom.us"].map { try #require(Routines.Step(.open($0, app: nil))) }
+        var asked = 0
+        #expect(try await !Routines.replay(steps, on: desktop, gate: gate) { _ in asked += 1; return .no })
+        #expect(asked == 1 && desktop.performed == 0)
+        #expect(try await Routines.replay(steps, on: desktop, gate: gate) { _ in .yes })
+        #expect(desktop.performed == 2)
+        gate.halt()
+        await #expect(throws: CancellationError.self) { _ = try await Routines.replay(steps, on: desktop, gate: gate) { _ in .yes } }
+    }
 
     @Test func aDamagedFileIsPutAsideNotWrittenOver() throws {
         let damaged = Data("{\"half".utf8)

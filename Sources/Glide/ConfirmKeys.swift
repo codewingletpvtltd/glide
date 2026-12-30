@@ -102,6 +102,8 @@ final class ConfirmKeyCapture {
     private var no = ConfirmKey.no
     private var fullyShown: () -> Bool = { false }
     private var suspended: () -> Bool = { false }
+    private var needsHardware: () -> Bool = { true }
+    private var onRefused: () -> Void = {}
     private var mayApprove: () -> Bool = { false }
     private var onUnread: () -> Void = {}
     private var onAnswer: ((Bool) -> Void)?
@@ -115,14 +117,17 @@ final class ConfirmKeyCapture {
     }
 
     /// `suspended`: neither key answers now. `mayApprove`: false while part of the question is still unseen; the Yes key
-    /// then runs `onUnread` instead, and is kept from the app in front like an answer. `watching` is false in tests.
+    /// then runs `onUnread` instead, and is kept from the app in front like an answer. `needsHardware`: true while a Yes key
+    /// pressed by another program runs `onRefused` instead. `watching` is false in tests.
     func start(yes: ConfirmKey, no: ConfirmKey, watching: Bool = true, fullyShown: @escaping () -> Bool, suspended: @escaping () -> Bool,
-               mayApprove: @escaping () -> Bool, onUnread: @escaping () -> Void, onAnswer: @escaping (Bool) -> Void) {
+               needsHardware: @escaping () -> Bool, onRefused: @escaping () -> Void, mayApprove: @escaping () -> Bool, onUnread: @escaping () -> Void, onAnswer: @escaping (Bool) -> Void) {
         removeWatchers()
         self.yes = yes
         self.no = no
         self.fullyShown = fullyShown
         self.suspended = suspended
+        self.needsHardware = needsHardware
+        self.onRefused = onRefused
         self.mayApprove = mayApprove
         self.onUnread = onUnread
         self.onAnswer = onAnswer
@@ -132,7 +137,8 @@ final class ConfirmKeyCapture {
         // Hardware keys only: what Glide types is not the user writing.
         typedAt = Date(timeIntervalSinceNow: -CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown))
         Self.live = self
-        if !installTap() { installMonitors() }
+        // Allowed for some apps only, macOS makes the tap but sends it no keys.
+        if AXAccess.controlGrant() == .someApps || !installTap() { installMonitors() }
     }
 
     func stop() {
@@ -214,7 +220,7 @@ final class ConfirmKeyCapture {
 
     private func handle(_ event: NSEvent) -> Bool {
         decide(code: event.keyCode, flags: event.modifierFlags, isRepeat: event.isARepeat,
-               pid: event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) ?? 0, stamp: event.cgEvent?.timestamp ?? 0)
+               pid: event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) ?? -1, stamp: event.cgEvent?.timestamp ?? 0)
     }
 
     /// True when the key is Glide's and must not reach the app in front.
@@ -232,8 +238,13 @@ final class ConfirmKeyCapture {
         }
         Self.answeredStamp = stamp
         held = (code, now.addingTimeInterval(Self.heldLimit))
+        // Hardware has source pid 0, also through a virtual keyboard driver such as Karabiner's.
+        if value, pid != 0, needsHardware() {
+            DispatchQueue.main.async { self.onRefused() }
+            return true
+        }
         // Outside the tap callback, as the answer is.
-        if value, !mayApprove() {
+        if value,!mayApprove() {
             DispatchQueue.main.async { self.onUnread() }
             return true
         }
@@ -267,12 +278,15 @@ struct ConfirmKeyButton: View {
                 Text(monitor == nil ? key.label : refused ? "Try another…" : "Press a key…").lineLimit(1).truncationMode(.tail).frame(width: 96)
             }
             .help("Pick a key that does not type text and is not the other answer, such as Return, F5 or ⌘Y.")
+            .accessibilityLabel("Key to say \(standard == .yes ? "yes" : "no"): \(key.label)")
             .onHover { hover.on = $0 }
             Button("Reset") {
                 stopListening()
                 key = standard
             }
             .disabled(key == standard || !ConfirmKey.canUse(standard, other: other))
+            .accessibilityLabel("Reset the key to say \(standard == .yes ? "yes" : "no")")
+            .help(key == standard ? "Already the standard key" : standard == other ? "The other answer uses \(standard.label)" : "Go back to \(standard.label)")
         }
         .onDisappear { stopListening() }
         // Closing Settings does not end this view, so losing the keyboard must also end the wait for a key.

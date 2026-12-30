@@ -24,6 +24,19 @@ struct DesktopTests {
         #expect(!MacDesktop.keyboardInGlide(userTyping: true).contains("Click"), "a click would take the keyboard from the user")
     }
 
+    @Test func glideGivesWayOnlyToTheAppTheModelSees() {
+        let glide = getpid()
+        #expect(MacDesktop.keyTarget(front: glide, clicked: 7, before: 5) == 7)
+        #expect(MacDesktop.keyTarget(front: glide, clicked: nil, before: 5) == 5)
+        #expect(MacDesktop.keyTarget(front: 6, clicked: 7, before: 5) == 6)
+
+        #expect(MacDesktop.mayGiveWay(front: glide, to: 5, onTop: 5, userTyping: false, isAsking: false))
+        #expect(!MacDesktop.mayGiveWay(front: glide, to: 5, onTop: 6, userTyping: false, isAsking: false))
+        #expect(!MacDesktop.mayGiveWay(front: glide, to: 5, onTop: 5, userTyping: true, isAsking: false))
+        #expect(!MacDesktop.mayGiveWay(front: glide, to: 5, onTop: 5, userTyping: false, isAsking: true))
+        #expect(!MacDesktop.mayGiveWay(front: 6, to: 5, onTop: 5, userTyping: false, isAsking: false))
+    }
+
     @Test func nothingIsDoneWhileTheMacIsLocked() async {
         #expect(!MacDesktop.usable(["CGSSessionScreenIsLocked": true]))
         #expect(!MacDesktop.usable([kCGSessionOnConsoleKey as String: false]))
@@ -120,14 +133,18 @@ struct DesktopTests {
     @Test func aClickCountsAsLandedWhereItsFieldTookTheKeyboard() async {
         let spot = CGPoint(x: 50, y: 50)
         let here = CGRect(x: 0, y: 0, width: 100, height: 100), away = CGRect(x: 300, y: 300, width: 10, height: 10)
-        #expect(await MacDesktop.focusLanded(at: spot, within: 0) { ("AXGroup", here) })
-        #expect(await MacDesktop.focusLanded(at: spot, within: 0) { ("AXTextArea", away) })
+        #expect(await MacDesktop.focusLanded(at: spot, within: 0) { ("AXGroup", here, false) })
+        #expect(await MacDesktop.focusLanded(at: spot, within: 0) { ("AXTextArea", here, false) })
+        // An app with a hidden input takes the keyboard somewhere else.
+        #expect(await MacDesktop.focusLanded(at: spot, within: 0) { ("AXTextArea", away, true) })
+        #expect(await MacDesktop.focusLanded(at: spot, within: 0) { ("AXTextArea", CGRect(x: 300, y: 300, width: 1, height: 14), false) })
+        #expect(await !MacDesktop.focusLanded(at: spot, within: 0) { ("AXTextArea", away, false) },"the field typed in before still has it")
         #expect(await MacDesktop.focusLanded(at: spot, within: 0) { nil })
-        #expect(await !MacDesktop.focusLanded(at: spot, within: 0) { ("AXOutline", away) })
+        #expect(await !MacDesktop.focusLanded(at: spot, within: 0) { ("AXOutline", here, true) }, "cmd+a there selects every file")
         var reads = 0
         #expect(await MacDesktop.focusLanded(at: spot, within: 60) {
             reads += 1
-            return reads < 3 ? ("AXOutline", away) : ("AXGroup", here)
+            return reads < 3 ? ("AXOutline", away, false) : ("AXGroup", here, false)
         })
     }
 
@@ -151,7 +168,8 @@ struct DesktopTests {
         #expect(MacDesktop.isStill(at: click, lastChange: before, acted: nil))
     }
 
-    @Test func aTabOrAnInputMethodMeansPasting() {
+    @Test func aTabALineBreakOrAnInputMethodMeansPasting() {
+        #expect(Typing.pastes("10\n20", byKeys: false, inputMethod: false), "Return typed in a spreadsheet goes to the next cell")
         #expect(!Typing.pastes("hello", byKeys: false, inputMethod: false))
         #expect(Typing.pastes("a\tb", byKeys: false, inputMethod: false))
         #expect(Typing.pastes("a\tb", byKeys: true, inputMethod: false))
@@ -245,7 +263,7 @@ struct DesktopTests {
         // Its own centers: the user can switch apps while the tests run.
         let center = NotificationCenter()
         func started() async -> (watch: ClickWatch, waiting: Task<ClickWatch.End, Never>) {
-            let watch = ClickWatch(apps: center, system: center)
+            let watch = ClickWatch(apps: center, system: center, screens: center)
             let waiting = Task { await watch.wait(for: box, seconds: 60) }
             for _ in 0..<500 where !watch.isWatching { try? await Task.sleep(nanoseconds: 10_000_000) }
             return (watch, waiting)
@@ -267,6 +285,12 @@ struct DesktopTests {
         center.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
         #expect(await leaving.value == .moved)
         #expect(!left.isWatching)
+
+        let (unplugged, moving) = await started()
+        center.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        #expect(await TestSetup.until(5) { !unplugged.isWatching })
+        unplugged.finish(.timedOut)
+        #expect(await moving.value == .moved)
 
         #expect(await ClickWatch(apps: center, system: center).wait(for: box, seconds: 0.05) == .timedOut)
     }

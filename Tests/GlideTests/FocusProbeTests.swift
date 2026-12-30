@@ -22,7 +22,7 @@ struct FocusProbeTests {
         let secure = ActionTarget(app: "com.apple.Safari", role: "AXTextField", subrole: "AXSecureTextField")
         let gate = SafetyGate(probe: { _ in secure }, askBeforeSending: { false }, ultraFree: { false })
         gate.begin(request: "log me in")
-        await #expect(throws: GlideError.self) { try await gate.check(.type("hunter2"), ask: { _ in true }) }
+        await #expect { try await gate.check(.type("hunter2"), ask: { _ in true }) } throws: { $0.localizedDescription == TypedRules.passwordRefusal }
     }
 }
 
@@ -41,5 +41,12 @@ struct SpeechTimingTests {
 
     @Test func keyLine() {
         #expect(SpeechTiming.key(transcribed: .milliseconds(310), submitted: .milliseconds(8)) == "timing: key transcribed 310 ms, submitted 8 ms after")
+    }
+
+    @Test func everyLineSaysTheDay() throws {
+        let mark = UUID().uuidString
+        VoiceLog.add(mark)
+        let line = try #require(VoiceLog.saved?.split(separator: "\n").first { $0.hasSuffix(mark) })
+        #expect(line.wholeMatch(of: #/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ  .*/#) != nil, "\(line)")
     }
 }

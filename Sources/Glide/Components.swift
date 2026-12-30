@@ -74,6 +74,7 @@ struct SettingsLabel: View {
     var icon: String?
     var detailLines = 1
     @Environment(\.spokenLabel) private var spoken
+    @Environment(\.isEnabled) private var enabled
 
     init(_ title: String, detail: String? = nil, more: String? = nil, icon: String? = nil, detailLines: Int = 1) {
         self.title = title
@@ -92,7 +93,8 @@ struct SettingsLabel: View {
             }
             VStack(alignment: .leading, spacing: DS.Space.xxs) {
                 HStack(spacing: DS.Space.xs) {
-                    Text(title).font(DS.Font.body).foregroundStyle(DS.text).lineLimit(1).truncationMode(.tail)
+                    // Only the title dims: the line under it says why, and must stay readable.
+                    Text(title).font(DS.Font.body).foregroundStyle(enabled ? DS.text : DS.disabled).lineLimit(1).truncationMode(.tail)
                     if let more, !spoken { InfoButton(title: title, text: more) }
                 }
                 if let detail {
@@ -137,6 +139,8 @@ struct InfoButton: View {
         .buttonStyle(.press)
         .help("More about this")
         .accessibilityLabel("More about \(title)")
+        // Stays usable in a switched-off row, where its text matters most.
+        .environment(\.isEnabled, true)
         .popover(isPresented: $open, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: DS.Space.s) {
                 Text(title).font(DS.Font.heading).foregroundStyle(DS.text)
@@ -269,15 +273,53 @@ struct GlideButtonStyle: ButtonStyle {
                 .frame(height: small ? DS.Size.smallControl : DS.Size.control)
                 .background {
                     shape.fill(primary ? (destructive ? DS.errorSolid : theme.fill) : DS.button)
-                    if enabled, hover.on { shape.fill(primary ? Color.white.opacity(0.10) : DS.hover) }
+                    if enabled, hover.on { shape.fill(!primary ? DS.hover : destructive ? DS.solidHover : theme.fillHover) }
                 }
                 .overlay { if !primary { shape.strokeBorder(DS.controlStroke) } }
                 .opacity(enabled || busy ? 1 : 0.45)
                 .contentShape([.interaction, .focusEffect], shape)
                 .pressFeedback(configuration.isPressed)
                 .onHover { hover.on = $0 }
+                .blockedCursor()
         }
     }
+}
+
+/// The "not allowed" pointer over a control that is switched off.
+private struct BlockedCursor: ViewModifier {
+    @Environment(\.isEnabled) private var enabled
+
+    func body(content: Content) -> some View {
+        // Set on every move: AppKit puts its own pointer back in between.
+        content.onContinuousHover { phase in
+            guard !enabled else { return }
+            switch phase {
+            case .active: NSCursor.operationNotAllowed.set()
+            case .ended: NSCursor.arrow.set()
+            }
+        }
+    }
+}
+
+/// The fill under the pointer for a clickable row that has no button chrome of its own.
+private struct HoverRow: ViewModifier {
+    @Environment(\.isEnabled) private var enabled
+    @StateObject private var hover = HoverState()
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                if enabled, hover.on {
+                    RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous).fill(DS.hover)
+                }
+            }
+            .onHover { hover.on = $0 }
+    }
+}
+
+extension View {
+    func blockedCursor() -> some View { modifier(BlockedCursor()) }
+    func hoverRow() -> some View { modifier(HoverRow()) }
 }
 
 extension ButtonStyle where Self == GlideButtonStyle {
@@ -361,7 +403,7 @@ struct SidebarItem: View {
         Button(action: action) {
             HStack(spacing: DS.Space.s) {
                 Image(systemName: icon).font(.system(size: 13))
-                    .foregroundStyle(selected ? theme.ink : DS.secondary)
+                    .foregroundStyle(selected ? theme.link : DS.secondary)
                     .frame(width: 22, height: 20)
                 Text(title).font(DS.Font.body.weight(selected ? .medium : .regular)).foregroundStyle(DS.text).lineLimit(1)
                 Spacer(minLength: 0)

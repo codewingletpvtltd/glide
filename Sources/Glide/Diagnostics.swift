@@ -42,7 +42,7 @@ final class Watchdog {
 /// Problem reports for freezes and crashes on Macs we can't see. They stay on the Mac until the user
 /// sends one, and never hold what was said or what was on the screen.
 enum Diagnostics {
-    private static let glide = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".glide")
+    private static let glide = Journal.home
     static let folder = glide.appendingPathComponent("reports")
 
     /// Zips what is known right now and returns the zip. Takes some seconds, and works while the main thread is stuck.
@@ -139,10 +139,16 @@ enum Diagnostics {
         case .restricted: speech = "restricted"
         default: speech = "not asked"
         }
+        let control: String
+        switch AXAccess.controlGrant() {
+        case .full: control = "allowed"
+        case .someApps: control = "some apps only"
+        case .off: control = "off"
+        }
         let taken = takenKeys.withLock { $0.sorted() }
         return [
             "Mac: \(system("hw.model")), \(system("machdep.cpu.brand_string"))",
-            "Accessibility: \(AXIsProcessTrusted() ? "allowed" : "off")",
+            "Accessibility: \(control)",
             "Screen Recording: \(CGPreflightScreenCaptureAccess() ? "allowed" : "off")",
             "Microphone: \(microphone)",
             "Speech Recognition: \(speech)",

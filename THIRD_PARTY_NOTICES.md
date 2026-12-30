@@ -39,6 +39,16 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## capcap
+
+The way an area is marked in `AreaPicker.swift` (a frozen screen, crosshair lines, a box that stays and can be moved and resized by its handles) follows capcap (https://github.com/realskyrin/capcap, commit `9395a3bde6ecbe85a6be94d76e1a84e8ad0e2f36`). No file was copied.
+
+MIT License
+
+Copyright (c) 2026 realskyrin
+
+The MIT licence text printed above applies to this notice in the same way.
+
 ## OsmoDive
 
 Several rules were written for Glide after reading OsmoDive (https://github.com/shreyvaughn/osmodive): the web address and typed-text checks in `SafetyGate.swift`, the no-AI command grammar in `Native/`, the slow reading scroll and windows by place, and the Codex provider design in `Codex.swift` (feature-off list, thread settings, text-only item allow-list). No file was copied.

@@ -10,6 +10,11 @@ struct AskedAt {
     var selection: Task<String?, Never>?
     /// The bundle id of the app in front.
     var app: String?
+    /// The request was sent while a task runs, and joins it.
+    var joinsTask = false
+
+    /// An answer without a further step would end the turn, and with it the task.
+    static let joinedNote = "[From Glide, not the user] The user sent this while your task is still running. If it is only a question or a remark, answer it in one short line and carry on with the task in the same turn. If it changes or ends the task, do as it says. Never repeat a step that already took effect."
 
     var isEmpty: Bool { pointer == nil && selection == nil && app == nil }
 
@@ -17,6 +22,7 @@ struct AskedAt {
     func notes(for text: String) async -> [String] {
         var notes = AppNotes.line(for: app).map { [$0] } ?? []
         if let selection, Pointing.mentionsSelection(text), let selected = await selection.value { notes.append(Pointing.selectionNote(selected)) }
+        if joinsTask { notes.append(Self.joinedNote) }
         return notes
     }
 }

@@ -12,6 +12,8 @@ struct InstantTests {
         ("next tab", .key("ctrl+tab")),
         ("Go to the previous tab", .key("ctrl+shift+tab")),
         ("Open a new tab.", .key("cmd+t")),
+        ("open new tab", .key("cmd+t")),
+        ("Go to new tab", .key("cmd+t")),
         ("reload the page", .key("cmd+r")),
     ])
     func matches(text: String, command: InstantCommand) {
@@ -60,8 +62,14 @@ struct InstantTests {
         #expect(Instant.match(text, apps: Self.apps) == .open(app))
     }
 
+    @Test(arguments: ["open vs code", "Open VSCode.", "open visual studio code"])
+    func vsCodeIsFoundByItsShortName(text: String) {
+        #expect(Instant.match(text, apps: Self.apps + ["Visual Studio Code"]) == .open("Visual Studio Code"))
+        #expect(Instant.match(text, apps: Self.apps) == nil)
+    }
+
     @Test(arguments: [
-        "open northwind", "open something else", "open orbit and write a note", "open the file I sent yesterday", "open",
+        "open northwind","open something else", "open orbit and write a note", "open the file I sent yesterday", "open",
     ])
     func unclearOrLongerOpenRequestsGoToTheModel(text: String) {
         #expect(Instant.match(text, apps: Self.apps) == nil)

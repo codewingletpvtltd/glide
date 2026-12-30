@@ -141,20 +141,24 @@ final class LoginShell: @unchecked Sendable {
     func environment(cancel: Codex.Cancel? = nil) -> [String: String] {
         if Thread.isMainThread { return known }
         if let current { return current }
-        return reading.withLock {
-            if let current { return current }
-            let found = read(cancel)
-            return lock.withLock {
-                if !found.env.isEmpty, !found.partial {
-                    kept = found.env
-                    fresh = true
-                    failedAt = nil
-                } else if cancel?.isCancelled != true {
-                    if kept.isEmpty { kept = found.env }
-                    failedAt = Date()
-                }
-                return kept
+        // Another caller's read can take 20 seconds, and a stop must not wait for it.
+        while !reading.try() {
+            if cancel?.isCancelled == true { return known }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        defer { reading.unlock() }
+        if let current { return current }
+        let found = read(cancel)
+        return lock.withLock {
+            if !found.env.isEmpty, !found.partial {
+                kept = found.env
+                fresh = true
+                failedAt = nil
+            } else if cancel?.isCancelled != true {
+                if kept.isEmpty { kept = found.env }
+                failedAt = Date()
             }
+            return kept
         }
     }
 
@@ -186,6 +190,9 @@ enum Providers {
             if fixed == .claude { lock.withLock { claudeLimitedUntil = nil } }
             if fixed == .custom, Prefs.customURL.isEmpty || Prefs.customModel.isEmpty {
                 throw GlideError("Enter your custom server's address and model name in Settings > AI.")
+            }
+            if fixed == .custom, isExposed(Prefs.customURL), Keychain.saved(service: "Glide custom endpoint") != nil {
+                throw GlideError("Your custom server's address starts with http, which would send your key unprotected. Change it to https in Settings > AI.")
             }
             if fixed == .claude { try requireKey(claudeConnection()) }
             guard let path = place(fixed) else {
@@ -372,7 +379,7 @@ enum Providers {
     /// Puts what a failed task said about the connection into its last check. False when it says nothing about that.
     static func remember(_ failure: String, in last: inout Detection, profile: Bool) -> Bool {
         switch failure {
-        case FriendlyError.signedOut: (last.problem, last.trouble, last.reason) = (.signedOut, nil, nil)
+        case FriendlyError.signedOut, FriendlyError.antigravitySignedOut: (last.problem, last.trouble, last.reason) = (.signedOut, nil, nil)
         case FriendlyError.update: (last.problem, last.trouble, last.reason) = (.outdated, nil, nil)
         case FriendlyError.keyRefused: note(.rejected, in: &last)
         case FriendlyError.bedrockRefused: note(profile ? .awsSignedOut : .rejected, in: &last)
@@ -505,7 +512,7 @@ enum Providers {
                 guard !Prefs.customURL.isEmpty, !Prefs.customModel.isEmpty else { return found.problem = .notSetUp }
                 let token = customToken
                 if token.isEmpty, hasKey(.custom) { return note(.keychainRefused, in: &found) }
-                let outcome = KeyCheck.run(.server(address: Prefs.customURL, key: token, model: Prefs.customModel), cancel: cancel)
+                let outcome = accepting(memory.vouched(.custom), in: KeyCheck.run(.server(address: Prefs.customURL, key: token, model: Prefs.customModel), cancel: cancel))
                 switch outcome {
                 case .insecure where !token.isEmpty: note(outcome, in: &found)
                 // Set up before Glide tested servers: any answer counted then, and the first task says what is wrong.
@@ -536,6 +543,12 @@ enum Providers {
         }
     }
 
+    /// `outcome`, but a model the user kept with "Save anyway" counts as there.
+    static func accepting(_ vouched: String?, in outcome: KeyCheck.Outcome) -> KeyCheck.Outcome {
+        if case .noModel(let name) = outcome, name == vouched { return .works([]) }
+        return outcome
+    }
+
     /// What a test of a key, server or AWS account means for the connection.
     static func note(_ outcome: KeyCheck.Outcome, in found: inout Detection) {
         switch outcome {
@@ -562,7 +575,8 @@ enum Providers {
         if setup.signIn == .apiKey {
             let key = savedKey(.bedrock)
             if key.isEmpty, hasKey(.bedrock) { return note(.keychainRefused, in: &found) }
-            return note(KeyCheck.run(.bedrock(key: key, region: setup.region, model: setup.model, fastModel: setup.fastModel), cancel: cancel), in: &found)
+            let outcome = KeyCheck.run(.bedrock(key: key, region: setup.region, model: setup.model, fastModel: setup.fastModel), cancel: cancel)
+            return note(accepting(memory.vouched(.bedrock), in: outcome), in: &found)
         }
         guard !setup.profile.isEmpty else {
             found.problem = .notSetUp
@@ -834,6 +848,7 @@ enum Providers {
             }
             let env = parseEnvironment(String(decoding: data, as: UTF8.self))
             if !env.isEmpty { return LoginShell.Read(env: env, partial: partial) }
+            partial = true
         }
         return LoginShell.Read()
     }
@@ -1050,8 +1065,7 @@ enum Providers {
     /// user's own Claude sign-in to that server. The key is never sent over plain http outside the local network.
     static func customEnvironment(url: String, model: String, token: String) -> [String: String] {
         let address = KeyCheck.address(url) ?? url
-        let exposed = URL(string: address).map { $0.scheme == "http" && !KeyCheck.isLocal($0.host ?? "") } ?? false
-        let token = exposed ? "" : token
+        let token = isExposed(url) ? "" : token
         return managed.merging([
             "ANTHROPIC_BASE_URL": address,
             "ANTHROPIC_AUTH_TOKEN": token.isEmpty ? "none" : token,
@@ -1061,6 +1075,11 @@ enum Providers {
             "ANTHROPIC_SMALL_FAST_MODEL": model,
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         ]) { $1 }
+    }
+
+    /// Plain http outside the local network.
+    static func isExposed(_ url: String) -> Bool {
+        URL(string: KeyCheck.address(url) ?? url).map { $0.scheme == "http" && !KeyCheck.isLocal($0.host ?? "") } ?? false
     }
 
     // MARK: The custom server's key, kept in the Keychain
@@ -1124,7 +1143,7 @@ final class StderrLog {
     private static let longestLine = 65_536
 
     init(_ name: String, in folder: URL? = nil) {
-        let dir = folder ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Glide")
+        let dir = folder ?? Journal.logs
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         url = dir.appendingPathComponent("\(name).log")
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in

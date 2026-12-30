@@ -29,6 +29,17 @@ enum HealthStatus {
         case .skipped: return "SKIPPED"
         }
     }
+
+    /// What VoiceOver says for the symbol beside an item.
+    var spoken: String {
+        switch self {
+        case .ok: return "Works"
+        case .warn: return "Check this"
+        case .fail: return "Doesn't work"
+        case .running: return "Checking"
+        case .skipped: return "Skipped"
+        }
+    }
 }
 
 struct HealthItem: Identifiable, @unchecked Sendable {
@@ -68,6 +79,8 @@ extension Prefs {
 final class HealthCheck: ObservableObject {
     @Published private(set) var items: [HealthItem] = []
     @Published private(set) var running = false
+    /// Rows the user answered macOS about while another check ran.
+    private var waiting: [String] = []
 
     /// Keys App.swift could not register because another app has them: GlideAction raw values, or `askKeyID`.
     nonisolated(unsafe) static var bindFailures: Set<String> = []
@@ -89,14 +102,15 @@ final class HealthCheck: ObservableObject {
             { [weak self] in Task { @MainActor in await self?.recheck(id) } }
         }
         return [
-            ("system", "This Mac", { Self.system() }),
+            ("power", "Glide", { Self.power() }),
+            ("system","This Mac", { Self.system() }),
             // A slow shell profile alone may take 15 seconds, and each command after it 10 or 20.
             ("ai", "AI connection", {await Self.limited(45, "Something that runs each time Terminal opens may be slow.") { await Self.ai() } }),
             ("microphone", "Microphone", { await Self.microphone(again: again("microphone")) }),
             ("speech", "Speech recognition", { Self.speech(again: again("speech")) }),
             ("models", "Speech models", { Self.models() }),
             ("speaker", "Speaker", { Self.speaker() }),
-            ("accessibility", "Accessibility and keys", { Self.accessibility() }),
+            ("accessibility", "\(ControlPage.current.title) and keys", { Self.accessibility() }),
             ("screen", "Screen Recording", { await Self.screen() }),
             ("shortcuts", "Shortcuts", { Self.shortcuts() }),
             ("keyboard", "Keyboard layout", { Self.keyboard() }),
@@ -105,9 +119,13 @@ final class HealthCheck: ObservableObject {
 
     /// One row again, in its place, after the user answered macOS's question.
     private func recheck(_ id: String) async {
-        guard !running, let i = items.firstIndex(where: { $0.id == id }), let (_, title, check) = checks.first(where: { $0.0 == id }) else { return }
+        guard !running else {
+            if !waiting.contains(id) { waiting.append(id) }
+            return
+        }
+        guard let i = items.firstIndex(where: { $0.id == id }), let (_, title, check) = checks.first(where: { $0.0 == id }) else { return }
         running = true
-        defer { running = false }
+        defer { ended() }
         items[i] = HealthItem(id: id, title: title, .running, "Checking…")
         var result = await check()
         result.id = id
@@ -115,10 +133,17 @@ final class HealthCheck: ObservableObject {
         items[i] = result
     }
 
+    private func ended() {
+        running = false
+        guard !waiting.isEmpty else { return }
+        let id = waiting.removeFirst()
+        Task { await recheck(id) }
+    }
+
     func run() async {
         guard !running else { return }
         running = true
-        defer { running = false }
+        defer { ended() }
         let checks = checks
         // Every row is there from the start, so none is pushed down while they fill in.
         items = checks.map { HealthItem(id: $0.0, title: $0.1, .running, "Checking…") }
@@ -229,6 +254,12 @@ final class HealthCheck: ObservableObject {
 
     // MARK: Checks
 
+    nonisolated static func power(_ power: Power = .saved, at now: Date = Date()) -> HealthItem {
+        guard !power.assistantActive(at: now) else { return HealthItem(.ok, "The assistant is on.") }
+        return HealthItem(.warn, "\(Shortcuts.offState(power, at: now)), so Glide doesn't do tasks now.", fix: "Turn it on in Settings > General.",
+                          actionTitle: "Open General settings", action: settings(.general))
+    }
+
     private static func system() -> HealthItem {
         var arm: Int32 = 0, translated: Int32 = 0
         var size = MemoryLayout<Int32>.size
@@ -314,7 +345,7 @@ final class HealthCheck: ObservableObject {
 
     private static func microphone(again: @escaping @Sendable () -> Void) async -> HealthItem {
         let pane = open(privacy + "Privacy_Microphone")
-        guard let device = AVCaptureDevice.default(for: .audio)?.localizedName else {
+        guard AVCaptureDevice.default(for: .audio) != nil else {
             return HealthItem(.warn, "This Mac has no microphone, so you can only type to Glide.",
                               fix: "To talk to Glide, plug in a microphone or connect a headset, then check again.")
         }
@@ -332,28 +363,42 @@ final class HealthCheck: ObservableObject {
         return await limited {
             let r = await offMain { captureOneSecond() }
             let technical = "\(Int(r.rate / 1000)) kHz, \(r.buffers) buffers\(r.error.map { ", \($0)" } ?? "")"
+            func problem(_ status: HealthStatus, _ detail: String, fix: String) -> HealthItem {
+                // Sound settings show the Mac's own microphone, which is not the one Glide uses here.
+                guard !r.redirected else {
+                    return HealthItem(status, "\(r.name). \(detail)", fix: "Check its mute switch, or pick another microphone in Settings > Voice.",
+                                      technical: technical, actionTitle: "Open Voice settings", action: settings(.voice))
+                }
+                return HealthItem(status, "\(r.name). \(detail)", fix: fix, technical: technical, action: open(soundPane))
+            }
             if r.error != nil {
-                return HealthItem(.fail, "\(device). The microphone could not start.",
-                                  fix: "Pick another input in System Settings > Sound > Input, or unplug and replug the microphone.",
-                                  technical: technical, action: open(soundPane))
+                return problem(.fail, "The microphone could not start.",
+                               fix: "Pick another input in System Settings > Sound > Input, or unplug and replug the microphone.")
             }
             if r.buffers == 0 {
-                return HealthItem(.fail, "\(device). The microphone sent nothing in one second.",
-                                  fix: "Pick another input in System Settings > Sound > Input, then restart Glide.",
-                                  technical: technical, action: open(soundPane))
+                return problem(.fail, "The microphone sent nothing in one second.",
+                               fix: "Pick another input in System Settings > Sound > Input, then reopen Glide.")
             }
             if r.peak == 0 {
-                return HealthItem(.fail, "\(device). Your microphone sends no sound: it is muted, blocked or the input volume is at zero.",
-                                  fix: "Raise the input volume in System Settings > Sound > Input, and check any mute switch on the microphone.",
-                                  technical: technical, action: open(soundPane))
+                return problem(.fail, "Your microphone sends no sound: it is muted, blocked or the input volume is at zero.",
+                               fix: "Raise the input volume in System Settings > Sound > Input, and check any mute switch on the microphone.")
             }
             if r.peak < 0.001 {
-                return HealthItem(.warn, "\(device). The microphone sends almost no sound.",
-                                  fix: "Raise the input volume in System Settings > Sound > Input, or move closer to the microphone.",
-                                  technical: technical, action: open(soundPane))
+                return problem(.warn, "The microphone sends almost no sound.",
+                               fix: "Raise the input volume in System Settings > Sound > Input, or move closer to the microphone.")
             }
-            return HealthItem(.ok, "\(device). Heard sound in a one-second test.", technical: technical)
+            return HealthItem(.ok, "\(r.name). Heard sound in a one-second test.", technical: technical)
         }
+    }
+
+    private struct Capture {
+        var buffers = 0
+        var peak: Float = 0
+        var rate = 0.0
+        var error: String?
+        let name: String
+        /// Glide uses this microphone instead of the Mac's own choice.
+        let redirected: Bool
     }
 
     private final class Level: @unchecked Sendable {
@@ -362,12 +407,18 @@ final class HealthCheck: ObservableObject {
         var peak: Float = 0
     }
 
-    /// Listens for one second with its own engine, so it never touches the one Glide listens with.
-    private nonisolated static func captureOneSecond() -> (buffers: Int, peak: Float, rate: Double, error: String?) {
+    /// Listens for one second to the microphone Glide uses, with its own engine, so it never touches the one Glide listens with.
+    private nonisolated static func captureOneSecond() -> Capture {
         let engine = AVAudioEngine()
         let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else { return (0, 0, 0, "no input device") }
+        let microphone = AudioRoute.redirect(input)
+        let format = AudioRoute.format(of: input, redirected: microphone != nil)
+        var result = Capture(name: AudioRoute.microphoneName(microphone), redirected: microphone != nil)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            result.error = "no input device"
+            return result
+        }
+        result.rate = format.sampleRate
         let level = Level()
         defer {
             engine.stop()
@@ -387,9 +438,13 @@ final class HealthCheck: ObservableObject {
                 }
                 try engine.start()
             }
-        } catch { return (0, 0, format.sampleRate, error.localizedDescription) }
+        } catch {
+            result.error = error.localizedDescription
+            return result
+        }
         Thread.sleep(forTimeInterval: 1)
-        return level.lock.withLock { (level.buffers, level.peak, format.sampleRate, nil) }
+        (result.buffers, result.peak) = level.lock.withLock { (level.buffers, level.peak) }
+        return result
     }
 
     private static func speech(again: @escaping @Sendable () -> Void) -> HealthItem {
@@ -407,7 +462,7 @@ final class HealthCheck: ObservableObject {
         }
         let language = Prefs.language
         let name = Locale.current.localizedString(forIdentifier: language) ?? language
-        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: language)) else {
+        guard let recognizer = AppleRecogniser.of(language, for: .status) else {
             return HealthItem(.fail, "macOS can't turn \(name) into text.", fix: "Pick another language in Settings > Voice.",
                               actionTitle: "Open Voice settings", action: settings(.voice))
         }
@@ -454,13 +509,15 @@ final class HealthCheck: ObservableObject {
 
     private static func speaker() -> HealthItem {
         let voices = AVSpeechSynthesisVoice.speechVoices().count
-        let spoken = Prefs.speakReplies ? "" : " Spoken replies are off in Settings > Voice."
+        guard Prefs.speakReplies else {
+            return HealthItem(.ok, "\(outputDevice().map { "\($0.name). " } ?? "")Not needed: Answer out loud is off in Settings > Voice.")
+        }
         guard let out = outputDevice() else {
             return HealthItem(.fail, "No speaker or headphones are connected, so Glide cannot talk.",
                               fix: "Connect a speaker or pick an output in System Settings > Sound.", action: open(soundPane))
         }
         let volume = out.volume.map { ", volume \(Int($0 * 100))%" } ?? ""
-        let detail = "\(out.name)\(volume). \(voices) Mac voices installed.\(spoken)"
+        let detail = "\(out.name)\(volume). \(voices) Mac voices installed."
         if out.muted == true {
             return HealthItem(.fail, detail + " Your Mac's sound is muted.",
                               fix: "Press the volume-up key, or unmute in System Settings > Sound.", action: open(soundPane))
@@ -505,18 +562,25 @@ final class HealthCheck: ObservableObject {
         return (label, muted, volume)
     }
 
-    private static func accessibility() -> HealthItem {
-        guard AXIsProcessTrusted() else {
-            return HealthItem(.fail, "Glide is not allowed to use Accessibility, so it cannot click, type or notice your voice typing key.",
-                              fix: "Turn on Glide in System Settings > Privacy & Security > Accessibility.",
-                              action: Permission.all.first { $0.title == "Accessibility" }?.request)
+    static func controlProblem(_ grant: ControlGrant, page: ControlPage = .current) -> HealthItem? {
+        let ask = Permission.all.first { $0.title == "Accessibility" }?.request
+        switch grant {
+        case .full: return nil
+        case .someApps:
+            return HealthItem(.fail, "Glide may control only some apps, so it cannot click, type or notice your voice typing key.", fix: page.addAgain, action: ask)
+        case .off:
+            return HealthItem(.fail, "Glide is not allowed to use \(page.title), so it cannot click, type or notice your voice typing key.", fix: page.turnOn, action: ask)
         }
+    }
+
+    private static func accessibility() -> HealthItem {
+        if let problem = controlProblem(AXAccess.controlGrant()) { return problem }
         let mask = CGEventMask(1 << CGEventType.keyDown.rawValue) | CGEventMask(1 << CGEventType.flagsChanged.rawValue)
         guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
                                           eventsOfInterest: mask, callback: { _, _, event, _ in Unmanaged.passUnretained(event) },
                                           userInfo: nil) else {
-            return HealthItem(.fail, "Accessibility is on, but macOS still blocks Glide from noticing keys.",
-                              fix: "In System Settings > Privacy & Security > Accessibility, remove Glide with the minus button, add it again, then restart Glide.",
+            return HealthItem(.fail, "\(ControlPage.current.title) is on, but macOS still blocks Glide from noticing keys.",
+                              fix: ControlPage.current.addAgain,
                               action: open(privacy + "Privacy_Accessibility"))
         }
         CFMachPortInvalidate(tap)
@@ -532,7 +596,7 @@ final class HealthCheck: ObservableObject {
         let pane = open(privacy + "Privacy_ScreenCapture")
         guard CGPreflightScreenCaptureAccess() else {
             return HealthItem(.fail, "Glide is not allowed to record the screen, so it cannot see what you see.",
-                              fix: "Turn on Glide in System Settings > Privacy & Security > \(screenPane), then restart Glide.",
+                              fix: "Turn on Glide in System Settings > Privacy & Security > \(screenPane), then reopen Glide.",
                               action: Permission.all.first { $0.title == "Screen Recording" }?.ask)
         }
         return await limited {
@@ -551,7 +615,7 @@ final class HealthCheck: ObservableObject {
                 return HealthItem(.ok, "Allowed. Took a small test picture of your screen (\(image.width)×\(image.height)); it was not kept.")
             } catch {
                 return HealthItem(.fail, "Screen Recording is on, but Glide couldn't take a test picture of your screen.",
-                                  fix: "In System Settings > Privacy & Security > \(screenPane), turn Glide off and on again, then restart Glide.",
+                                  fix: "In System Settings > Privacy & Security > \(screenPane), turn Glide off and on again, then reopen Glide.",
                                   technical: error.localizedDescription, action: pane)
             }
         }
@@ -576,7 +640,8 @@ final class HealthCheck: ObservableObject {
 
     private static func keyboard() -> HealthItem {
         guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
-            return HealthItem(.ok, "Could not read the keyboard layout.")
+            return HealthItem(.warn, "Glide could not tell which keyboard layout you use, so it can't say whether your shortcuts will work.",
+                              fix: "Choose a layout in System Settings > Keyboard > Input Sources, then check again.")
         }
         let name = TISGetInputSourceProperty(source, kTISPropertyLocalizedName)
             .map { Unmanaged<CFString>.fromOpaque($0).takeUnretainedValue() as String } ?? "Unknown"
@@ -589,7 +654,7 @@ final class HealthCheck: ObservableObject {
 /// Setup for Codex the way `ClaudeTerminal` does it for Claude: a page to install from, and a Terminal window that signs in.
 enum CodexTerminal {
     static func openInstallPage() {
-        if let page = URL(string: "https://github.com/openai/codex") { NSWorkspace.shared.open(page) }
+        if let page = URL(string: "https://developers.openai.com/codex/cli") { NSWorkspace.shared.open(page) }
     }
 
     static func signIn() { ClaudeTerminal.open("codex", ["login"], file: "sign-in-codex.command") }
@@ -621,6 +686,7 @@ struct HealthCheckSection: View {
                 }
                 .buttonStyle(.glideSecondary)
                 .disabled(health.items.isEmpty || health.running)
+                .help(health.running ? "Wait until the check is done" : health.items.isEmpty ? "Run the check first" : "")
             }
             .padding(DS.Space.m)
         }
@@ -666,5 +732,7 @@ struct HealthCheckSection: View {
             StateSymbol(name: glyph.name, key: status).foregroundStyle(glyph.tint)
             if status == .running { ProgressView().controlSize(.small) }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(status.spoken)
     }
 }

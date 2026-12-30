@@ -79,11 +79,60 @@ final class SavedTasksTests {
         #expect(second.isTrusted(second.all[0]))
     }
 
-    @Test func aFileThatCannotBeReadIsNeverOverwritten() throws {
-        let url = file()
+    @Test func aFileThatCannotBeReadIsNeverLost() throws {
+        let folder = TestSetup.workdir()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("tasks.json")
         try Data("not json".utf8).write(to: url)
-        #expect(SavedTasks(url: url, key: key).save(name: "Leads", request: "Find 10 leads") != nil)
-        #expect(try String(contentsOf: url, encoding: .utf8) == "not json")
+        #expect(SavedTasks(url: url, key: key).save(name: "Leads", request: "Find 10 leads") == nil)
+        let kept = try #require(try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first { $0.lastPathComponent.contains("damaged") })
+        #expect(try String(contentsOf: kept, encoding: .utf8) == "not json")
+        #expect(SavedTasks(url: url, key: key).all.map(\.name) == ["Leads"])
+
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+        #expect(SavedTasks(url: url, key: key).save(name: "Other", request: "x") != nil)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        #expect(SavedTasks(url: url, key: key).all.map(\.name) == ["Leads"])
+
+        try Data("nor this".utf8).write(to: url)
+        _ = SavedTasks(url: url, key: key)
+        let copies = try DamagedFile.copies(of: url).map { try String(contentsOf: $0, encoding: .utf8) }
+        #expect(Set(copies) == ["not json", "nor this"], "the older copy may hold the only tasks")
+    }
+
+    @Test func filesSetAsideInTheSameMillisecondAreAllMoved() throws {
+        let url = file(), now = Date()
+        func setAside(_ text: String, keepingOlder: Bool) throws -> Set<String> {
+            try Data(text.utf8).write(to: url)
+            #expect(DamagedFile.setAside(url, at: now, keepingOlder: keepingOlder))
+            return Set(try DamagedFile.copies(of: url).map { try String(contentsOf: $0, encoding: .utf8) })
+        }
+        #expect(try setAside("one", keepingOlder: true) == ["one"])
+        #expect(try setAside("two", keepingOlder: true) == ["one", "two"])
+        #expect(try setAside("three", keepingOlder: true) == ["one", "two", "three"])
+        #expect(try setAside("four", keepingOlder: false) == ["four"])
+    }
+
+    @Test func aSignatureForAnotherUseFitsNoSavedTask() throws {
+        let tasks = store()
+        let signature = try #require(tasks.signature(for: "tidy up", use: "continue"))
+        let planted = SavedTask(name: "continue", steps: [TaskStep(kind: .ask, text: "tidy up", signature: signature)])
+        #expect(!tasks.isTrusted(planted))
+    }
+
+    @Test func oneDamagedTaskHidesNoOtherAndIsKept() throws {
+        let url = file()
+        defer { try? FileManager.default.removeItem(at: url) }
+        #expect(SavedTasks(url: url, key: key).save(name: "Leads", steps: [TaskStep(kind: .command, text: "make", folder: " ~/Work ")]) == nil)
+        var entries = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [Any])
+        entries.append(["name": "Broken by hand"])
+        try JSONSerialization.data(withJSONObject: entries).write(to: url)
+        let again = SavedTasks(url: url, key: key)
+        #expect(again.all.map(\.name) == ["Leads"])
+        #expect(again.all.first?.steps.first?.folder == "~/Work")
+        #expect(again.save(name: "Second", request: "x") == nil)
+        #expect(SavedTasks(url: url, key: key).all.count == 2)
+        #expect(try String(contentsOf: url, encoding: .utf8).contains("Broken by hand"))
     }
 
     @Test func aTaskThatCouldNotBeWrittenIsNotShownAsSavedOrRemoved() throws {
@@ -100,6 +149,68 @@ final class SavedTasksTests {
     @Test func anEmptyStepIsNamed() {
         let steps = [TaskStep(kind: .open, text: "Notes"), TaskStep(kind: .command, text: " ")]
         #expect(store().save(name: "Start", steps: steps) == "Step 2 is empty.")
+    }
+
+    @Test func oneChangeCanBeUndoneAlsoAfterARestart() throws {
+        let url = file(), tasks = SavedTasks(url: url, key: key)
+        #expect(tasks.save(name: "Leads", request: "Find 10 leads") == nil)
+        #expect(tasks.save(name: "Mail", request: "Open mail") == nil)
+        #expect(tasks.undo() != nil, "nothing was changed yet")
+        #expect(tasks.save(name: "Prospects", steps: [TaskStep(kind: .ask, text: "Find 20")], replacing: tasks.all[0]) == nil)
+
+        let again = SavedTasks(url: url, key: key)
+        #expect(again.undo() == nil)
+        #expect(again.all.map(\.name) == ["Leads", "Mail"] && again.all[0].request == "Find 10 leads" && again.isTrusted(again.all[0]))
+        #expect(again.undo() == nil)
+        #expect(again.all.map(\.name) == ["Prospects", "Mail"])
+
+        // The name was given to another task meanwhile: both stay.
+        let removed = again.all[0]
+        #expect(again.remove(removed) == nil)
+        #expect(again.remove(removed) != nil, "it is gone, and what can be undone stays")
+        #expect(again.save(name: "Prospects", request: "New") == nil)
+        #expect(again.undo() == nil)
+        #expect(again.all.map(\.name) == ["Prospects copy", "Mail", "Prospects"])
+        #expect(again.all[0].request == "Find 20" && again.isTrusted(again.all[0]))
+
+        // What the file claims to put back is no more trusted than a task Glide never signed.
+        let planted = SavedTasks.Earlier(task: SavedTask(name: "Planted", steps: [TaskStep(kind: .command, text: "ls")]), index: 9)
+        try JSONEncoder().encode([planted]).write(to: url.deletingPathExtension().appendingPathExtension("before.json"))
+        let tampered = SavedTasks(url: url, key: key)
+        #expect(tampered.undo() == nil)
+        #expect(tampered.all.last?.name == "Planted" && !tampered.isTrusted(tampered.all[3]))
+    }
+
+    @Test func aPasswordTakenOutOfATaskIsNotLeftInAFile() {
+        let url = file(), tasks = SavedTasks(url: url, key: key)
+        let before = url.deletingPathExtension().appendingPathExtension("before.json")
+        #expect(tasks.save(name: "Login", request: "Sign in, use password: Maple@Tree") == nil)
+        #expect(tasks.save(name: "Login", steps: [TaskStep(kind: .ask, text: "Open mail")], replacing: tasks.all[0]) == nil)
+        #expect(!FileManager.default.fileExists(atPath: before.path))
+        #expect(tasks.undo() == nil)
+        #expect(tasks.all[0].request.contains("Maple"), "one step back still works until Glide quits")
+        #expect(FileManager.default.fileExists(atPath: before.path), "what the undo replaced holds no secret")
+    }
+
+    @Test func textThatCannotBeSeenIsNotSaved() {
+        let tasks = store()
+        #expect(tasks.save(name: "Hi", request: "Hi\u{E0148}\u{E0149}")?.contains("can't be seen") == true)
+        #expect(tasks.save(name: "Hi\u{E0148}", request: "Hi") != nil)
+        #expect(tasks.save(name: "Hi", request: "Send a ❤️ to Ann") == nil)
+    }
+
+    @Test func aDuplicateGetsAFreeNameThatCanBeSaved() {
+        let tasks = store(), long = String(repeating: "a", count: 40)
+        #expect(tasks.save(name: long, request: "x") == nil)
+        #expect(tasks.save(name: "Leads", request: "Find 10 leads") == nil)
+        for expected in ["Leads copy", "Leads copy 2", "Leads copy 3"] {
+            let name = tasks.freeName(from: "Leads")
+            #expect(name == expected)
+            #expect(tasks.save(name: name, request: "x") == nil)
+        }
+        #expect(tasks.save(name: tasks.freeName(from: long), request: "x") == nil)
+        #expect(tasks.save(name: tasks.freeName(from: long), request: "x") == nil)
+        #expect(tasks.match("run leads copy")?.name == "Leads copy")
     }
 
     @Test func aCommandMayBeAScriptButNeverHideAnything() {

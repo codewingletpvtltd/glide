@@ -73,7 +73,7 @@ struct FriendlyErrorTests {
     @Test func chatLeavesOutWhatItsButtonDoes() {
         #expect(FriendlyError.inChat(FriendlyError.signedOut) == "Claude isn't signed in.")
         #expect(FriendlyError.inChat(FriendlyError.message(for: "You've hit your limit")) == "You've hit your Claude usage limit. It resets later.")
-        #expect(FriendlyError.inChat(FriendlyError.offline) == "No internet connection.")
+        #expect(FriendlyError.inChat(FriendlyError.offline) == "No internet connection. Check your Wi-Fi.")
         #expect(FriendlyError.inChat("Glide closed before this finished.") == "Glide closed before this finished.")
     }
 
@@ -163,14 +163,16 @@ struct FriendlyErrorTests {
     @Test func otherKnownFailures() {
         #expect(FriendlyError.message(for: "There's an issue with the selected model (opus). It may not exist or you may not have access to it.")
             .hasPrefix("This Claude plan doesn't include that model"))
-        #expect(FriendlyError.message(for: "getaddrinfo ENOTFOUND api.anthropic.com") == "No internet connection")
+        #expect(FriendlyError.message(for: "API Error: 400 prompt is too long: 1200000 tokens > 1000000 maximum").contains("too long for Claude"))
+        #expect(FriendlyError.message(for: "getaddrinfo ENOTFOUND api.anthropic.com") == FriendlyError.offline)
         #expect(FriendlyError.message(for: "error: unknown option '--permission-prompts=none'") == FriendlyError.update)
     }
 
     @Test(arguments: [
         ("API Error: 529 Overloaded", true), ("API Error: 500 Internal server error", true), ("read ECONNRESET", true),
         ("Request timed out.", true), ("API Error: 429 rate_limit_error", false), ("You've hit your limit · resets 3pm", false),
-        ("Claude isn't signed in", false), ("The page would not load.", false),
+        ("Claude isn't signed in", false), ("The page would not load.", false), ("API Error: 408 Request timed out", true),
+        ("API Error: 401 The sign-in request timed out", false),
     ])
     func onlyPassingFailuresAreRetried(text: String, transient: Bool) {
         #expect(FriendlyError.transient(text) == transient)

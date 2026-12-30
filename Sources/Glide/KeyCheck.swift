@@ -176,6 +176,9 @@ enum KeyCheck {
             let host = URL(string: "http://\(text)")?.host ?? ""
             text = (isLocal(host) ? "http://" : "https://") + text
         }
+        if let origin = text.range(of: "^[^:]+://[^/?#]*", options: .regularExpression) {
+            text.replaceSubrange(origin, with: text[origin].lowercased())
+        }
         while text.hasSuffix("/") { text.removeLast() }
         for ending in ["/v1/messages", "/v1"] where text.hasSuffix(ending) { text.removeLast(ending.count) }
         guard let url = URL(string: text), ["http", "https"].contains(url.scheme ?? ""), let host = url.host, !host.isEmpty,

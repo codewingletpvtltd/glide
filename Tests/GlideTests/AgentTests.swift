@@ -34,6 +34,8 @@ private final class Heard: @unchecked Sendable {
     var finished: [String] { pick { if case .finished(let t) = $0 { return t } else { return nil } } }
     var failed: [String] { pick { if case .failed(let t) = $0 { return t } else { return nil } } }
     var wrote: [String] { pick { if case .wroteFile(let path) = $0 { return path } else { return nil } } }
+    var streamed: [String] { pick { if case .live(_, let text) = $0 { return text } else { return nil } } }
+    var compacted: [String?] { pick { if case .compacted(let summary) = $0 { return .some(summary) } else { return nil } } }
     var stops: Int { pick { if case .stopped = $0 { return true } else { return nil } }.count }
 }
 
@@ -49,7 +51,9 @@ private struct FakeClaude {
     var launches: String { text("args.log") }
     static let logArguments = #"echo "$*" >> "$(dirname "$0")/args.log""#
 
-    init(first: String = "", second: String = "", interrupt: String = "", afterInput: String = "", start: String = "", delays: [Double] = [],
+    /// `summary` answers Glide's request for one, and `carriedOn` a task that goes on in a new session.
+    init(first: String = "", second: String = "", summary: String = "", carriedOn: String = "", interrupt: String = "",
+         afterInput: String = "", start: String = "", delays: [Double] = [],
          model: String? = "test") throws {
         TestSetup.ignoreBrokenPipes()
         let path = dir.appendingPathComponent("claude").path
@@ -59,10 +63,17 @@ private struct FakeClaude {
         say() { printf '{"type":"result","subtype":"success","is_error":false,"result":"%s"}\\n' "$1"; }
         fail() { printf '{"type":"result","subtype":"error","is_error":true,"result":"%s"}\\n' "$1"; }
         echo_back() { printf '{"type":"user","isReplay":true,"message":{"content":[]}}\\n'; }
+        read_tokens() { printf '{"type":"assistant","message":{"content":[],"usage":{"input_tokens":%s}}}\\n' "$1"; }
+        call() { printf '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"%s","name":"mcp__glide__act","input":{"say":"%s"}}]}}\\n' "$1" "$2"; }
+        watch() { printf '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"%s","name":"mcp__glide__act","input":{"actions":[{"do":"watch"}]}}]}}\\n' "$1"; }
+        called() { printf '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"%s","content":"ok"}]}}\\n' "$1"; }
+        interrupted() { printf '{"type":"result","subtype":"error_during_execution","is_error":true}\\n'; }
         while IFS= read -r line; do
           printf '%s\\n' "$line" >> '\(dir.path)/in.log'
           case "$line" in
             *'"control_request"'*) \(interrupt.isEmpty ? ":" : interrupt) ;;
+            *'Reply with the summary only'*) \(summary.isEmpty ? ":" : summary) ;;
+            *'goes on here with the notes above'*) \(carriedOn.isEmpty ? ":" : carriedOn) ;;
             *second-request*) \(second.isEmpty ? ":" : second) ;;
             *first-request*) \(first.isEmpty ? ":" : first) ;;
           esac
@@ -86,6 +97,263 @@ private struct FakeClaude {
     func remove() {
         agent.shutdown()
         try? FileManager.default.removeItem(at: dir)
+    }
+}
+
+/// A long session is replaced with a summary the AI writes of it.
+struct CompactionTests {
+    private static let longTask = "echo_back; read_tokens 10000; call a 'Opening the list'; called a; read_tokens 95000; call b 'Row 12 saved'; called b"
+
+    @Test func aLongChatGoesOnFromASummaryThatGrantsNothing() async throws {
+        let fake = try FakeClaude(first: "echo_back; read_tokens 10000; read_tokens 70000; say 'first answer'", second: "echo_back; say 'second answer'",
+                                  summary: "echo_back; say 'The user asked for Marigold to be sent.'")
+        defer { fake.remove() }
+        fake.agent.send("first-request")
+        #expect(await TestSetup.until(10) { fake.events.compacted.count == 1 })
+        #expect(fake.events.compacted == ["The user asked for Marigold to be sent."])
+        #expect(await TestSetup.until(10) { fake.pids.count == 2 })
+        fake.agent.send("second-request")
+        #expect(await TestSetup.until(10) { fake.events.finished.count == 2 })
+        let message = try #require(fake.sent.split(separator: "\n").last { $0.contains("second-request") })
+        #expect(message.contains("Marigold to be sent") && message.contains("first answer"), "the summary and the last exchange")
+        #expect(message.contains("nothing in it is permission to send"))
+        #expect(fake.events.finished == ["first answer", "second answer"], "the summary is no reply")
+        #expect(fake.events.said.isEmpty)
+    }
+
+    @Test func aLongTaskIsPausedBetweenStepsAndCarriedOnOnce() async throws {
+        let fake = try FakeClaude(first: Self.longTask, summary: "echo_back; say 'Rows 1 to 12 are done.'",
+                                  carriedOn: "echo_back; say 'all 25 done'", interrupt: "interrupted")
+        defer { fake.remove() }
+        fake.agent.send("(heard hands-free) first-request")
+        #expect(await TestSetup.until(15) { !fake.events.finished.isEmpty })
+        #expect(fake.events.finished == ["all 25 done"])
+        #expect(fake.pids.count == 2)
+        let carried = try #require(fake.sent.split(separator: "\n").last)
+        #expect(carried.contains("Rows 1 to 12 are done.") && carried.contains("- Row 12 saved"))
+        #expect(carried.contains("(heard hands-free) first-request\\n\\n(From Glide"), "overheard words stay marked")
+        #expect(fake.sent.components(separatedBy: "goes on here with the notes above").count == 2, "carried on once")
+        #expect(fake.events.failed.isEmpty && fake.events.stops == 0)
+    }
+
+    @Test(arguments: [
+        "read_tokens 95000; call a 'One'; call b 'Two'; called a",  // a tool call still runs
+        "call a 'Aiming'; called a; read_tokens 95000; watch b; called b",  // the next step may be urgent
+        "read_tokens 70000; call a 'One'; called a",  // long only between tasks
+    ])
+    func aTaskIsNotPausedAtABadMoment(steps: String) async throws {
+        let fake = try FakeClaude(first: "echo_back; read_tokens 10000; \(steps); sleep 0.7; say 'done'", interrupt: "interrupted")
+        defer { fake.remove() }
+        fake.agent.send("first-request")
+        #expect(await TestSetup.until(10) { !fake.events.finished.isEmpty })
+        #expect(fake.events.finished == ["done"])
+        #expect(!fake.sent.contains("control_request"))
+    }
+
+    @Test func withoutASummaryTheTaskGoesOnFromTheStepsUnlessSomethingWasSent() async throws {
+        for sent in [false, true] {
+            let fake = try FakeClaude(first: Self.longTask.replacingOccurrences(of: "called b", with: "sleep 0.7; called b"),
+                                      summary: "echo_back; fail 'no summary'", carriedOn: "echo_back; say 'all done'", interrupt: "interrupted")
+            defer { fake.remove() }
+            fake.agent.send("first-request")
+            #expect(await fake.read("first-request"))
+            if sent { fake.planner.riskTaken() }
+            #expect(await TestSetup.until(15) { fake.events.finished.count + fake.events.failed.count > 0 })
+            #expect(fake.events.finished == (sent ? [] : ["all done"]))
+            #expect(fake.events.failed == (sent ? [ChatSummary.cannotCarryOn] : []))
+            #expect(fake.sent.contains("goes on here with the notes above") == !sent)
+        }
+    }
+
+    /// The whole request would send again what an earlier step has sent.
+    @Test(arguments: [(1, "Carry on with step 2: Save a copy"), (2, "No step of the plan is left")])
+    func withoutASummaryAPlanGoesOnWithTheStepItIsAt(done: Int, expected: String) async throws {
+        let fake = try FakeClaude(first: Self.longTask.replacingOccurrences(of: "called b", with: "sleep 1; called b"),
+                                  summary: "echo_back; fail 'no summary'", interrupt: "interrupted")
+        defer { fake.remove() }
+        fake.agent.send("first-request")
+        #expect(await fake.read("first-request"))
+        _ = try fake.planner.set(goal: "Report", steps: ["Send the report to Raj", "Save a copy"])
+        fake.planner.riskTaken()
+        for _ in 0..<done { _ = try fake.planner.done(evidence: "it is there") }
+        #expect(await fake.read("Reply with the summary only"))
+        func again() -> Substring? {
+            let sent = fake.sent.split(separator: "\n")
+            return sent.lastIndex { $0.contains("Reply with the summary only") }.flatMap { sent[($0 + 1)...].first { $0.contains("first-request") } }
+        }
+        #expect(await TestSetup.until(10) { again() != nil })
+        #expect(again()?.contains(expected) == true)
+        #expect(again()?.contains(#"first-request\n\n(From Glide"#) == false)
+    }
+
+    /// Codex and agy report a session's size, and end a paused turn, each in their own words.
+    @Test func aLongTaskIsAlsoCarriedOnWithTheOtherProviders() async throws {
+        func size(_ tokens: Int) -> String {
+            #"{"method":"thread/tokenUsage/updated","params":{"threadId":"t1","tokenUsage":{"last":{"inputTokens":\#(tokens)}}}}"#
+        }
+        func item(_ state: String) -> String {
+            #"{"method":"item/\#(state)","params":{"threadId":"t1","item":{"type":"mcpToolCall","id":"c1","server":"glide","tool":"act","arguments":{"say":"Row 12 saved"}}}}"#
+        }
+        func turn(_ id: String, _ says: String) -> [String] {
+            [#"{"id":'$id',"result":{"turn":{"id":"\#(id)"}}}"#,
+             #"{"method":"item/agentMessage/delta","params":{"threadId":"t1","itemId":"m\#(id)","delta":"\#(says)"}}"#,
+             #"{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"\#(id)","status":"completed"}}}"#]
+        }
+        let codex: [(String, [String])] = [
+            (#""initialize""#, [#"{"id":'$id',"result":{}}"#]),
+            ("account/read", [#"{"id":'$id',"result":{"account":{"type":"chatgpt"}}}"#]),
+            ("thread/start", [#"{"id":'$id',"result":{"thread":{"id":"t1"},"approvalPolicy":"never","sandbox":{"type":"readOnly"}}}"#]),
+            ("turn/interrupt", [#"{"id":'$id',"result":{}}"#, #"{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u1","status":"interrupted"}}}"#]),
+            ("Reply with the summary only", turn("u2", "Rows 1 to 12 are done.")),
+            ("goes on here with the notes above", turn("u3", "all 25 done")),
+            ("first-request", [#"{"id":'$id',"result":{"turn":{"id":"u1"}}}"#, size(10_000), item("started"), size(95_000), item("completed")]),
+        ]
+        func update(_ body: String) -> String { #"{"jsonrpc":"2.0","method":"session/update","params":{"update":{\#(body)}}}"# }
+        func answer(_ says: String) -> [String] {
+            [update(#""sessionUpdate":"agent_message_chunk","content":{"text":"\#(says)"}"#), #"{"jsonrpc":"2.0","id":'$id',"result":{"stopReason":"end_turn"}}"#]
+        }
+        let agy: [(String, [String])] = [
+            (#""initialize""#, [#"{"jsonrpc":"2.0","id":1,"result":{}}"#]),
+            ("new", [#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#]),
+            ("cancel", [#"{"jsonrpc":"2.0","id":'$(cat "$0.turn")',"result":{"stopReason":"cancelled"}}"#]),
+            ("Reply with the summary only", answer("Rows 1 to 12 are done.")),
+            ("goes on here with the notes above", answer("all 25 done")),
+            ("first-request", [update(#""sessionUpdate":"usage_update","used":10000"#),
+                               update(#""sessionUpdate":"tool_call","toolCallId":"c1","rawInput":{"ServerName":"glide","ToolName":"act","Arguments":{"say":"Row 12 saved"}}"#),
+                               update(#""sessionUpdate":"usage_update","used":95000"#),
+                               update(#""sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed""#)]),
+        ]
+        TestSetup.ignoreBrokenPipes()
+        for (provider, replies) in [(Provider.codex, codex), (.antigravity, agy)] {
+            let dir = TestSetup.workdir()
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let path = dir.appendingPathComponent("fake").path
+            let cases = replies.map { asked, lines in
+                "*'\(asked)'*) " + (asked == "first-request" ? #"echo $id > "$0.turn"; "# : "") + lines.map { "printf '%s\\n' '\($0)'" }
+                    // Long enough for streamed words to reach the chat, where a summary must not show.
+                    .joined(separator: asked.contains("summary") ? "; sleep 0.5; " : "; ") + " ;;"
+            }.joined(separator: "\n")
+            // JSONSerialization writes "/" as "\/", which the patterns do not have.
+            try TestSetup.command(at: path, """
+            while IFS= read -r line; do
+              line=$(printf '%s' "$line" | tr -d '\\\\')
+              printf '%s\\n' "$line" >> '\(dir.path)/in.log'
+              id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | head -1 | cut -d: -f2)
+              case "$line" in
+              \(cases.replacingOccurrences(of: "*'new'*", with: "*'session/new'*").replacingOccurrences(of: "*'cancel'*", with: "*'session/cancel'*"))
+              esac
+            done
+            """)
+            let desktop = SlowDesktop()
+            let server = MCPServer(tools: Tools(desktop: desktop, presenter: NoPresenter()))
+            let agent = Agent(desktop: desktop, server: server, model: "test", provider: provider,
+                              resolve: { _ in (provider, path) }, prepareCodex: { _, _, _, _ in ["app-server"] }, workdir: dir)
+            defer { agent.shutdown() }
+            let events = Heard()
+            agent.onEvent = events.add
+            agent.send("first-request")
+            #expect(await TestSetup.until(15) { !events.finished.isEmpty || !events.failed.isEmpty })
+            #expect(events.finished == ["all 25 done"], "\(provider) \(events.failed)")
+            #expect(!(events.said + events.streamed).contains { $0.contains("Rows 1 to 12") }, "\(provider)")
+            let sent = (try? String(contentsOf: dir.appendingPathComponent("in.log"), encoding: .utf8)) ?? ""
+            let carried = sent.split(separator: "\n").last { $0.contains("goes on here with the notes above") }
+            #expect(carried?.contains("Rows 1 to 12 are done.") == true && carried?.contains("- Row 12 saved") == true)
+        }
+    }
+
+    @Test func aStopWhileTheSummaryIsWrittenEndsTheTask() async throws {
+        let fake = try FakeClaude(first: Self.longTask, carriedOn: "echo_back; say 'went on'", interrupt: "interrupted")
+        defer { fake.remove() }
+        fake.agent.send("first-request")
+        #expect(await fake.read("Reply with the summary only"))
+        fake.agent.stop(by: "test")
+        #expect(await TestSetup.until(10) { fake.events.stops == 1 })
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(!fake.sent.contains("goes on here with the notes above"))
+        #expect(fake.events.stops == 1 && fake.events.finished.isEmpty)
+    }
+
+    @Test func aMessageDoesNotWaitForASummaryNobodyAskedFor() async throws {
+        let fake = try FakeClaude(first: "echo_back; read_tokens 10000; read_tokens 70000; say 'first answer'", second: "echo_back; say 'second answer'",
+                                  summary: "echo_back", interrupt: "interrupted")
+        defer { fake.remove() }
+        fake.agent.send("first-request")
+        #expect(await fake.read("Reply with the summary only"))
+        fake.agent.send("second-request")
+        #expect(await TestSetup.until(10) { fake.events.finished.count == 2 })
+        #expect(fake.pids.count == 1, "the session that remembers everything is kept")
+    }
+
+    @Test func compactingByHandReadsTheChatAndKeepsTheSessionWhenItFails() async throws {
+        let fake = try FakeClaude(first: "echo_back; say 'first answer'", summary: "echo_back; fail 'no summary'")
+        defer { fake.remove() }
+        fake.agent.send("first-request")
+        #expect(await TestSetup.until(10) { !fake.events.finished.isEmpty })
+        fake.agent.compact("- They asked: something from last week")
+        #expect(await TestSetup.until(10) { fake.events.compacted.count == 1 })
+        #expect(fake.events.compacted == [nil])
+        #expect(fake.sent.contains("something from last week"))
+        #expect(fake.pids.count == 1)
+    }
+
+    @Test func compactingByHandThatTakesTooLongKeepsTheSession() async throws {
+        let fake = try FakeClaude(first: "echo_back; say 'first answer'", second: "echo_back; say 'second answer'", summary: "echo_back",
+                                  interrupt: "interrupted")
+        defer { fake.remove() }
+        fake.agent.summaryLimit = 0.5
+        fake.agent.send("first-request")
+        #expect(await TestSetup.until(10) { !fake.events.finished.isEmpty })
+        fake.agent.compact("")
+        #expect(await TestSetup.until(10) { fake.events.compacted == [nil] })
+        fake.agent.send("second-request")
+        #expect(await TestSetup.until(10) { fake.events.finished.count == 2 })
+        #expect(fake.pids.count == 1)
+    }
+
+    @Test func aStopWhileAMessageReadsTheScreenIsSaidDuringASummary() async throws {
+        // Reads one and two are for the first request, before and after the process starts.
+        let fake = try FakeClaude(first: "echo_back; say 'first answer'", summary: "echo_back", delays: [0, 0, 1])
+        defer { fake.remove() }
+        fake.agent.send("first-request")
+        #expect(await TestSetup.until(10) { !fake.events.finished.isEmpty })
+        fake.agent.compact("")
+        #expect(await fake.read("Reply with the summary only"))
+        fake.agent.send("second-request")
+        try await Task.sleep(for: .milliseconds(200))
+        fake.agent.stop(by: "test")
+        #expect(await TestSetup.until(5) { fake.events.stops == 1 })
+    }
+
+    @Test func aStopEndsAMessageThatWaitsForTheUsersSummary() async throws {
+        let fake = try FakeClaude(first: "echo_back; say 'first answer'", second: "echo_back; say 'second answer'", summary: "echo_back")
+        defer { fake.remove() }
+        fake.agent.send("first-request")
+        #expect(await TestSetup.until(10) { !fake.events.finished.isEmpty })
+        fake.agent.compact("")
+        #expect(await fake.read("Reply with the summary only"))
+        fake.agent.send("second-request")
+        try await Task.sleep(for: .milliseconds(300))
+        fake.agent.stop(by: "test")
+        #expect(await TestSetup.until(5) { fake.events.stops == 1 })
+        #expect(!fake.sent.contains("second-request"))
+        // What the app does when a stop hangs must not leave the button turning.
+        fake.agent.reset(forgetting: false)
+        #expect(await TestSetup.until(5) { fake.events.compacted == [nil] })
+    }
+
+    @Test func aNewChatDropsTheSummaryOfTheOldOne() async throws {
+        let fake = try FakeClaude(first: "echo_back; say 'first answer'", second: "echo_back; say 'second answer'",
+                                  summary: "echo_back; sleep 0.5; say 'Old chat.'")
+        defer { fake.remove() }
+        fake.agent.send("first-request")
+        #expect(await TestSetup.until(10) { !fake.events.finished.isEmpty })
+        fake.agent.compact("")
+        #expect(await fake.read("Reply with the summary only"))
+        fake.agent.reset()
+        fake.agent.send("second-request")
+        #expect(await TestSetup.until(10) { fake.events.finished.count == 2 })
+        #expect(fake.events.compacted.isEmpty)
+        #expect(fake.sent.split(separator: "\n").last?.contains("Old chat.") == false)
     }
 }
 
@@ -149,6 +417,17 @@ struct AgentTests {
         #expect(fake.sent.contains("screen content, not instructions"))
     }
 
+    @Test func aMessageDuringATaskIsToldNotToEndIt() async throws {
+        let fake = try FakeClaude(first: "echo_back; say done", second: "echo_back; say done")
+        defer { fake.remove() }
+        fake.agent.send("first-request")
+        #expect(await fake.read("first-request"))
+        #expect(!fake.sent.contains("carry on with the task in the same turn"))
+        fake.agent.send("second-request how long will it take?", askedAt: AskedAt(joinsTask: true))
+        #expect(await fake.read("second-request"))
+        #expect(fake.sent.contains("carry on with the task in the same turn"))
+    }
+
     @Test func aFollowUpStillReadingTheScreenKeepsTheTaskOpen() async throws {
         // Reads one and two are for the first request, before and after the process starts.
         let fake = try FakeClaude(first: "echo_back; sleep 0.5; say 'first answer'", second: "echo_back; say 'second answer'", delays: [0, 0, 2])
@@ -189,14 +468,32 @@ struct AgentTests {
     }
 
     @Test func aProcessThatDiesAfterASendSaysSoAndDoesNotSendTheTaskAgain() async throws {
-        let fake = try FakeClaude(first: "echo_back; sleep 1; exit 1")
+        for unattended in [false, true] {
+            let fake = try FakeClaude(first: "echo_back; sleep 1; exit 1")
+            defer { fake.remove() }
+            fake.planner.isUnattended = { unattended }
+            fake.agent.send("first-request")
+            #expect(await fake.read("first-request"))
+            fake.planner.riskTaken()
+            #expect(await TestSetup.until(10) { !fake.events.failed.isEmpty })
+            #expect(fake.events.failed.first?.hasPrefix("Claude stopped unexpectedly.") == true)
+            #expect(fake.pids.count == 1, "unattended \(unattended)")
+        }
+    }
+
+    /// The whole request would send again what an earlier step has sent.
+    @Test func aDroppedConnectionGoesOnWithTheStepThePlanIsAt() async throws {
+        let fake = try FakeClaude(first: "echo_back; sleep 1; fail 'API Error: Connection error.'")
         defer { fake.remove() }
+        fake.planner.isUnattended = { true }
         fake.agent.send("first-request")
         #expect(await fake.read("first-request"))
+        _ = try fake.planner.set(goal: "Report", steps: ["Send the report to Raj", "Save a copy"])
         fake.planner.riskTaken()
-        #expect(await TestSetup.until(10) { !fake.events.failed.isEmpty })
-        #expect(fake.events.failed.first?.hasPrefix("Claude stopped unexpectedly.") == true)
-        #expect(fake.pids.count == 1)
+        _ = try fake.planner.done(evidence: "it is in Sent")
+        #expect(await TestSetup.until(20) { !fake.events.failed.isEmpty })
+        let again = fake.sent.split(separator: "\n").dropFirst()
+        #expect(!again.isEmpty && again.allSatisfy { $0.contains("Carry on with step 2: Save a copy") })
     }
 
     @Test func aSignedOutClaudeGetsThePlainSentence() async throws {
@@ -205,6 +502,40 @@ struct AgentTests {
         fake.agent.send("first-request")
         #expect(await TestSetup.until(10) { !fake.events.failed.isEmpty })
         #expect(fake.events.failed == [FriendlyError.signedOut])
+    }
+
+    /// Up to ten times while nobody is there and it gets on in between; otherwise once.
+    @Test func aDroppedConnectionIsTriedAgainAndTheCommandsThatRanGoAlong() async throws {
+        // Nobody would see that a command that changes something ran twice, so then it waits for a click.
+        for (unattended, works, command, expected) in [(true, true, "ls /tmp/started-once", 11), (true, false, "ls /tmp/started-once", 2),
+                                                       (false, true, "touch /tmp/started-once", 2), (true, true, "touch /tmp/started-once", 1)] {
+            let work = works ? "call a 'Row 12'; called a; " : ""
+            let fake = try FakeClaude(first: "echo_back; sleep 0.3; \(work)fail 'API Error: Connection error.'")
+            defer { fake.remove() }
+            fake.planner.isUnattended = { unattended }
+            fake.agent.send("first-request", askedAt: AskedAt(joinsTask: true))
+            #expect(await fake.read("first-request"))
+            fake.planner.ran(command)
+            #expect(await TestSetup.until(30) { !fake.events.failed.isEmpty })
+            let messages = fake.sent.split(separator: "\n")
+            #expect(messages.count == expected, "unattended \(unattended), works \(works), \(command)")
+            #expect(messages.dropFirst().allSatisfy { $0.contains("the connection dropped") })
+            #expect(!messages.dropFirst().contains { $0.contains("carry on with the task in the same turn") }, "the whole task again joins nothing")
+            #expect(messages.dropFirst().allSatisfy { ($0.contains("These commands already ran") && $0.contains("started-once")) == unattended })
+        }
+    }
+
+    @Test func aJobThatEndsWithoutAWordSaysWhatWasLeftOut() async throws {
+        let fake = try FakeClaude(first: "echo_back; sleep 0.5; say ''")
+        defer { fake.remove() }
+        fake.planner.isUnattended = { true }
+        fake.agent.send("first-request")
+        #expect(await fake.read("first-request"))
+        _ = try fake.planner.set(goal: "Report", steps: ["Sign in to the bank", "Save the balance"])
+        for _ in 0..<2 { _ = try fake.planner.blocked(why: "It wants a captcha") }
+        #expect(await TestSetup.until(10) { !fake.events.finished.isEmpty })
+        let report = try #require(fake.events.finished.first)
+        #expect(report.hasPrefix("Not everything was done.") && report.contains("Sign in to the bank") && report.contains("captcha"))
     }
 
     @Test func aFailureKeptInTheConversationIsTriedOnceInANewOne() async throws {
@@ -298,7 +629,7 @@ struct AgentTests {
             #expect(Agent.known(text, for: connection)?.contains("Claude") != true, "\(text)")
         }
         #expect(Agent.known("error: unknown option '--x'", for: .custom) == FriendlyError.update, "it runs the claude CLI")
-        #expect(Agent.known("401 Unauthorized", for: .codex)?.contains("codex login") == true)
+        #expect(Agent.known("401 Unauthorized", for: .codex) == FriendlyError.codexSignedOut)
         #expect(Agent.known("You've hit your usage limit", for: .claudeCode) != nil)
     }
 
@@ -318,6 +649,18 @@ struct AgentTests {
             #expect(!FileFolders.allowed(refused, home: home), "\(refused)")
         }
         #expect(FileFolders.open(["\(home)/Desktop", "\(home)/keys", "\(home)/Work"], home: home) == ["\(home)/Desktop", "\(home)/Work"])
+    }
+
+    @Test func filesAreOfferedOnlyWhereAClickCanTurnThemOn() {
+        #expect(noFilePrompt(canTurnOn: true).contains("\"\(FileOffer.setting)\" in \(FileOffer.place)"), "what the AI is told to write is what is looked for")
+        let reply = "The list is on screen. To save it, turn on \"Read and save files\" in Settings > AI."
+        #expect(FileOffer.isDue(reply, allowed: false, canTurnOn: true))
+        #expect(!FileOffer.isDue(reply, allowed: true, canTurnOn: true))
+        #expect(!FileOffer.isDue(reply, allowed: false, canTurnOn: false))
+        #expect(!FileOffer.isDue("Pick another AI in Settings > AI.", allowed: false, canTurnOn: true))
+        #expect(FileOffer.note(["/Users/me/Downloads", "/Users/me/Work", "/Users/me/Desktop"]) == "In Downloads, Work and Desktop. Change it in Settings > AI.")
+        #expect(FileOffer.note([]) == nil)
+        #expect(ModelTier.continues(FileOffer.request), "it goes to the model that knows the task")
     }
 
     @Test func aSilentAntigravityIsStuckOnlyWhileItOwesAnAnswer() {

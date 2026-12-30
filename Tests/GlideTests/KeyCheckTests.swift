@@ -91,7 +91,8 @@ struct KeyCheckTests {
     @Test(arguments: [
         ("https://openrouter.ai/api/v1/", "https://openrouter.ai/api"), ("localhost:1234", "http://localhost:1234"),
         ("gateway.example.com", "https://gateway.example.com"), (" http://10.0.0.2:80 ", "http://10.0.0.2:80"),
-        ("https://gateway.example.com/v1/messages", "https://gateway.example.com"), ("https://:pw@a.b", nil), ("", nil), ("ftp://a.b", nil), ("https://user:pw@a.b", nil), ("not an address", nil),
+        ("HTTPS://Gateway.Example.com/Team", "https://gateway.example.com/Team"), ("Http://Localhost:1234", "http://localhost:1234"),
+        ("https://gateway.example.com/v1/messages", "https://gateway.example.com"),("https://:pw@a.b", nil), ("", nil), ("ftp://a.b", nil), ("https://user:pw@a.b", nil), ("not an address", nil),
     ] as [(String, String?)])
     func anAddressIsTidied(typed: String, expected: String?) {
         #expect(KeyCheck.address(typed) == expected)

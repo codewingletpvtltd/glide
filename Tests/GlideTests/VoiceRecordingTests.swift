@@ -58,6 +58,15 @@ struct VoiceRecordingTests {
         return buffer
     }
 
+    @Test func theSameWordsSaidTwiceAreBothKept() throws {
+        let v = voice()
+        var text = ""
+        try v.start { text = $0 }
+        for (words, done) in [("next", true), ("next", false), ("ne", false), ("next", false)] { v.heard(words, segmentDone: done) }
+        #expect(text == "next next")
+        v.cancel()
+    }
+
     @Test func talkingAgainRightAfterLettingGoLosesNeitherRecording() async throws {
         let v = Voice(backup: AudioBackup(folder: TestSetup.workdir(), keep: { 0 }), tail: 0.5, testMicrophone: { SpeechAudio.format })
         try v.start { _ in }

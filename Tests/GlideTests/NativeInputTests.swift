@@ -108,7 +108,7 @@ struct NativeKeyParseTests {
         "press send", "press", "press command", "press command s and enter", "press s", "press a", "press control c",
         "press command q", "press command w", "press command option escape", "press command command s",
         "press command s t", "press delete", "press the button", "press play", "copy that", "paste it",
-        "press fn n", "press page", "press command f13",
+        "press fn n", "press page", "press command f13", "press shift a", "press option e",
     ])
     func rejectsWhatIsOutsideTheVocabulary(text: String) {
         #expect(NativeParser.parse(text, apps: []) == nil)
@@ -198,7 +198,7 @@ private final class InputSystem: NativeSystem {
         return ""
     }
     func press(_ combo: String, layoutAware: Bool) async throws {}
-    func spotlight(_ words: [String], limit: Int, within seconds: Double) async -> [String] { [] }
+    func spotlight(_ words: [String], limit: Int, within seconds: Double) async -> [String]? { [] }
     func fileExists(_ path: String) -> Bool { false }
     func scroll(dy: Double) async throws -> Bool {
         scrolls.append(dy)
@@ -305,6 +305,28 @@ struct NativeInputExecutorTests {
         #expect(await NativeExecutor(system: NoInputSystem()).run(.clickLabel("login")).ok == false)
     }
 
+    @Test func aKeyIsNotPressedAfterStop() async {
+        let live = Gated(ActionTarget(app: "com.apple.Notes", role: "AXTextArea"))
+        let system = live.system
+        let press = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await system.press("return", layoutAware: false)
+        }
+        await #expect(throws: CancellationError.self) { try await press.value }
+        #expect(live.keys.isEmpty)
+    }
+
+    @Test func aDisplayThatChangesWhileTheQuestionIsOpenStopsTheClick() async {
+        let live = Gated(ActionTarget(app: "com.apple.mail", role: "AXButton", names: ["Send"]))
+        live.desktop.table = ElementTable(app: "Mail", elements: [
+            UIElement(id: 1, role: "button", name: "Send", rect: CGRect(x: 100, y: 0, width: 20, height: 20)),
+        ])
+        live.onAsk = { live.desktop.bounds = CGRect(x: 1440, y: 0, width: 1920, height: 1080) }
+        #expect(await NativeExecutor(system: live.system).run(.clickLabel("send")).ok == false)
+        #expect(live.asked.count == 1)
+        #expect(live.desktop.clicks.isEmpty)
+    }
+
     @Test func clickRunsOnlyForExactlyOneMatch() async {
         let live = Gated(ActionTarget(app: "com.apple.mail", role: "AXButton", names: ["Send"]))
         func element(_ id: Int, _ name: String) -> UIElement {
@@ -344,7 +366,7 @@ private final class NoInputSystem: NativeSystem {
     func frontmostBundleID() async -> String? { nil }
     func run(_ tool: String, _ arguments: [String], timeout: Double) async -> String? { "" }
     func press(_ combo: String, layoutAware: Bool) async throws {}
-    func spotlight(_ words: [String], limit: Int, within seconds: Double) async -> [String] { [] }
+    func spotlight(_ words: [String], limit: Int, within seconds: Double) async -> [String]? { [] }
     func fileExists(_ path: String) -> Bool { false }
 }
 
@@ -352,9 +374,13 @@ private final class NoInputSystem: NativeSystem {
 final class TableDesktop: Desktop {
     var table: ElementTable?
     var clicks: [Double] = []
+    var performed = 0
+    var bounds: CGRect?
+    func frameBounds() -> CGRect? { bounds }
     func frame() async throws -> Data { Data() }
     func zoom(x: Double, y: Double, width: Double, height: Double) async throws -> Data { Data() }
     func perform(_ action: Action) async throws {
+        performed += 1
         if case let .click(x, _, _, _, _) = action { clicks.append(x) }
     }
     func settle() async {}
@@ -369,10 +395,12 @@ final class GatedLiveSystem {
     let gate: SafetyGate
     var asked: [String] = []
     var answer = ConfirmAnswer.yes
+    var onAsk = {}
     var keys: [CGKeyCode] = []
     private let frontmost: pid_t
     lazy var system = LiveSystem(desktop: desktop, gate: gate, ask: { [unowned self] in
         asked.append($0)
+        onAsk()
         return answer
     }, frontmost: { [frontmost] in frontmost }, post: { [unowned self] code, _ in keys.append(code) })
 

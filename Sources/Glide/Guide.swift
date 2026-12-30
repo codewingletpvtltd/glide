@@ -34,10 +34,10 @@ enum Guide {
         step == .firstTask ? "Open Notes and write: buy milk" : "Open Calculator"
     }
 
-    /// The AI to use without asking: the only one of the programs on this Mac that is ready.
-    static func onlyReady(_ results: [Connection: Detection]) -> Connection? {
-        let ready = [Connection.claudeCode, .codex, .antigravity].filter { results[$0]?.ready == true }
-        return ready.count == 1 ? ready.first : nil
+    /// The AI to start with: the first program on this Mac that is ready, in the order Automatic takes them. Codex is last,
+    /// as it does the least in Glide.
+    static func firstReady(_ results: [Connection: Detection]) -> Connection? {
+        [Connection.claudeCode, .antigravity, .codex].first { results[$0]?.ready == true }
     }
 
     /// Whether the AI in use worked at its last check.
@@ -89,7 +89,7 @@ enum Guide {
     /// Why the primary button is off, shown under it.
     static func blockedReason(_ step: GuideStep, hasChosen: Bool) -> String? {
         switch step {
-        case .access: return "Allow Accessibility and Screen Recording to continue"
+        case .access: return "Allow \(ControlPage.current.title) and Screen Recording to continue"
         case .claude: return hasChosen ? "The one you picked isn't connected yet" : "Pick one to continue"
         case .firstTask: return "Try it once to continue, or skip"
         case .voiceTyping: return "Try it once to continue, or skip"
@@ -143,9 +143,14 @@ enum Guide {
     /// A request made since the guide opened ended with an answer, so the key works.
     static func triedTask(_ turns: [ChatLog.Turn], since before: Set<UUID>) -> Bool {
         turns.contains { turn in
-            guard !before.contains(turn.id), turn.notice != true, case .replied = turn.outcome else { return false }
-            return true
+            guard !before.contains(turn.id), turn.notice != true, case .replied(let text) = turn.outcome else { return false }
+            return didSomething(text)
         }
+    }
+
+    /// A stopped task and one the AI gave up on also end with a reply.
+    static func didSomething(_ reply: String) -> Bool {
+        !["", "Stopped.", "Continued below"].contains(reply) && !reply.hasPrefix("I got stuck") && !ModelTier.gaveUp(reply)
     }
 }
 
@@ -153,6 +158,9 @@ enum Guide {
 enum Tips {
     static let esc = "Tip: press Esc to pause Glide while it works."
     static let chat = "All your tasks are in Chat. Open it from the menu bar."
+
+    /// Not while the guide is still to come, which teaches the same.
+    static func mayShow(guideDone: Bool = Prefs.guideDone, guideSkipped: Bool = Prefs.guideSkipped) -> Bool { guideDone || guideSkipped }
 
     /// `finished` counts this task.
     static func next(spoken: Bool, finished: Int, shown: Set<String>) -> String? {
@@ -212,8 +220,8 @@ final class GuideModel: ObservableObject {
     func checkThisMac() async {
         await connections.checkThisMac()
         // One the user picked stays, whatever the check found.
-        guard connections.chosen == nil, let only = Guide.onlyReady(connections.results) else { return }
-        connections.use(only)
+        guard connections.chosen == nil, let ready = Guide.firstReady(connections.results) else { return }
+        connections.use(ready)
     }
 
     /// The connection in use worked at its last check. Stays true while it is checked again.
@@ -287,9 +295,9 @@ struct GuideView: View {
             .padding(.bottom, 20)
         }
         .frame(width: GuideWindow.size.width, height: GuideWindow.size.height)
+        .foregroundStyle(DS.text)
         .background(DS.window)
         .toggleStyle(ThemedSwitch())
-        .tint(theme.accent ?? .gray)
     }
 
     private var progress: some View {
@@ -322,6 +330,7 @@ struct GuideView: View {
         VStack(spacing: 8) {
             badge(icon)
             Text(title).font(.system(size: 19, weight: .semibold)).multilineTextAlignment(.center)
+                .accessibilityAddTraits(.isHeader)
             Text(text)
                 .font(.system(size: 13))
                 .foregroundStyle(DS.secondary)
@@ -354,6 +363,7 @@ struct GuideView: View {
             VStack(spacing: DS.Space.m) {
                 VStack(spacing: DS.Space.xs) {
                     Text("Choose the AI that Glide thinks with").font(.system(size: 19, weight: .semibold))
+                        .accessibilityAddTraits(.isHeader)
                     Text(aiStatus).font(DS.Font.body).foregroundStyle(DS.secondary).lineLimit(1)
                 }
                 connectionRows
@@ -362,14 +372,14 @@ struct GuideView: View {
                         HStack(spacing: DS.Space.xs) {
                             Text(recipient).font(DS.Font.label.weight(.medium)).foregroundStyle(DS.text)
                                 .lineLimit(1).truncationMode(.middle).help(recipient)
-                            InfoButton(title: "what Glide sends", text: "During a task, Glide sends your request, pictures of your screen, and the text and buttons of the app in front to this AI, so it can decide what to do. While Hands-free is on, it also sends what you say, as text. Apps on the Never touch list in Settings > Safety are left out.")
+                            InfoButton(title: "what Glide sends", text: "During a task, Glide sends your request, pictures of your screen, and the text and buttons of the app in front to this AI, so it can decide what to do. While Hands-free is on, it also sends what you say, as text. Apps Glide must never touch, listed in Settings > Safety, are left out.")
                         }
-                        Text(opensTerminal ? "Sign in and Update open a window with text. Follow the steps there, then come back."
+                        Text(opensTerminal ? "Terminal opens. Follow the steps there, then come back."
                             : "You can change this later in Settings > AI.")
                             .font(DS.Font.label).foregroundStyle(DS.secondary).lineLimit(1)
                     }
                     Spacer()
-                    BusyButton("Check all", busy: checkingThisMac) {
+                    BusyButton("Check this Mac", busy: checkingThisMac) {
                         Task { await model.checkThisMac() }
                     }
                     .buttonStyle(.glideSecondary(minWidth: 96))
@@ -393,6 +403,7 @@ struct GuideView: View {
                 VStack(spacing: 8) {
                     badge("checkmark")
                     Text("You're ready").font(.system(size: 19, weight: .semibold))
+                        .accessibilityAddTraits(.isHeader)
                 }
                 VStack(alignment: .leading, spacing: 12) {
                     place(Image(systemName: "paperplane.fill"), "Menu bar",
@@ -454,7 +465,7 @@ struct GuideView: View {
                         .frame(width: 28, height: 28)
                         .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(theme.ink.opacity(0.12)))
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(p.title).font(.system(size: 13))
+                        Text(p.name).font(.system(size: 13)).lineLimit(1)
                         Text(hint(p, granted: granted, asked: asked, stuck: stuck))
                             .font(.caption).foregroundStyle(DS.secondary)
                             .lineLimit(2)
@@ -471,6 +482,7 @@ struct GuideView: View {
     }
 
     private func hint(_ p: Permission, granted: Bool, asked: Date?, stuck: Bool) -> String {
+        if !granted, let steps = p.help(asked: asked != nil) { return steps }
         switch p.tccService ?? p.title {
         case "Accessibility" where !granted && asked != nil && !Guide.isAdministrator:
             return "macOS needs an administrator's password. Ask the person who manages this Mac to switch on Glide."
@@ -489,13 +501,13 @@ struct GuideView: View {
         case "ScreenCapture":
             return "So Glide can see your screen. macOS may ask to reopen Glide; you'll come back to this step."
         case "Microphone":
-            return "Only for talking to Glide. You can also type."
+            return "Optional. Only for talking to Glide. You can also type."
         case "Speech Recognition":
-            return "Only for talking to Glide. It turns your voice into text."
+            return "Optional. Only for talking to Glide. It turns your voice into text."
         case "Dictation":
-            return granted ? "So your Mac can turn speech into text." : "Switch on Dictation in Keyboard settings."
+            return granted ? "Optional. So your Mac can turn speech into text." : "Optional. Switch on Dictation in Keyboard settings."
         default:
-            return p.why + "."
+            return p.why
         }
     }
 
@@ -529,9 +541,10 @@ struct GuideView: View {
                     .lineLimit(1).truncationMode(.tail)
                     Spacer(minLength: 0)
                 }
-                .contentShape(Rectangle())
+                .outsetHoverRow()
             }
             .buttonStyle(.plain)
+            .help(connections.isSetUp(c) ? "Use \(c.name)" : "Opens Settings > AI, where you set up \(c.name)")
             .accessibilityAddTraits(chosen ? .isSelected : [])
             StatusChip(state.chip, state.label)
             BusyButton(action == .check && connections.results[c] != nil ? "Check again" : action.title, busy: state == .checking) { model.act(on: c) }
@@ -556,6 +569,7 @@ struct GuideView: View {
                     BusyButton("Do it", busy: working) { ask(model.request) }
                         .buttonStyle(.glideSecondary(minWidth: 72))
                         .disabled(empty)
+                        .help(working ? "Wait until Glide is done" : empty ? "Type a request first" : "")
                 }
                 .disabled(working)
             }
@@ -567,8 +581,9 @@ struct GuideView: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(Shortcuts.spelled(Prefs.shortcutLabel))
                 Text(model.ask == nil ? "and say “\(Guide.example(model.step))”. Let go when you're done." : "and say it. Let go when you're done.")
+                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
             }
-            .font(.system(size: 13)).lineLimit(1).minimumScaleFactor(0.8)
+            .font(.system(size: 13)).lineLimit(1)
             tryState(tried: tried, latest: latest)
         }
     }
@@ -588,6 +603,9 @@ struct GuideView: View {
             icon = "checkmark.circle.fill"
         } else if let latest, case .failed(let why) = latest.outcome {
             line = why
+            icon = "exclamationmark.circle"
+        } else if let latest, case .replied(let text) = latest.outcome {
+            line = text == "Stopped." ? "Stopped. Try it again." : "That didn't work. Try it again."
             icon = "exclamationmark.circle"
         } else {
             line = "Glide is waiting for you."
@@ -610,6 +628,7 @@ struct GuideView: View {
                 TextEditor(text: $model.practice)
                     .font(.system(size: 13))
                     .scrollContentBackground(.hidden)
+                    .tint(theme.ink)
                     .accessibilityLabel("Practice")
                 if model.practice.isEmpty {
                     Text("Click here, then hold \(Prefs.dictationKey.short) and talk.")
@@ -626,7 +645,7 @@ struct GuideView: View {
                     Text("Voice typing is on.").foregroundStyle(DS.secondary)
                 } else {
                     Text("Voice typing is off.").foregroundStyle(DS.secondary)
-                    Button("Turn it on", action: model.turnOnVoiceTyping).buttonStyle(.link)
+                    Button(action: model.turnOnVoiceTyping) { Text("Turn it on").underline().foregroundStyle(theme.link) }.buttonStyle(.press)
                 }
                 Spacer()
                 Text("No such key? Pick another:").foregroundStyle(DS.secondary)
@@ -668,12 +687,12 @@ struct GuideView: View {
                 // Not beside Skip, which reads the same. Closing the window also leaves the rest for later.
                 if model.step != .finish, !optional {
                     Button("Set up later") { model.finish(false) }
-                        .buttonStyle(.press)
-                        .foregroundStyle(DS.secondary)
+                        .buttonStyle(.glideSecondary(minWidth: 96))
                 }
                 Spacer()
                 if optional {
                     Button("Skip") { model.next(after: log.turns) }.buttonStyle(.glideSecondary(minWidth: 96)).disabled(can)
+                        .help(can ? "This step is done. Press Continue" : "")
                 }
                 Button(model.step == .finish ? "Done" : "Continue") { model.next(after: log.turns) }
                     // Grey while it is off: the faded colour is too pale to read in light mode.
@@ -711,12 +730,12 @@ private struct PermissionAction: View {
                     if stuck, permission.tccService == "ScreenCapture" {
                         Button("Reopen Glide") { Updater.reopen(Bundle.main.bundleURL) }
                             .help("If it's switched on in System Settings, Glide needs to reopen to see it")
-                    } else if stuck {
+                    } else if stuck, permission.canReset() {
                         Button("Reset", action: permission.reset)
-                            .accessibilityLabel("Reset \(permission.title)")
+                            .accessibilityLabel("Reset \(permission.name)")
                     }
                     Button("Allow", action: permission.ask)
-                        .accessibilityLabel("Allow \(permission.title)")
+                        .accessibilityLabel("Allow \(permission.name)")
                 }
                 .buttonStyle(.glideSecondary)
             }
@@ -803,7 +822,7 @@ final class GuideWindow: NSObject, NSWindowDelegate {
     }
 
     private func bringForward() {
-        NSApp.activate(ignoringOtherApps: true)
+        ComingForward.forOwnWindow()
         window?.makeKeyAndOrderFront(nil)
     }
 

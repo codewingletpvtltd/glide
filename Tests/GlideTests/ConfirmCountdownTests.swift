@@ -101,6 +101,14 @@ struct PillAndMenuTextTests {
         #expect(MenuPanel.onNote(ultraFree: false) == nil)
     }
 
+    @Test func theAssistantTileNamesTheRequiredPermissionsStillMissing() {
+        let named = { (titles: [String]) in Permission.all.filter { titles.contains($0.title) } }
+        #expect(MenuPanel.allowFirst(named(["Accessibility", "Screen Recording", "Microphone"]))
+            == "Allow \(ControlPage.current.title) and Screen Recording above first")
+        #expect(MenuPanel.allowFirst(named(["Microphone", "Dictation"])) == nil, "a request can be typed")
+        #expect(MenuPanel.allowFirst([]) == nil)
+    }
+
     @Test func theUpdateRowShowsOnlyWhenAVersionWaits() {
         #expect(MenuPanel.updateRow(.ready("1.2.3"))?.title.contains("1.2.3") == true)
         for quiet in [Updater.State.waiting, .checking, .upToDate, .failed] { #expect(MenuPanel.updateRow(quiet) == nil) }

@@ -48,6 +48,14 @@ struct PowerTests {
         #expect(given == 0)
     }
 
+    @Test func turningTheAssistantOnEndsAPauseAndTheMainSwitchButLeavesDictationAsPicked() {
+        for dictation in [true, false] {
+            let off = Power(assistant: false, dictation: dictation, main: false, pausedUntil: now.addingTimeInterval(60))
+            #expect(off.withAssistantOn().assistantActive(at: now))
+            #expect(off.withAssistantOn().dictationActive(at: now) == dictation)
+        }
+    }
+
     @Test func oneKeyEndsAPauseKeepingTheSwitchesAsTheyWere() {
         let p = Power(assistant: true, dictation: false, pausedUntil: now.addingTimeInterval(60))
         #expect(p.toggledAll(at: now) == Power(assistant: true, dictation: false))

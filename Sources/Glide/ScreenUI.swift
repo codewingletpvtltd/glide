@@ -184,6 +184,9 @@ final class PillModel: ObservableObject {
     @Published var done = false
     /// The task ended well: the spinner draws its check before the bar's usual ending.
     @Published var finishing = false
+    @Published var canPause = true
+    /// A question is open: Esc answers it, so the buttons do not claim the key.
+    @Published var asking = false
     /// A new step line fades in; false while a question is open, when the text must change at once.
     var fadeStep = false
     var onStop: (() -> Void)?
@@ -272,6 +275,16 @@ final class PillModel: ObservableObject {
     }
 
     /// The bar's line when it comes back to work: the last step, and the bare word only before the first one.
+    /// The keys shown on Pause and Stop, each empty when Esc does something else.
+    var pauseKey: String { mode == .working && canPause && !asking ? "esc" : "" }
+    var stopKey: String { asking ? "" : mode == .working && canPause ? "esc esc" : "esc" }
+
+    var stopHelp: String {
+        let esc = asking ? nil : mode == .working && canPause ? "Esc twice" : "Esc"
+        let keys = [esc, mode == .working ? Shortcuts.label(.stopTask) : nil].compactMap { $0 }
+        return keys.isEmpty ? "Stop the task" : "Stop the task (\(keys.joined(separator: ", or ")))"
+    }
+
     static func workingText(after lastStep: String) -> String { lastStep.isEmpty ? "Working" : lastStep }
 
     static func flashFits(_ text: String) -> Bool {
@@ -282,6 +295,8 @@ final class PillModel: ObservableObject {
 
 struct PillView: View {
     @ObservedObject var model: PillModel
+    /// Stored, not read through `VoicePrefs`, so the capsule follows a change made in Settings while it rests.
+    @AppStorage("handsFreeNeedsName") private var needsName = false
 
     var body: some View {
         let resting = model.mode == .resting
@@ -290,11 +305,11 @@ struct PillView: View {
                 HStack(spacing: 8) {
                     ZStack {
                         Waveform(bars: 7, running: model.running && !model.busy && !model.done && !model.arming).frame(width: 34, height: 18)
-                            .opacity(model.busy || model.done ? 0 : model.arming ? 0.4 : 1).scaleEffect(model.busy || model.done ? 0.6 : 1)
+                            .opacity(model.busy || model.done ? 0 : model.arming ? 0.4 : 1).scaleEffect(!Look.reduceMotion && (model.busy || model.done) ? 0.6 : 1)
                         Spinner(running: model.running && model.busy && !model.done)
-                            .opacity(model.busy && !model.done ? 1 : 0).scaleEffect(model.busy && !model.done ? 1 : 0.6)
+                            .opacity(model.busy && !model.done ? 1 : 0).scaleEffect(Look.reduceMotion || (model.busy && !model.done) ? 1 : 0.6)
                         Image(systemName: "checkmark").font(.system(size: 13, weight: .bold)).foregroundStyle(Look.light)
-                            .opacity(model.done ? 1 : 0).scaleEffect(model.done ? 1 : 0.5)
+                            .opacity(model.done ? 1 : 0).scaleEffect(Look.reduceMotion || model.done ? 1 : 0.5)
                     }
                     .frame(width: 34, height: 18)
                     if !model.text.isEmpty {
@@ -327,7 +342,7 @@ struct PillView: View {
                         .opacity(model.handsFree ? 0 : 0.7)
                     }
                     .frame(width: 22, height: 14)
-                    Text(model.handsFree ? "Listening" : "Hands-free off").font(DS.Font.caption.weight(.medium)).foregroundStyle(Look.muted).lineLimit(1)
+                    Text(!model.handsFree ? "Hands-free off" : needsName ? "Say \"Glide\"" : "Listening").font(DS.Font.caption.weight(.medium)).foregroundStyle(Look.muted).lineLimit(1)
                     Spacer(minLength: 0)
                     ZStack {
                         CapsuleButton(label: "Turn off hands-free", symbol: "stop.fill") { model.turnOffHandsFree() }
@@ -364,9 +379,13 @@ struct PillView: View {
                     Spacer(minLength: 0)
                     if model.mode == .working {
                         HStack(spacing: 6) {
-                            PillButton(title: "Pause", key: "esc", primary: false, help: "Pause and take over (Esc)") { model.onPause?() }
-                            PillButton(title: "Stop", key: "esc esc", primary: true,
-                                       help: "Stop the task (Esc twice\(Shortcuts.label(.stopTask).map { ", or \($0)" } ?? ""))") { model.onStop?() }
+                            PillButton(title: "Pause", key: model.pauseKey, primary: false,
+                                       help: model.finishing ? "This task is finished" : model.canPause ? "Pause and take over" + (model.asking ? "" : " (Esc)")
+                                           : "This step can't be paused, only stopped") { model.onPause?() }
+                                .disabled(!model.canPause)
+                                .opacity(model.canPause || model.finishing ? 1 : 0.45)
+                            PillButton(title: "Stop", key: model.stopKey, primary: true,
+                                       help: model.finishing ? "This task is finished" : model.stopHelp) { model.onStop?() }
                         }
                         // Kept in place beside the tick, where there is nothing left to pause or stop.
                         .disabled(model.finishing)
@@ -377,7 +396,7 @@ struct PillView: View {
                     if model.mode == .paused {
                         HStack(spacing: 6) {
                             PillButton(title: "Resume", primary: true, help: "Carry on") { model.onResume?() }
-                            PillButton(title: "Stop", key: "esc", primary: false, help: "Stop the task (Esc)") { model.onStop?() }
+                            PillButton(title: "Stop", key: model.stopKey, primary: false, help: model.stopHelp) { model.onStop?() }
                         }
                         .padding(.leading, 8)
                         .transition(.opacity.combined(with: .scale(scale: 0.9)))
@@ -430,12 +449,16 @@ private struct PillButton: View {
     /// The key that does the same, shown dimmer after the word.
     var key = ""
     let primary: Bool
+    /// Shortens a title that is wider than the room it gets.
+    var truncates = false
     let help: String
     let action: () -> Void
+    @Environment(\.isEnabled) private var enabled
     @StateObject private var hover = HoverState()
 
     var body: some View {
         let ink = primary ? Color.black.opacity(0.85) : Look.ink
+        let lit = hover.on && enabled
         // Not a `Capsule`, whose edge is drawn with small ticks where its ends meet the straight sides.
         let shape = RoundedRectangle(cornerRadius: DS.Size.control / 2, style: .circular)
         Button(action: action) {
@@ -443,15 +466,17 @@ private struct PillButton: View {
                 .font(DS.Font.label.weight(.semibold))
                 .foregroundStyle(ink)
                 .lineLimit(1)
-                .fixedSize()
+                // Answers often differ only at the end.
+                .truncationMode(.middle)
+                .fixedSize(horizontal: !truncates, vertical: true)
                 .padding(.horizontal, 12)
                 .frame(height: DS.Size.control)
-                .background(shape.fill(primary ? Color.white.opacity(hover.on ? 1 : 0.92) : Color.white.opacity(hover.on ? 0.22 : 0.13)))
+                .background(shape.fill(primary ? Color.white.opacity(lit ? 1 : 0.92) : Color.white.opacity(lit ? 0.22 : 0.13)))
                 .overlay(shape.strokeBorder(Color.white.opacity(primary ? 0 : 0.14), lineWidth: 1))
                 .contentShape(shape)
         }
         .buttonStyle(.press)
-        .onHover { hover.on = $0 }
+        .modifier(PillHover(hover: hover))
         .help(help)
         .accessibilityLabel(title)
         .accessibilityHint(key.isEmpty ? help : "Or press \(key)")
@@ -475,27 +500,40 @@ private struct CapsuleButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.press)
-        .onHover { inside in
-            guard inside != hover.on else { return }
-            hover.on = inside
-            PillCursor.hover(inside)
-        }
-        // A click can take the button away before the pointer has left it.
-        .onDisappear { if hover.on { PillCursor.hover(false) } }
+        .modifier(PillHover(hover: hover))
         .help(label)
         .accessibilityLabel(label)
+    }
+}
+
+/// Follows the pointer over a button of the bar, and shows the hand while the button works.
+private struct PillHover: ViewModifier {
+    @ObservedObject var hover: HoverState
+    @Environment(\.isEnabled) private var enabled
+
+    func body(content: Content) -> some View {
+        content
+            .onHover { inside in
+                guard inside != hover.on else { return }
+                hover.on = inside
+                PillCursor.hover(inside && enabled, over: hover)
+            }
+            .onChange(of: enabled) { if hover.on { PillCursor.hover(enabled, over: hover) } }
+            // A click can take the button away before the pointer has left it.
+            .onDisappear { if hover.on { PillCursor.hover(false, over: hover) } }
     }
 }
 
 /// The bar's panel never becomes key, so macOS keeps picking the cursor of whatever is underneath, such as a text field.
 /// The bar's host asks here on every move over it.
 @MainActor enum PillCursor {
-    private static var overButton = false
+    private static weak var button: HoverState?
 
-    static var current: NSCursor { overButton ? .pointingHand : .arrow }
+    static var current: NSCursor { button == nil ? .arrow : .pointingHand }
 
-    static func hover(_ inside: Bool) {
-        overButton = inside
+    /// A button that fades out reports late, so it only clears its own hand and not that of the one now in its place.
+    static func hover(_ inside: Bool, over hovered: HoverState) {
+        if inside { button = hovered } else if button === hovered { button = nil }
         current.set()
     }
 }
@@ -592,7 +630,9 @@ func markdown(_ text: String) -> AttributedString {
 
 private func inlineMarkdown(_ text: String) -> AttributedString {
     let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-    return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+    var shown = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+    for run in shown.runs where run.link != nil { shown[run.range].underlineStyle = .single }
+    return shown
 }
 
 private extension View {
@@ -626,13 +666,15 @@ struct CardView: View {
     let onClose: () -> Void
     var onCopy: () -> Void = {}
     var action: CardAction?
+    var choices: [CardAction] = []
     static let width: CGFloat = 380
     static let actionGap: CGFloat = DS.Space.m
+    static let choiceGap: CGFloat = DS.Space.s
     /// All the room between the dot and the two buttons.
     static let textWidth: CGFloat = width - 18 - 8 - 12 - 12 - 2 * DS.Size.smallControl - 4 - 14
 
     static func bodyText(_ text: String) -> some View {
-        Text(markdown(text)).font(.system(size: 14)).lineSpacing(3).foregroundStyle(Look.ink)
+        Text(markdown(text)).font(.system(size: 14)).lineSpacing(3).foregroundStyle(Look.ink).tint(Look.light)
     }
 
     var body: some View {
@@ -640,10 +682,20 @@ struct CardView: View {
             message
             // Under the first letter of the text.
             if let action { PillButton(title: action.title, primary: true, help: action.title, action: action.run).padding(.leading, 8 + 12) }
+            if !choices.isEmpty { answers.padding(.leading, 8 + 12) }
         }
         .padding(EdgeInsets(top: 16, leading: 18, bottom: 16, trailing: 14))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .glideChrome(radius: DS.Radius.panel)
+    }
+
+    private var answers: some View {
+        VStack(alignment: .leading, spacing: Self.choiceGap) {
+            ForEach(Array(choices.enumerated()), id: \.offset) { _, choice in
+                PillButton(title: choice.title, primary: false, truncates: true, help: "Answer “\(choice.title)”", action: choice.run)
+            }
+        }
+        .frame(width: Self.width - 18 - 8 - 12 - 14, alignment: .leading)
     }
 
     private var message: some View {
@@ -665,6 +717,153 @@ struct CardView: View {
                 CopyIconButton(text: text, onCard: true, copied: onCopy)
                 CloseButton(action: onClose)
             }
+        }
+    }
+}
+
+final class SavedListModel: ObservableObject {
+    @Published var tasks: [SavedTask] = []
+    /// The row Return runs.
+    @Published var chosen = 0
+}
+
+/// The saved tasks a slash in the box offers.
+struct SavedListView: View {
+    @ObservedObject var list: SavedListModel
+    let run: (SavedTask) -> Void
+    static let radius = DS.Radius.tile
+    private static let padding = DS.Space.s
+
+    static func height(rows: Int) -> CGFloat { CGFloat(rows) * DS.Size.control + 2 * padding }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(Array(list.tasks.enumerated()), id: \.element.id) { index, task in
+                Row(name: task.name, chosen: index == list.chosen) { run(task) }
+            }
+        }
+        .padding(Self.padding)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .glideChrome(radius: Self.radius)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Saved tasks")
+    }
+
+    private struct Row: View {
+        let name: String
+        let chosen: Bool
+        let action: () -> Void
+        @StateObject private var hover = HoverState()
+
+        var body: some View {
+            Button(action: action) {
+                Text(name).font(.system(size: 14)).foregroundStyle(Look.ink).lineLimit(1).truncationMode(.tail)
+                    // Under the first letter of what is typed.
+                    .padding(.leading, PillModel.textX - SavedListView.padding)
+                    .padding(.trailing, DS.Space.s)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: DS.Size.control)
+                    .background(RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                        .fill(Color.white.opacity(chosen ? 0.16 : hover.on ? 0.08 : 0)))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .modifier(PillHover(hover: hover))
+            .help("Run “\(name)”")
+            .accessibilityAddTraits(chosen ? .isSelected : [])
+        }
+    }
+}
+
+/// "While you were away": how the tasks ended that nobody saw, and the steps that were left out.
+struct AwayCard: View {
+    struct Actions {
+        var doNow: (AwaySummary.Step) -> Void = { _ in }
+        var openChat: () -> Void = {}
+        var done: () -> Void = {}
+    }
+
+    let summary: AwaySummary
+    let listHeight: CGFloat
+    let overflows: Bool
+    let actions: Actions
+    static let listWidth: CGFloat = CardView.width - 18 - 14
+    /// The heading and the buttons, with the gaps to the list between them.
+    static let around: CGFloat = 16 + 38 + DS.Space.m + DS.Space.m + DS.Size.control + 16
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.Space.m) {
+            HStack(alignment: .top, spacing: DS.Space.m) {
+                Orb(size: 8).frame(height: 18)
+                VStack(alignment: .leading, spacing: DS.Space.xxs) {
+                    Text("While you were away").font(.system(size: 14, weight: .semibold)).foregroundStyle(Look.ink).accessibilityAddTraits(.isHeader)
+                    Text(summary.counts).font(DS.Font.label).foregroundStyle(Look.muted)
+                }
+                .lineLimit(1)
+                Spacer(minLength: 0)
+                CloseButton(action: actions.done)
+            }
+            .frame(height: 38, alignment: .top)
+            ScrollView { Self.list(summary, doNow: actions.doNow).padding(.bottom, overflows ? 24 : 0) }
+                .overlayScrollbar()
+                .frame(height: listHeight)
+                .fadesAtBottom(overflows, height: listHeight)
+            HStack(spacing: DS.Space.s) {
+                Spacer(minLength: 0)
+                PillButton(title: "Open Chat", primary: false, help: "See everything in Chat", action: actions.openChat)
+                PillButton(title: "Done", primary: true, help: "Close this summary", action: actions.done)
+            }
+        }
+        .padding(EdgeInsets(top: 16, leading: 18, bottom: 16, trailing: 14))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .glideChrome(radius: DS.Radius.panel)
+    }
+
+    /// Every skipped step comes first, because each one has a button. Then the newest endings; the rest are in Chat.
+    static func list(_ summary: AwaySummary, doNow: @escaping (AwaySummary.Step) -> Void) -> some View {
+        let hidden = summary.lines.count - AwaySummary.most
+        return VStack(alignment: .leading, spacing: DS.Space.m) {
+            ForEach(Array(summary.skipped.enumerated()), id: \.offset) { _, step in
+                row("forward.end.fill", "Skipped") {
+                    Text(step.item.what).font(DS.Font.heading).foregroundStyle(Look.ink)
+                    Text(step.item.why).font(DS.Font.label).foregroundStyle(Look.muted)
+                    PillButton(title: "Do it now", primary: false, help: "Glide may ask you again before this step") { doNow(step) }
+                        .accessibilityLabel("Do it now: \(step.item.what)")
+                        .padding(.top, DS.Space.xs)
+                }
+            }
+            ForEach(Array(summary.lines.suffix(AwaySummary.most).enumerated()), id: \.offset) { _, line in
+                row(symbol(line.ending), says(line.ending)) {
+                    Text(line.title).font(DS.Font.heading).foregroundStyle(Look.ink).lineLimit(1).help(line.title)
+                    Text(line.detail).font(DS.Font.label).foregroundStyle(Look.muted).lineLimit(2).help(line.detail)
+                }
+            }
+            if hidden > 0 { Text("\(hidden) more in Chat").font(DS.Font.label).foregroundStyle(Look.muted).padding(.leading, 20) }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private static func row(_ symbol: String, _ label: String, @ViewBuilder _ text: () -> some View) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: DS.Space.s) {
+            Image(systemName: symbol).font(.system(size: 9, weight: .bold)).foregroundStyle(Look.light).frame(width: 12).accessibilityLabel(label)
+            VStack(alignment: .leading, spacing: DS.Space.xxs, content: text)
+        }
+    }
+
+    private static func symbol(_ ending: AwayEnding) -> String {
+        switch ending {
+        case .finished, .continued: "checkmark"
+        case .needsYou: "questionmark"
+        case .failed: "exclamationmark"
+        }
+    }
+
+    private static func says(_ ending: AwayEnding) -> String {
+        switch ending {
+        case .finished, .continued: "Finished"
+        case .needsYou: "Needs your answer"
+        case .failed: "Didn't finish"
         }
     }
 }
@@ -701,6 +900,7 @@ struct ConfirmBody: View {
     /// Capped height; a longer summary scrolls so all of it can be read before approving.
     let textHeight: CGFloat
     let overflows: Bool
+    var why: String? = nil
     var privacyLine: String? = nil
     @ObservedObject var countdown: ConfirmCountdownModel
     @ObservedObject var reading: ConfirmReading
@@ -721,7 +921,10 @@ struct ConfirmBody: View {
         Text(command).font(.system(size: 12, design: .monospaced)).lineSpacing(2.5).foregroundStyle(Look.ink)
     }
 
-    static func privacyText(_ text: String) -> some View {
+    /// The small lines under the question.
+    static func notes(why: String?, privacyLine: String?) -> [String] { [why.map { "Why: \($0)" }, privacyLine].compactMap { $0 } }
+
+    static func noteText(_ text: String) -> some View {
         Text(text).font(DS.Font.caption).foregroundStyle(Look.muted)
     }
 
@@ -755,8 +958,8 @@ struct ConfirmBody: View {
                 } else {
                     scrolling(Self.summaryText(summary))
                 }
-                if let privacyLine {
-                    Self.privacyText(privacyLine).fixedSize(horizontal: false, vertical: true)
+                ForEach(Self.notes(why: why, privacyLine: privacyLine), id: \.self) {
+                    Self.noteText($0).fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(.top, 5)
@@ -827,7 +1030,7 @@ struct HandOverBody: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Your turn").font(.system(size: 14, weight: .semibold)).foregroundStyle(Look.ink)
                 Text(what).font(.system(size: 14)).lineSpacing(2.5).foregroundStyle(Look.ink)
-                Text("Glide waits. Press Done when you have finished.").font(DS.Font.caption).foregroundStyle(Look.muted)
+                Text("Glide can't do this step for you. Press Done when you have finished.").font(DS.Font.caption).foregroundStyle(Look.muted)
             }
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -880,6 +1083,8 @@ final class GlideButton: NSButton {
             hardwarePressed = ScreenUI.isHardwareEvent(event.cgEvent)
             defer { hardwarePressed = nil }
             performClick(self)
+        } else if !refusesFirstResponder, event.keyCode == 48, let next = event.modifierFlags.contains(.shift) ? previousKeyView : nextKeyView {
+            window?.makeFirstResponder(next)
         } else {
             super.keyDown(with: event)
         }
@@ -1134,6 +1339,10 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     }
     /// Set by the app; without it messages have no button to Settings.
     var onOpenSettings: ((SettingsTab) -> Void)?
+    /// False while a saved task runs steps of its own, which can be stopped but not paused.
+    var canPause = true {
+        didSet { model.canPause = canPause }
+    }
     /// While paused, steps from the agent must not replace the Resume bar.
     private(set) var isPaused = false
     /// Hands-free listening: when nothing else shows, a small "Listening" capsule rests at the bottom.
@@ -1181,19 +1390,34 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     private var clickMonitors: [Any] = []
     private var inputOpenedAt = Date.distantPast
     private var card: KeyPanel?
+    private weak var awayPanel: KeyPanel?
     private var cardTimer: Timer?
     private var marks: [(window: NSWindow, target: CGRect)] = []
     private var markTimer: Timer?
-    private var confirmPanel: KeyPanel?
+    private var confirmPanel: KeyPanel? {
+        didSet {
+            holdCardKey()
+            model.asking = confirmPanel != nil
+        }
+    }
+    /// Takes or releases the shortcut that reaches an open card's buttons. True when the shortcut is held.
+    var onCardKey: ((Bool) -> Bool)?
+    static let cardKeyLabel = "Control Command Return"
+    private var cardKeyHeld = false
+    private(set) var allowTitle = "Do it"
+    var voiceOver: () -> Bool = { NSWorkspace.shared.isVoiceOverEnabled }
     let confirmKeys = ConfirmKeyCapture()
     private var confirmation: CheckedContinuation<ConfirmAnswer, Never>?
     private(set) var confirmRequiresHardware = false
+    /// Whether a Yes must come from a real key or mouse now, since a command could press one itself. Not always: screen
+    /// sharing, button remappers and VoiceOver press by software too.
+    var needsHardwareAnswer: () -> Bool = { Prefs.unrestricted || TaskRunner.Commands.shared.isRunningAny }
     private var handOverRequiresHardware = false
     private var confirmTimer: Timer?
     /// Around what the open question is about.
     private(set) var askRing: NSWindow?
     private var handedOver: CheckedContinuation<HandOver, Never>?
-    private var handOverPanel: KeyPanel?
+    private var handOverPanel: KeyPanel? { didSet { holdCardKey() } }
     private var handOverTimer: Timer?
     private var confirmShownAt = TimeInterval.infinity
     private(set) var reading = ConfirmReading()
@@ -1206,6 +1430,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     private(set) var announcer = StateAnnouncer()
     /// The last step the bar showed, so it comes back after a question instead of the bare word "Working".
     private var lastStep = ""
+    private var progress = ProgressNote()
     private var flashTimer: Timer?
     private var doneTimer: Timer?
     private var doneMoment = DoneMoment()
@@ -1220,7 +1445,22 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     private var recall = RequestRecall()
     /// For the Up arrow, newest first. They come from the chat, so what the user deletes there is gone here too.
     var earlierRequests: () -> [String] = { RequestRecall.requests(in: ChatLog.shared.turns) }
+    /// What a slash in the box offers.
+    var savedTasks: () -> [SavedTask] = { [] }
+    var onRunSaved: ((SavedTask) -> Void)?
+    let savedList = SavedListModel()
+    private var savedPanel: KeyPanel?
+    var savedPanelShown: Bool { savedPanel?.isVisible == true }
+    /// Esc closed the list; it opens again with the next slash.
+    private var savedListClosed = false
+    /// An answer clicked on the card.
+    var onChoice: ((String) -> Void)?
+    private(set) var choicesShown: [String] = []
     private var passThrough = false
+    /// Counts the changes of `passThrough`.
+    private var passThroughRound = 0
+    /// Ignoring clicks for longer than this is a fault: a fade or a step of Glide's takes a moment.
+    var stuckAfter: TimeInterval = 10
     /// Bumped on every show or hide, so a stale fade-out never hides a newer state.
     private var generation = 0
     private var pillHiding = false
@@ -1257,8 +1497,11 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.pill.isVisible, !self.pillHiding else { return }
-                self.pill.setFrame(self.pillFrame(for: self.model.mode, text: self.model.text), display: true)
+                guard let self else { return }
+                if self.pill.isVisible, !self.pillHiding {
+                    self.pill.setFrame(self.pillFrame(for: self.model.mode, text: self.model.text), display: true)
+                }
+                self.replaceQuestions()
             }
         }
     }
@@ -1329,6 +1572,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     }
 
     private func pillMoved() {
+        defer { placeSavedList() }
         // Only a hand on the mouse counts; the bar's own animations also move the window.
         guard NSEvent.pressedMouseButtons & 1 != 0 else { return }
         draggingUntil = Date().addingTimeInterval(0.6)
@@ -1436,10 +1680,9 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         pillHiding = true
         pill.ignoresMouseEvents = true
         let mine = generation
-        VoiceLog.add("clicks: bar fading out, ignores clicks until it is gone")
+        logIfStuck("the bar is still fading out and ignores clicks") { $0.generation == mine && $0.pillHiding }
         fadeOut(pill, shrink: true) { [weak self] in
             guard let self, self.generation == mine else { return }
-            VoiceLog.add("clicks: bar gone")
             self.pill.orderOut(nil)
             self.pillHiding = false
             self.model.running = false
@@ -1448,6 +1691,12 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     func showInput() {
         openInput(changing: false)
+    }
+
+    /// The box with `text` in it, ready to change or send. Words already being typed stay.
+    func showInput(with text: String) {
+        if !typingInField { draft = text }
+        showInput()
     }
 
     private var inputPrompt: String {
@@ -1459,10 +1708,12 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
             field.stringValue = change ? "" : draft
             inputOpenedAt = Date()
             changing = change
+            savedListClosed = false
         }
         setPlaceholder(inputPrompt)
         present(.input, input: true)
         watchOutsideClicks()
+        updateSavedList()
     }
 
     func toggleInput(working: Bool) {
@@ -1517,7 +1768,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         }) { clickMonitors.append(global) }
         if let local = NSEvent.addLocalMonitorForEvents(matching: clicks, handler: { [weak self] event in
             MainActor.assumeIsolated {
-                guard let self, event.window !== self.pill else { return }
+                guard let self, event.window !== self.pill, event.window == nil || event.window !== self.savedPanel else { return }
                 self.closeInput()
             }
             return event
@@ -1563,9 +1814,29 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         present(.paused, text: text)
     }
 
+    /// New words on the paused bar. What covers it for a moment, such as a message, stays.
+    func updatePaused(_ text: String) {
+        guard isPaused, text != pausedText else { return }
+        pausedText = text
+        if model.mode == .paused, pill.isVisible, !pillHiding { present(.paused, text: text) }
+    }
+
+    /// Something the AI wrote in Chat while it works.
+    func heard(_ text: String) { progress.heard(text, now: Date()) }
+
+    /// Called every few seconds. A bar that has not changed for long says that the task is still going.
+    func noteProgress(now: Date = Date()) {
+        if isPaused || confirming || handingOver { return progress.restart(now: now) }
+        guard isWorking, model.mode == .working, !model.finishing, pill.isVisible, !pillHiding,
+              let note = progress.due(now: now) else { return }
+        present(.working, text: note)
+    }
+
     func showWorking(_ text: String) {
         isWorking = true
         lastStep = text
+        progress.showed(text, now: Date())
+        if wordsKeepBar { return }
         if isPaused {
             if model.mode != .paused || !pill.isVisible { restore(working: true) }
             return
@@ -1576,8 +1847,14 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     func resumeWorking(_ text: String) {
         isPaused = false
         lastStep = text
+        progress.showed(text, now: Date())
+        progress.restart(now: Date())
+        if wordsKeepBar { return }
         present(.working, text: text)
     }
+
+    /// The words being said keep the bar; the step comes back when they end.
+    private var wordsKeepBar: Bool { pill.isVisible && !pillHiding && model.mode == .dictating && !model.busy && !model.done }
 
     /// The sentence Glide is saying, with Skip and Stop. Never over a task, typing, listening or voice typing.
     func showSpeaking(_ text: String) {
@@ -1657,6 +1934,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         isPaused = false
         shownThisTask = false
         lastStep = ""
+        progress.reset()
         closeCard()
         clearMarks()
         endHandOver(.noAnswer)
@@ -1704,13 +1982,13 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         }
     }
 
-    /// `cancelled`: the user stopped the task, so there is nothing to celebrate.
-    func finishTask(_ text: String, cancelled: Bool = false) {
+    /// `cancelled`: the user stopped the task, so there is nothing to celebrate. `choices`: answers to a question in the text.
+    func finishTask(_ text: String, cancelled: Bool = false, choices: [String] = []) {
         let wasPaused = isPaused
         isWorking = false
         isPaused = false
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let ends = { [self] (notice: String?) in showEnding(text, notice: notice) }
+        let ends = { [self] (notice: String?) in showEnding(text, choices: choices, notice: notice) }
         if DoneMoment.eligible(mode: model.mode, shown: pill.isVisible && !pillHiding, paused: wasPaused, confirmOpen: confirmPanel != nil,
                                cancelled: cancelled, isQuestion: text.endsInQuestion, showsContent: !text.isEmpty) {
             playDone(then: ends)
@@ -1719,7 +1997,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         }
     }
 
-    private func showEnding(_ text: String, notice: String? = nil) {
+    private func showEnding(_ text: String, choices: [String], notice: String?) {
         let shown = DoneMoment.withNotice(text, notice)
         if shown.isEmpty {
             hide()
@@ -1727,7 +2005,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         } else if text.endsInQuestion || (!shownThisTask && shown.count > 70) {
             // A question stays up as a card: a four-second flash is gone before it can be answered.
             hide()
-            showCard(shown, persistent: text.endsInQuestion)
+            showCard(shown, persistent: text.endsInQuestion, choices: text.endsInQuestion ? choices : [])
         } else {
             flash(shown, seconds: 4)
             answerFlash = shown
@@ -1735,22 +2013,116 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     }
 
     func setPassThrough(_ on: Bool) {
-        if on != passThrough { VoiceLog.add("clicks: Glide's windows \(on ? "ignore clicks while Glide acts" : "take clicks again")") }
+        if on != passThrough {
+            passThroughRound += 1
+            let mine = passThroughRound
+            if on { logIfStuck("Glide's windows still ignore clicks") { $0.passThroughRound == mine } }
+        }
         passThrough = on
         pill.ignoresMouseEvents = on
         card?.ignoresMouseEvents = on
+        savedPanel?.ignoresMouseEvents = on
+    }
+
+    private func logIfStuck(_ what: String, isStuck: @escaping @MainActor (ScreenUI) -> Bool) {
+        let limit = stuckAfter
+        DispatchQueue.main.asyncAfter(deadline: .now() + limit) { [weak self] in
+            guard let self, isStuck(self) else { return }
+            VoiceLog.add("clicks: \(what) after \(Int(limit)) s")
+        }
     }
 
     /// Leaves input with the keyboard handed back at once; the next state comes from the caller.
     private func leaveInput() {
         clickMonitors.forEach(NSEvent.removeMonitor)
         clickMonitors = []
+        hideSavedList()
         field.isHidden = true
         pill.orderOut(nil)
         model.running = false
     }
 
+    // MARK: Saved tasks in the box
+
+    func controlTextDidChange(_ notification: Notification) { updateSavedList() }
+
+    /// The saved tasks under the box while what is typed is a slash and part of a name.
+    private func updateSavedList() {
+        if !field.stringValue.hasPrefix("/") { savedListClosed = false }
+        // Typed in full, Return must send the command and not run a task whose name has the word in it.
+        let offers = typingInField && !changing && !savedListClosed && !SlashTasks.isCompact(field.stringValue)
+        let tasks = offers ? SlashTasks.matching(field.stringValue, in: savedTasks()) : []
+        guard !tasks.isEmpty else { return hideSavedList() }
+        guard tasks != savedList.tasks else { return }
+        savedList.tasks = tasks
+        savedList.chosen = 0
+        if savedPanel == nil {
+            let (panel, glass) = makePanel(radius: SavedListView.radius)
+            panel.headless = pill.headless
+            panel.ignoresMouseEvents = passThrough
+            fill(glass, with: ClickHost(rootView: SavedListView(list: savedList) { [weak self] task in
+                if !Self.clickedByGlide { self?.runSaved(task) }
+            }))
+            savedPanel = panel
+            // The keyboard stays in the box, so VoiceOver is told that Return now runs a task.
+            StateAnnouncer.post("Saved tasks: \(tasks[0].name)")
+        }
+        placeSavedList()
+        savedPanel?.orderFrontRegardless()
+    }
+
+    private func placeSavedList() {
+        guard let savedPanel else { return }
+        let bar = pillFrame(for: .input, text: "")
+        let area = (pill.screen ?? activeScreen()).visibleFrame
+        savedPanel.setFrame(Self.savedListFrame(rows: savedList.tasks.count, bar: bar, atBottom: Prefs.barAtBottom, in: area), display: true)
+        savedPanel.invalidateShadow()
+    }
+
+    nonisolated static func savedListFrame(rows: Int, bar: NSRect, atBottom: Bool, in area: NSRect) -> NSRect {
+        let height = SavedListView.height(rows: rows)
+        let below = bar.minY - DS.Space.xs - height, above = bar.maxY + DS.Space.xs
+        let fitsBelow = below >= area.minY, fitsAbove = above + height <= area.maxY
+        return NSRect(x: bar.minX, y: (atBottom ? fitsAbove : !fitsBelow) ? above : below, width: bar.width, height: height)
+    }
+
+    private func hideSavedList() {
+        savedPanel?.orderOut(nil)
+        savedPanel = nil
+        savedList.tasks = []
+    }
+
+    private func highlightSaved(_ index: Int) {
+        guard savedList.tasks.indices.contains(index) else { return }
+        savedList.chosen = index
+        StateAnnouncer.post(savedList.tasks[index].name)
+    }
+
+    /// Only while the list that offers it is open: its rows can be clicked once.
+    func runSaved(_ task: SavedTask) {
+        guard savedList.tasks.contains(task) else { return }
+        draft = ""
+        endInput()
+        onRunSaved?(task)
+    }
+
+    /// The open list gets these keys before the box does.
+    private func savedListKey(_ selector: Selector) -> Bool {
+        guard savedList.tasks.indices.contains(savedList.chosen) else { return false }
+        switch selector {
+        case #selector(NSResponder.moveUp(_:)): highlightSaved(savedList.chosen - 1)
+        case #selector(NSResponder.moveDown(_:)): highlightSaved(savedList.chosen + 1)
+        case #selector(NSResponder.insertNewline(_:)): runSaved(savedList.tasks[savedList.chosen])
+        case #selector(NSResponder.cancelOperation(_:)):
+            savedListClosed = true
+            hideSavedList()
+        default: return false
+        }
+        return true
+    }
+
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        if !textView.hasMarkedText(), savedListKey(selector) { return true }
         switch selector {
         case #selector(NSResponder.insertNewline(_:)):
             let text = field.stringValue
@@ -1795,22 +2167,21 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         showCard(text)
     }
 
-    static func cardContent(_ text: String, action: CardAction? = nil, onCopy: @escaping () -> Void = {}, onClose: @escaping () -> Void) -> (NSView, NSSize) {
+    static func cardContent(_ text: String, action: CardAction? = nil, choices: [CardAction] = [], onCopy: @escaping () -> Void = {}, onClose: @escaping () -> Void) -> (NSView, NSSize) {
         let full = measure(CardView.bodyText(text), width: CardView.textWidth)
-        let below = action == nil ? 0 : CardView.actionGap + DS.Size.control
+        let rows = CGFloat(choices.count)
+        let below = (action == nil ? 0 : CardView.actionGap + DS.Size.control)
+            + (choices.isEmpty ? 0 : CardView.actionGap + rows * DS.Size.control + (rows - 1) * CardView.choiceGap)
         // Small screens: the card plus its margins and the bar must still fit.
         let textHeight = max(DS.Size.smallControl, min(full, 520, activeScreen().visibleFrame.height - 32 - 74 - below))
         let size = NSSize(width: CardView.width, height: textHeight + 32 + below)
         let view = ClickHost(rootView: CardView(text: text, textHeight: min(full, textHeight), overflows: full > textHeight, onClose: onClose, onCopy: onCopy,
-                                                action: action))
+                                                action: action, choices: choices))
         return (view, size)
     }
 
-    /// `action`: a button under the text, which also closes the card.
-    func showCard(_ text: String, persistent: Bool = false, action: CardAction? = nil) {
-        cardTimer?.invalidate()
-        card?.orderOut(nil)
-        let (panel, glass) = makePanel(radius: DS.Radius.panel)
+    /// `action`: a button under the text, which also closes the card. `choices`: answers to the question in the text.
+    func showCard(_ text: String, persistent: Bool = false, action: CardAction? = nil, choices: [String] = []) {
         let copied = { [weak self] in
             guard let self, !persistent else { return }
             self.cardTimer?.invalidate()
@@ -1822,7 +2193,55 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
                 action.run()
             }
         }
-        let (content, size) = Self.cardContent(text, action: closing, onCopy: copied) { [weak self] in self?.closeCard() }
+        let answers = choices.map { choice in CardAction(title: choice) { [weak self] in self?.choose(choice) } }
+        let (content, size) = Self.cardContent(text, action: closing, choices: answers, onCopy: copied) { [weak self] in self?.closeCard() }
+        openCard(content, size)
+        choicesShown = choices
+        announce(choices.isEmpty ? text : "\(text) Choices: \(choices.joined(separator: ", "))")
+        if !persistent { scheduleCardDismiss(after: Self.cardSeconds(text.count, voiceOver: voiceOver())) }
+    }
+
+    /// Once per card: its buttons can still be clicked while it fades out.
+    func choose(_ choice: String) {
+        guard !Self.clickedByGlide, choicesShown.contains(choice) else { return }
+        closeCard()
+        onChoice?(choice)
+    }
+
+    static func awayContent(_ summary: AwaySummary, actions: AwayCard.Actions) -> (NSView, NSSize) {
+        let full = measure(AwayCard.list(summary) { _ in }, width: AwayCard.listWidth)
+        let height = min(full, 400, activeScreen().visibleFrame.height - 74 - AwayCard.around)
+        let view = ClickHost(rootView: AwayCard(summary: summary, listHeight: height, overflows: full > height, actions: actions))
+        return (view, NSSize(width: CardView.width, height: height + AwayCard.around))
+    }
+
+    /// Stays until it is closed or a task starts: whoever was away reads it when they are back.
+    func showAway(_ summary: AwaySummary, actions: AwayCard.Actions) {
+        func closing(_ action: @escaping () -> Void) -> () -> Void {
+            { [weak self] in
+                self?.closeCard()
+                action()
+            }
+        }
+        let doNow = { (step: AwaySummary.Step) in
+            // The step may be refused just now, so the card is left open.
+            if !Self.clickedByGlide { actions.doNow(step) }
+        }
+        let (content, size) = Self.awayContent(summary, actions: .init(doNow: doNow, openChat: closing(actions.openChat), done: closing(actions.done)))
+        openCard(content, size)
+        awayPanel = card
+        announce("While you were away. \(summary.counts).")
+    }
+
+    /// The summary is the card on screen.
+    var awayShown: Bool { card != nil && card === awayPanel }
+
+    private func openCard(_ content: NSView, _ size: NSSize) {
+        cardTimer?.invalidate()
+        choicesShown = []
+        card?.orderOut(nil)
+        let (panel, glass) = makePanel(radius: DS.Radius.panel)
+        panel.headless = pill.headless
         let screen = activeScreen()
         let area = screen.visibleFrame
         let y = Prefs.barAtBottom ? area.minY + 62 : topEdge(of: screen) - size.height - 12
@@ -1831,8 +2250,11 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         panel.ignoresMouseEvents = passThrough
         fadeIn(panel, to: panel.frame)
         card = panel
-        announce(String(text.prefix(200)))
-        if !persistent { scheduleCardDismiss(after: max(10, Double(text.count) / 9)) }
+    }
+
+    /// How long an answer stays: VoiceOver reads far slower than the eye.
+    nonisolated static func cardSeconds(_ characters: Int, voiceOver: Bool) -> Double {
+        voiceOver ? max(60, Double(characters) / 5) : max(10, Double(characters) / 9)
     }
 
     private func scheduleCardDismiss(after seconds: Double) {
@@ -1850,6 +2272,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     func closeCard() {
         cardTimer?.invalidate()
+        choicesShown = []
         guard let panel = card else { return }
         card = nil
         fadeOut(panel) { panel.orderOut(nil) }
@@ -1947,7 +2370,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     static func confirmContent(_ summary: String, countdown: ConfirmCountdownModel = ConfirmCountdownModel(), reading: ConfirmReading? = nil,
                                target: AnyObject, allow: Selector, deny: Selector, change: Selector? = nil,
                                allowTitle: String = "Do it", denyTitle: String = "Not now",
-                               privacyLine: String? = nil, focusable: Bool = false, showShortcuts: Bool = true) -> (NSView, NSSize) {
+                               why: String? = nil, privacyLine: String? = nil, focusable: Bool = false, showShortcuts: Bool = true) -> (NSView, NSSize) {
         let reading = reading ?? ConfirmReading()
         let width = ConfirmBody.width, buttonHeight = ConfirmBody.buttonHeight
         let parts = ConfirmBody.parts(summary)
@@ -1957,13 +2380,14 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
             ?? measure(ConfirmBody.summaryText(summary), width: ConfirmBody.textWidth)
         let textHeight = min(full, max(100, 300 - above))
         let overflows = full > textHeight
-        let privacyHeight = privacyLine.map { measure(ConfirmBody.privacyText($0), width: ConfirmBody.textWidth) + ConfirmBody.boxGap } ?? 0
+        let notesHeight = ConfirmBody.notes(why: why, privacyLine: privacyLine)
+            .map { measure(ConfirmBody.noteText($0), width: ConfirmBody.textWidth) + ConfirmBody.boxGap }.reduce(0, +)
         let note = ConfirmBody.hasNote(overflows: overflows) ? ConfirmBody.noteHeight : 0
-        let size = NSSize(width: width, height: max(above + textHeight + privacyHeight + 5, 30) + 18 + 18 + note + buttonHeight + 16)
+        let size = NSSize(width: width, height: max(above + textHeight + notesHeight + 5, 30) + 18 + 18 + note + buttonHeight + 16)
         let root = NSView(frame: NSRect(origin: .zero, size: size))
         reading.begin(overflows: overflows)
         fill(root, with: ClickHost(rootView: ConfirmBody(summary: summary, textHeight: textHeight, overflows: overflows,
-                                                         privacyLine: privacyLine, countdown: countdown, reading: reading)))
+                                                         why: why, privacyLine: privacyLine, countdown: countdown, reading: reading)))
         let allowButton = GlideButton(title: allowTitle,
                                       hint: showShortcuts ? Prefs.confirmYesKey.glyph : "",
                                       keyName: showShortcuts ? Prefs.confirmYesKey.label : "",
@@ -1983,6 +2407,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
             denyButton.nextKeyView = allowButton
             allowButton.nextKeyView = denyButton
         }
+        denyButton.identifier = Self.safeButton
         if let change {
             let changeButton = GlideButton(title: "Change…", primary: false, target: target, action: change)
             changeButton.frame = NSRect(x: 16, y: 16, width: 92, height: buttonHeight)
@@ -1991,6 +2416,29 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         root.addSubview(denyButton)
         root.addSubview(allowButton)
         return (root, size)
+    }
+
+    private static let safeButton = NSUserInterfaceItemIdentifier("safe")
+
+    private func holdCardKey() {
+        cardKeyHeld = onCardKey?(handOverPanel != nil || (confirmRequiresHardware && confirmPanel != nil)) == true
+    }
+
+    private var cardKeyHint: String { cardKeyHeld ? " Press \(Self.cardKeyLabel) to reach its buttons." : "" }
+
+    /// The user asked for the keyboard with the card's shortcut. It starts on the button that says no.
+    func focusCard() {
+        guard let panel = (confirmRequiresHardware ? confirmPanel : nil) ?? handOverPanel else { return }
+        func buttons(in view: NSView) -> [GlideButton] { (view as? GlideButton).map { [$0] } ?? view.subviews.flatMap(buttons) }
+        let found = panel.contentView.map(buttons) ?? []
+        guard let safe = found.first(where: { $0.identifier == Self.safeButton }) else { return }
+        for (index, button) in found.enumerated() {
+            button.refusesFirstResponder = false
+            button.nextKeyView = found[(index + 1) % found.count]
+        }
+        panel.wantsKey = true
+        panel.makeKey()
+        panel.makeFirstResponder(safe)
     }
 
     /// One screen further down a question that is longer than its card. AppKit's own scroll view is moved, because the
@@ -2016,8 +2464,11 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     /// `canChange`: false for a card whose words the user wrote, such as a saved task's own command.
     func confirm(_ summary: String, canChange: Bool, allowTitle: String = "Do it", denyTitle: String = "Not now",
                  privacyLine: String? = nil, requireHardwareEvent: Bool = false, disableShortcuts: Bool = false) async -> ConfirmAnswer {
-        let about = SafetyGate.askingAbout
+        let about = SafetyGate.askingAbout, why = AskReason.current
+        let usual = ConfirmCountdown.duration(voiceOver: voiceOver())
+        let waits = ConfirmWait.seconds.map { voiceOver() ? max($0, usual) : $0 } ?? usual
         answer(.noAnswer)
+        self.allowTitle = allowTitle
         let card = ConfirmCard()
         // A tool call that is given up on must not leave a live "Do it" behind.
         return await withTaskCancellationHandler {
@@ -2025,18 +2476,19 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
                 confirmation = c
                 confirmRequiresHardware = requireHardwareEvent
                 question = summary
+                questionWhy = why
                 let (panel, glass) = makePanel(radius: DS.Radius.panel)
                 panel.headless = pill.headless
                 panel.wantsKey = requireHardwareEvent
                 if requireHardwareEvent { panel.onCancel = { [weak self] in self?.answer(.no) } }
-                countdown = ConfirmCountdown(now: Date())
+                countdown = ConfirmCountdown(now: Date(), duration: waits)
                 countdownModel.show(countdown)
                 reading = ConfirmReading()
                 let (content, size) = Self.confirmContent(summary, countdown: countdownModel, reading: reading, target: self,
                                                           allow: #selector(allowPressed(_:)), deny: #selector(denyPressed),
                                                           change: canChange ? #selector(changePressed) : nil,
                                                           allowTitle: allowTitle, denyTitle: denyTitle,
-                                                          privacyLine: privacyLine, focusable: requireHardwareEvent,
+                                                          why: why, privacyLine: privacyLine, focusable: requireHardwareEvent,
                                                           showShortcuts: !disableShortcuts)
                 let screen = (pill.isVisible ? pill.screen : nil) ?? activeScreen()
                 let asked = about.flatMap { Self.askedBox($0, screens: NSScreen.screens.map(\.frame)) }
@@ -2053,6 +2505,8 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
                                       fullyShown: { [weak panel] in panel.map(Self.fullyShown) ?? false },
                                       // The keys belong to the box while the user types a change.
                                       suspended: { [weak self] in self?.changing == true },
+                                      needsHardware: { [weak self] in self?.needsHardwareAnswer() != false },
+                                      onRefused: { [weak self] in self?.refuseSoftwareYes() },
                                       mayApprove: { [weak self] in self?.reading.mayApprove() == true },
                                       onUnread: { [weak panel] in Self.readOn(in: panel?.contentView) },
                                       onAnswer: { [weak self, weak panel] value in
@@ -2065,10 +2519,11 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
                 let yes = Prefs.confirmYesKey.label
                 // The whole question: what is left out could be the part that matters. The same one asked again is said again.
                 announcer.reset()
+                let asks = ([summary] + ConfirmBody.notes(why: why, privacyLine: privacyLine)).joined(separator: " ")
                 if disableShortcuts {
-                    announce("Glide needs your answer. \(summary)" + (privacyLine.map { " \($0)" } ?? ""))
+                    announce("Glide needs your answer. \(asks)" + cardKeyHint)
                 } else {
-                    announce("Glide needs your answer. \(summary) "
+                    announce("Glide needs your answer. \(asks) "
                         + (reading.seenEnd ? "Press \(yes) to do it" : "Press \(yes) to read on, and again at the end to do it") + ", or \(Prefs.confirmNoKey.label) for not now.")
                 }
                 if pill.isVisible, !pillHiding, model.mode == .working {
@@ -2090,6 +2545,16 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
                 guard let self, ConfirmCard.owns(current: self.confirmPanel, card: card.panel) else { return }
                 self.answer(.noAnswer)
             }
+        }
+    }
+
+    /// After a display change: an open question may be on a display that is gone, and its ring around nothing.
+    private func replaceQuestions() {
+        askRing?.orderOut(nil)
+        askRing = nil
+        let screen = (pill.isVisible ? pill.screen : nil) ?? activeScreen()
+        for panel in [confirmPanel, handOverPanel].compactMap({ $0 }) {
+            panel.setFrame(questionFrame(panel.frame.size, on: screen), display: true)
         }
     }
 
@@ -2130,6 +2595,22 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     /// What the open card asks.
     private(set) var question = ""
+    private var questionWhy: String?
+
+    /// The open question went away without an answer, with its reason and why nobody answered.
+    var onUnanswered: (_ question: String, _ why: String) -> Void = { _, _ in }
+    /// The user said yes or no to it.
+    var onAnswered: (_ question: String, _ yes: Bool) -> Void = { _, _ in }
+
+    /// The Mac was locked or went to sleep with the card open.
+    func giveUpWhileAway() {
+        if confirming { unanswered(because: SkippedStep.locked) }
+    }
+
+    private func unanswered(because reason: String) {
+        answer(.noAnswer)
+        onUnanswered(question, [questionWhy, reason].compactMap { $0 }.joined(separator: " "))
+    }
 
     /// The open card is on another display than the pointer, so the user may not see it.
     var asksElsewhere: Bool {
@@ -2154,6 +2635,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         doneButton.frame = NSRect(x: size.width - 16 - 112, y: 16, width: 112, height: ConfirmBody.buttonHeight)
         let stopButton = GlideButton(title: "Stop", primary: false, target: target, action: stop)
         stopButton.frame = NSRect(x: size.width - 16 - 112 - 8 - 112, y: 16, width: 112, height: ConfirmBody.buttonHeight)
+        stopButton.identifier = safeButton
         if focusable {
             doneButton.refusesFirstResponder = false
             stopButton.refusesFirstResponder = false
@@ -2188,7 +2670,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
                 handOverPanel = panel
                 card.panel = panel
                 if !pill.headless { NSSound(named: "Glass")?.play() }
-                announce("Your turn. \(what)")
+                announce("Your turn. \(what)" + cardKeyHint)
                 handOverTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
                     MainActor.assumeIsolated { self?.endHandOver(.noAnswer) }
                 }
@@ -2249,21 +2731,21 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     private func countdownTick(_ panel: NSWindow) {
         // Someone typing what to change is answering. A box that was only left open does not hold the card.
         if changing, CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown) < ConfirmCountdown.idleAfter {
-            countdown = ConfirmCountdown(now: Date())
+            countdown = ConfirmCountdown(now: Date(), duration: countdown.total)
             return countdownModel.show(countdown)
         }
         let pointer = NSEvent.mouseLocation
         let expired = countdown.tick(now: Date(), pointerInside: panel.frame.contains(pointer), pointer: pointer)
         countdownModel.show(countdown)
         guard expired else { return }
-        answer(.noAnswer)
+        unanswered(because: SkippedStep.noAnswer(in: countdown.total))
         flash("Not done. You did not answer.", seconds: 4)
     }
 
     /// A yes said or typed. `since`: when the user began to say it. Words begun before the card settled were meant
-    /// for something else.
-    func answerYes(since: TimeInterval) -> Bool {
-        guard !confirmRequiresHardware, let confirmPanel, Self.mayApprove(shownAt: confirmShownAt, pressedAt: since, fullyShown: Self.fullyShown(confirmPanel)) else { return false }
+    /// for something else. `bySoftware`: it was typed, and not sent with a real key or click.
+    func answerYes(since: TimeInterval, bySoftware: Bool = false) -> Bool {
+        guard !(bySoftware && needsHardwareAnswer()), !confirmRequiresHardware, let confirmPanel, Self.mayApprove(shownAt: confirmShownAt, pressedAt: since, fullyShown: Self.fullyShown(confirmPanel)) else { return false }
         answer(.yes)
         return true
     }
@@ -2293,6 +2775,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         confirmPanel = nil
         if let ring = askRing { fadeOut(ring) { ring.orderOut(nil) } }
         askRing = nil
+        if confirming, value == .yes || value == .no { onAnswered(question, value == .yes) }
         confirmation?.resume(returning: value)
         confirmation = nil
     }
@@ -2305,11 +2788,19 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         fullyShown && pressedAt - shownAt >= ConfirmKey.settleTime
     }
 
+    /// The card stays open. The sound tells someone who works through screen sharing that the press arrived.
+    private func refuseSoftwareYes() {
+        if !pill.headless { NSSound.beep() }
+    }
+
     @objc func allowPressed(_ sender: Any?) {
+        let isHardware = (sender as? GlideButton)?.hardwarePressed == true
         if confirmRequiresHardware {
-            guard (sender as? GlideButton)?.hardwarePressed == true else { return }
+            guard isHardware else { return }
         } else if Self.clickedByGlide {
             return
+        } else if !isHardware, needsHardwareAnswer() {
+            return refuseSoftwareYes()
         }
         let pressedAt = (sender as? GlideButton)?.pressedAt ?? ProcessInfo.processInfo.systemUptime
         guard let confirmPanel, Self.mayApprove(shownAt: confirmShownAt, pressedAt: pressedAt, fullyShown: Self.fullyShown(confirmPanel)),

@@ -53,6 +53,23 @@ struct AudioBackupTests {
         #expect(backup.end() == nil)
     }
 
+    /// The key pressed again before the last words were handed over.
+    @Test func anUtteranceClosedByTheNextOneIsStillReturnedAndDiscarded() throws {
+        let dir = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let backup = AudioBackup(folder: dir)
+        let first = backup.begin()
+        backup.append(sine())
+        let second = backup.begin()
+        backup.append(sine())
+        let url = try #require(backup.end(first))
+        #expect(exists(url))
+        backup.discard(first)
+        #expect(!exists(url))
+        let next = try #require(backup.end(second))
+        #expect(exists(next))
+    }
+
     @Test func understoodAudioIsDeletedAtOnceWhenOff() throws {
         let dir = try makeFolder()
         defer { try? FileManager.default.removeItem(at: dir) }

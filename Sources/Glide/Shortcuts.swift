@@ -25,7 +25,7 @@ enum GlideAction: String, CaseIterable, Identifiable {
         case .markArea: return "Mark an area on screen"
         case .toggleDoNotInterrupt: return "Don't interrupt on or off"
         case .attachWindow: return "Add the window in front to Chat"
-        case .pasteLast: return "Type my last dictation again"
+        case .pasteLast: return "Type my last voice typing again"
         case .editSelection: return "Change the selected text by voice"
         }
     }
@@ -102,7 +102,12 @@ enum Shortcuts {
         return out
     }
 
-    /// "⌃⌥G" as its keys, "⌃", "⌥" and "G", each to be drawn as a cap of its own.
+    /// What VoiceOver calls the button that changes a key: the keys alone would not say what they are for.
+    static func buttonName(_ action: String, _ label: String?) -> String {
+        label.map { "\(action): \(spelled($0))" } ?? "Set key for \(action)"
+    }
+
+    /// "⌃⌥G" as its keys,"⌃", "⌥" and "G", each to be drawn as a cap of its own.
     static func caps(_ label: String) -> [String] {
         let modifiers = label.prefix { "⌃⌥⇧⌘".contains($0) }
         return modifiers.map(String.init) + [String(label.dropFirst(modifiers.count))].filter { !$0.isEmpty }
@@ -114,6 +119,13 @@ enum Shortcuts {
         return GlideAction.allCases.first { other in
             other != action && Self.shortcut(for: other).map { $0.code == shortcut.code && $0.modifiers == shortcut.modifiers } == true
         }?.title
+    }
+
+    /// Why a combination just pressed for `action` (nil for Ask Glide) can't be used, said while the user can still press another.
+    static func conflict(_ shortcut: Shortcut, for action: GlideAction?, askKey: Shortcut, isFree: (Shortcut) -> Bool) -> String? {
+        if let why = refusal(shortcut) { return why }
+        if let owner = owner(of: shortcut, besides: action, askKey: askKey) { return "\(shortcut.label) already does “\(owner)”. Press another." }
+        return isFree(shortcut) ? nil : "Another app uses \(shortcut.label). Press another."
     }
 
     /// Whether the standard key was changed or removed, so there is one to go back to.
@@ -178,5 +190,19 @@ enum Shortcuts {
     /// For messages: how to turn Glide back on.
     static var turnOnHint: String {
         label(.toggleGlide).map { "\($0) turns it back on" } ?? "Turn it on from the menu bar"
+    }
+
+    /// What is off when the assistant can't act. With voice typing still on, only the assistant is.
+    static func offState(_ power: Power = .saved, at now: Date = Date()) -> String {
+        if power.dictationActive(at: now) { return "The assistant is off" }
+        return power.main && power.paused(at: now) ? "Glide is paused" : "Glide is off"
+    }
+
+    /// `offState` and how to end it. The main key would turn voice typing off too, so it is not named for the assistant.
+    static func whyOff(_ power: Power = .saved, at now: Date = Date()) -> String {
+        let hint = power.dictationActive(at: now)
+            ? label(.toggleAssistant).map { "\($0) turns it on" } ?? "Turn it on from the menu bar"
+            : turnOnHint
+        return "\(offState(power, at: now)). \(hint)"
     }
 }
