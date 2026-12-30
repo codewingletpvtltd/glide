@@ -24,7 +24,7 @@ Glide's code requirement names only the app's identifier, which any copy can car
 
 - **Screen capture**: Glide sharing screen pictures or on-screen text beyond what [README.md](README.md#what-leaves-your-mac) describes, or capturing when no task is running. Password field contents leaving the Mac.
 - **Input control**: a click, key press or command Glide was not asked for, or one that a web page, document or message on screen can make it run (prompt injection).
-- **Safety gate**: any way to send, post, pay or delete without the confirmation that `SafetyGate` asks for, or to turn on terminal commands, file editing or self-editing code when they are off in Settings.
+- **Safety gate**: any way to send, post, pay or delete without the confirmation that `SafetyGate` asks for, or to turn on terminal commands, file editing or self-editing code when they are off in Settings. Unrestricted turns terminal commands on; there, a way to get a command past `CommandFloor` counts.
 - Data in `~/.glide` readable by other users, or a release zip that does not match its `SHA256SUMS.txt`.
 
 ## Not in scope
