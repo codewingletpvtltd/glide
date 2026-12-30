@@ -23,7 +23,9 @@ enum AXAccess {
     /// Nil before macOS 27.3. `CGPreflightPostEventAccess()` is no substitute: it can keep its first answer until Glide restarts.
     private static func trustedForAllApps() -> Bool? {
         guard let targetOption, let allApplications else { return nil }
-        return AXIsProcessTrustedWithOptions([targetOption: allApplications] as CFDictionary)
+        // macOS 26 crashes when the prompt option is left out.
+        let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        return AXIsProcessTrustedWithOptions([prompt: false, targetOption: allApplications] as [String: Any] as CFDictionary)
     }
 
     /// A string constant looked up by name, as the SDK Glide is built with may be older than the macOS it runs on.

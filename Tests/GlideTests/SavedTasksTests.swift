@@ -100,6 +100,19 @@ final class SavedTasksTests {
         #expect(Set(copies) == ["not json", "nor this"], "the older copy may hold the only tasks")
     }
 
+    @Test func filesSetAsideInTheSameMillisecondAreAllMoved() throws {
+        let url = file(), now = Date()
+        func setAside(_ text: String, keepingOlder: Bool) throws -> Set<String> {
+            try Data(text.utf8).write(to: url)
+            #expect(DamagedFile.setAside(url, at: now, keepingOlder: keepingOlder))
+            return Set(try DamagedFile.copies(of: url).map { try String(contentsOf: $0, encoding: .utf8) })
+        }
+        #expect(try setAside("one", keepingOlder: true) == ["one"])
+        #expect(try setAside("two", keepingOlder: true) == ["one", "two"])
+        #expect(try setAside("three", keepingOlder: true) == ["one", "two", "three"])
+        #expect(try setAside("four", keepingOlder: false) == ["four"])
+    }
+
     @Test func aSignatureForAnotherUseFitsNoSavedTask() throws {
         let tasks = store()
         let signature = try #require(tasks.signature(for: "tidy up", use: "continue"))

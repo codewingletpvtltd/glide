@@ -105,7 +105,10 @@ enum DamagedFile {
     /// written over.
     static func setAside(_ url: URL, at date: Date = Date(), keepingOlder: Bool = false) -> Bool {
         let older = keepingOlder ? [] : copies(of: url)
-        let copy = url.appendingPathExtension("damaged-\(Int64(date.timeIntervalSince1970 * 1000))")
+        var stamp = Int64(date.timeIntervalSince1970 * 1000)
+        var copy: URL { url.appendingPathExtension("damaged-\(stamp)") }
+        // Another copy may be from the same millisecond, and a move onto it fails.
+        while FileManager.default.fileExists(atPath: copy.path) { stamp += 1 }
         guard (try? FileManager.default.moveItem(at: url, to: copy)) != nil else { return false }
         for old in older { try? FileManager.default.removeItem(at: old) }
         return true
