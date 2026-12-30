@@ -74,8 +74,6 @@ struct SettingsPlacesTests {
     @Test func everyCardCanBeFoundAndEveryTabShows() {
         #expect(Set(SettingsSearch.all.map(\.section)) == Set(SettingsSection.allCases))
         #expect(Set(SettingsSearch.all.map(\.title)).count == SettingsSearch.all.count)
-        #expect(SettingsTab.shown(canLearn: true) == SettingsTab.allCases)
-        #expect(!SettingsTab.shown(canLearn: false).contains(.learning))
     }
 
     /// The menu bar still opens these two the old way.
@@ -85,6 +83,8 @@ struct SettingsPlacesTests {
         #expect(model.tab == .shortcuts && model.scrollTarget == "shortcuts")
         model.open(.general, section: "saved")
         #expect(model.tab == .tasks)
+        model.open(.safety, section: "outsideControl")
+        #expect(model.tab == .connectors)
         model.open(.permissions)
         #expect(model.tab == .permissions && model.scrollTarget == nil)
     }
@@ -97,8 +97,16 @@ struct SettingsPlacesTests {
         #expect(SettingsSearch.results("model").first?.title == "Model")
         #expect(SettingsSearch.results("e").count == 8)
         for name in ["ultra free", "standard", "relaxed", "unrestricted"] { #expect(SettingsSearch.results(name).first?.section == .asking) }
-        #expect(SettingsSearch.results("lessons", canLearn: false).isEmpty)
-        #expect(SettingsSearch.results("lessons", canLearn: true).first?.section == .learning)
+        for typed in ["terminal", "claude code", "codex", "MCP", "CLI"] { #expect(SettingsSearch.results(typed).contains { $0.section.tab == .connectors }, "\(typed)") }
+        #expect(SettingsSearch.results("lessons").first?.section == .learning)
+    }
+
+    @Test func arrowsMoveThroughTheShownTabsAndStopAtTheEnds() {
+        let shown = SettingsTab.allCases.filter { $0 != .learning }
+        #expect(SettingsTab.next(to: .general, step: 1, in: shown) == .ai)
+        #expect(SettingsTab.next(to: .ai, step: -1, in: shown) == .general)
+        #expect(SettingsTab.next(to: .general, step: -1, in: shown) == .general)
+        #expect(SettingsTab.next(to: .activity, step: 1, in: shown) == .activity)
     }
 
     @Test func aSwitchWithoutEffectShowsOffAndKeepsTheChoice() {
@@ -161,6 +169,33 @@ struct ActivitySettingsTests {
         try [line(1), line(2), "broken", line(2)].joined(separator: "\n")
             .write(to: folder.appendingPathComponent("journal.jsonl"), atomically: true, encoding: .utf8)
         #expect(TaskRecord.recent(in: folder).map(\.at) == ["2026-12-20T10:02:00Z", "2026-12-20T10:01:00Z"])
+    }
+
+    @Test func onlyTheNewestTenRequestsShowUntilAskedForAll() {
+        let many = Array(1...11)
+        #expect(ActivitySettings.shown(many, all: false) == Array(1...10))
+        #expect(ActivitySettings.shown(many, all: true) == many)
+        #expect(ActivitySettings.shown([1, 2], all: false) == [1, 2])
+    }
+
+    @Test(arguments: [("escape", "Stopped by you"), ("stuck", "Stopped by Glide")])
+    func aTaskTheUserStoppedIsNotAFailure(by: String, ending: String) throws {
+        let line = #"{"at":"2026-12-20T10:00:00Z","request":"Open Mail","outcome":"stopped by the user","stopped_by":"\#(by)"}"#
+        #expect(try JSONDecoder().decode(TaskRecord.self, from: Data(line.utf8)).ending == ending)
+    }
+}
+
+struct HandsFreeStateTests {
+    @Test func itIsOnOnlyWhileItListens() {
+        let now = Date(), on = Power(assistant: true, dictation: true)
+        func state(_ power: Power, wanted: Bool = true, listens: Bool = true) -> HandsFreeState {
+            .of(wanted: wanted, power: power, listenerRuns: listens, at: now)
+        }
+        #expect(state(on) == .on)
+        #expect(state(on, wanted: false) == .off)
+        #expect(state(on, listens: false) == .noMicrophone)
+        #expect(state(Power(assistant: false, dictation: true), listens: false) == .blocked("The assistant is off"))
+        #expect(state(Power(assistant: true, dictation: true, pausedUntil: now.addingTimeInterval(60))) == .blocked("Glide is paused"))
     }
 }
 

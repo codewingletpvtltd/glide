@@ -59,6 +59,9 @@ struct Power: Equatable {
         return Power(assistant: assistant, dictation: dictation)
     }
 
+    /// Voice typing goes back to what the user had picked.
+    func withAssistantOn() -> Power { Power(assistant: true, dictation: dictation) }
+
     static var saved: Power {
         get {
             let d = UserDefaults.standard

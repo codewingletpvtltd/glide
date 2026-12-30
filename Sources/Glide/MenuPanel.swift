@@ -40,9 +40,14 @@ final class MenuModel: ObservableObject {
     var openSettings: () -> Void = {}
     /// Settings at "When Glide asks first". Nil opens Settings as usual.
     var openSafety: (() -> Void)?
+    /// Settings at the update card.
+    var openUpdate: () -> Void = {}
     var quit: () -> Void = {}
     var report: () -> Void = {}
     var status: () -> String? = { nil }
+    var taskPaused: () -> Bool = { false }
+    /// False when hands-free should be listening but the microphone did not start.
+    var listenerRuns: () -> Bool = { true }
     var stop: () -> Void = {}
     var showGuide: () -> Void = {}
     var thingsToTry: () -> Void = {}
@@ -52,6 +57,8 @@ final class MenuModel: ObservableObject {
     var setDoNotInterrupt: (Bool) -> Void = { _ in }
     var runSaved: (SavedTask) -> Void = { _ in }
     var editSaved: () -> Void = {}
+    /// Settings with the editor for a new saved task open.
+    var newSaved: () -> Void = {}
     var askKeyTaken: () -> Bool = { false }
     /// What was said last, which macOS may have misheard or the network lost.
     var spoken: () -> Spoken = { Spoken() }
@@ -72,8 +79,8 @@ struct MenuPanel: View {
     @ObservedObject var model: MenuModel
     @AppStorage(Theme.key) private var theme = Theme.standard
     @ObservedObject private var updater = Updater.shared
+    @ObservedObject var jobs = CommandJobs.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorSchemeContrast) private var contrast
     var power: () -> Power = { Power.saved }
     var missing: () -> [Permission] = { Permission.missing }
     var setupLeft: () -> Int? = { Guide.stepsLeft() }
@@ -82,6 +89,7 @@ struct MenuPanel: View {
     var ultraFree: () -> Bool = { Prefs.ultraFree }
     var unrestricted: () -> Bool = { Prefs.unrestricted }
     var askBeforeSending: () -> Bool = { Prefs.askBeforeSending }
+    var aiReady: () -> Bool = { MenuPanel.aiReady(in: .shared) }
 
     var body: some View {
         let blocked = missing()
@@ -112,7 +120,7 @@ struct MenuPanel: View {
             if let status = model.status() {
                 HStack(spacing: DS.Space.s) {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("Working on").font(DS.Font.caption).foregroundStyle(DS.secondary)
+                        Text(model.taskPaused() ? "Paused" : "Working on").font(DS.Font.caption).foregroundStyle(DS.secondary)
                         Text(status).font(DS.Font.label).help(status)
                     }
                     .lineLimit(1)
@@ -123,6 +131,8 @@ struct MenuPanel: View {
                 .frame(height: 46)
                 .background(card)
             }
+
+            if !jobs.running.isEmpty { backgroundCommands(jobs.running) }
 
             if let row = Self.updateRow(updateState?() ?? updater.state, asked: updater.asked) {
                 updateCard(row)
@@ -138,9 +148,12 @@ struct MenuPanel: View {
 
             HStack(spacing: 8) {
                 let taken = running && p.assistant && model.askKeyTaken()
-                tile("Assistant", idle ?? (taken ? "Shortcut taken" : p.assistant ? "On, \(Prefs.shortcutLabel)" : "Off"), icon: "sparkles", isOn: p.assistant, enabled: running,
-                     warns: taken, help: off ?? ["Does tasks on your screen", Self.onNote(ultraFree: ultraFree(), unrestricted: unrestricted())]
-                         .compactMap { $0 }.joined(separator: ". ")) {
+                let noAI = running && p.assistant && !aiReady()
+                let allowFirst = running && p.assistant ? Self.allowFirst(blocked) : nil
+                let state = allowFirst != nil ? "Needs access" : noAI ? "AI not ready" : taken ? "Shortcut taken" : p.assistant ? "On, \(Prefs.shortcutLabel)" : "Off"
+                let does = ["Does tasks on your screen", Self.onNote(ultraFree: ultraFree(), unrestricted: unrestricted())].compactMap { $0 }.joined(separator: ". ")
+                tile("Assistant", idle ?? state, icon: "sparkles", isOn: p.assistant && allowFirst == nil, enabled: running,
+                     warns: allowFirst != nil || noAI || taken, help: off ?? allowFirst ?? (noAI ? "Connect an AI in Settings > AI" : does)) {
                     var next = p
                     next.assistant.toggle()
                     model.setPower(next)
@@ -152,15 +165,18 @@ struct MenuPanel: View {
                     model.setPower(next)
                 }
                 // Turning hands-free on also turns the assistant on, so it only needs Glide on.
-                tile("Hands-free", idle ?? (Prefs.handsFree && p.assistantActive() ? "On" : "Off"), icon: "waveform", isOn: Prefs.handsFree && p.assistantActive(), enabled: running,
-                     help: off ?? "The assistant, without holding a key") {
-                    model.setHandsFree(!(Prefs.handsFree && p.assistantActive()))
+                let listening = HandsFreeState.of(wanted: Prefs.handsFree, power: p, listenerRuns: model.listenerRuns())
+                let hears = listening == .noMicrophone ? "No microphone" : listening != .on ? "Off" : VoicePrefs.handsFreeNeedsName ? "Say \"Glide\"" : "On"
+                tile("Hands-free", idle ?? hears,
+                     icon: "waveform", isOn: listening == .on, enabled: running, warns: listening == .noMicrophone,
+                     help: off ?? listening.reason ?? "The assistant, without holding a key") {
+                    model.setHandsFree(listening != .on)
                 }
             }
 
             HStack(spacing: 8) {
                 action("Chat", icon: "bubble.left", key: .openChat) { model.openChat() }
-                action("Type a task", icon: "character.cursor.ibeam", enabled: p.assistantActive(), key: .typeRequest,
+                action("Type a request", short: "Type", icon: "character.cursor.ibeam", enabled: p.assistantActive(), key: .typeRequest,
                        why: off ?? "Turn the assistant on first") { model.typeRequest() }
                 action("New chat", icon: "square.and.pencil", key: .newChat) { model.newConversation() }
                 if paused {
@@ -173,7 +189,7 @@ struct MenuPanel: View {
             }
 
             asksFirst(AskMode.of(askBeforeSending: askBeforeSending(), ultraFree: ultraFree(), unrestricted: unrestricted()))
-            doNotInterrupt(enabled: p.assistantActive())
+            doNotInterrupt(enabled: p.assistantActive(), why: off ?? "Turn the assistant on first")
             savedTasks(enabled: p.assistantActive(), why: off ?? "Turn the assistant on first")
             lastSpoken(model.spoken())
 
@@ -188,16 +204,13 @@ struct MenuPanel: View {
                     Divider()
                     Button("Report a problem", action: model.report)
                 } label: {
-                    Label("Help", systemImage: "questionmark.circle")
-                        .font(DS.Font.label)
-                        .foregroundStyle(DS.secondary)
+                    footerLabel(opens("Help"), icon: "questionmark.circle")
                 }
                 .menuStyle(.button)
-                .buttonStyle(.plain)
+                .buttonStyle(PressStyle(radius: DS.Radius.control))
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .padding(.horizontal, 8)
-                .frame(height: 28)
+                .accessibilityLabel("Help")
                 Spacer()
                 footer("Quit", icon: "power") { model.quit() }
             }
@@ -208,7 +221,44 @@ struct MenuPanel: View {
         .frame(width: 320)
         // The popover takes exactly the height of what is in it.
         .fixedSize(horizontal: false, vertical: true)
-        .tint(.primary)
+    }
+
+    /// Servers and the like that a task left running on purpose. One row for any number of them.
+    private func backgroundCommands(_ running: [CommandJobs.Job]) -> some View {
+        let names = running.map { TaskPlan.clip($0.command, 60) }.joined(separator: ", ")
+        let stopping = running.allSatisfy(\.isStopping)
+        return HStack(spacing: DS.Space.s) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(stopping ? "Stopping" : running.count == 1 ? "Command left running" : "\(running.count) commands left running").font(DS.Font.caption).foregroundStyle(DS.secondary)
+                Text(names).font(DS.Font.label).help(names)
+            }
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Group {
+                if running.count == 1 {
+                    Button("Stop") { running.forEach { jobs.stop($0.id) } }.accessibilityLabel("Stop the command")
+                } else {
+                    Menu {
+                        ForEach(running) { job in
+                            Button(TaskPlan.clip(job.command, 60)) { jobs.stop(job.id) }.disabled(job.isStopping)
+                        }
+                        Divider()
+                        Button("Stop all") { running.forEach { jobs.stop($0.id) } }
+                    } label: {
+                        opens("Stop")
+                    }
+                    .menuStyle(.button)
+                    .accessibilityLabel("Stop a command")
+                }
+            }
+            .buttonStyle(.glideSecondary)
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(stopping)
+        }
+        .padding(.horizontal, DS.Space.m)
+        .frame(height: 46)
+        .background(card)
     }
 
     private func finishSetup(_ left: Int) -> some View {
@@ -228,27 +278,29 @@ struct MenuPanel: View {
     }
 
     private func setup(_ blocked: [Permission]) -> some View {
-        VStack(alignment: .leading, spacing: DS.Space.s) {
+        let needed = Set(Guide.needed.map(\.title)).intersection(blocked.map(\.title))
+        return VStack(alignment: .leading, spacing: DS.Space.s) {
             HStack(spacing: DS.Space.s) {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(DS.warn).frame(width: 18)
-                Text(blocked.count == 1 ? "Glide needs 1 more thing" : "Glide needs \(blocked.count) more things")
+                Image(systemName: needed.isEmpty ? "info.circle" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(needed.isEmpty ? DS.secondary : DS.warn).frame(width: 18)
+                Text(needed.isEmpty ? "To talk to Glide" : needed.count == 1 ? "Glide needs 1 more thing" : "Glide needs \(needed.count) more things")
             }
             .font(DS.Font.label.weight(.semibold))
             ForEach(blocked) { permission in
                 HStack(spacing: DS.Space.s) {
                     Image(systemName: permission.icon).font(DS.Font.label).frame(width: 18)
-                    Text(permission.title).font(DS.Font.label).lineLimit(1)
+                    Text(needed.contains(permission.title) ? permission.name : "\(permission.name) (optional)").font(DS.Font.label).lineLimit(1)
                     Spacer()
                     Button("Allow") { permission.ask() }
                         .buttonStyle(.glideSecondary)
                         .controlSize(.small)
-                        .accessibilityLabel("Allow \(permission.title)")
+                        .accessibilityLabel("Allow \(permission.name)")
                 }
-                .help(permission.why)
+                .help("\(permission.name). \(permission.why)")
             }
         }
         .padding(DS.Space.m)
-        .background(warningCard)
+        .background { if needed.isEmpty { card } else { warningCard } }
     }
 
     /// The same choice as in Settings > Safety. Unrestricted is only turned on there, where its question is.
@@ -281,7 +333,7 @@ struct MenuPanel: View {
         .help(mode.detail)
     }
 
-    private func doNotInterrupt(enabled: Bool) -> some View {
+    private func doNotInterrupt(enabled: Bool, why: String) -> some View {
         let on = model.doNotInterrupt()
         let off = !enabled && !on
         return HStack(spacing: DS.Space.s) {
@@ -303,7 +355,7 @@ struct MenuPanel: View {
         .padding(.horizontal, DS.Space.m)
         .frame(height: 46)
         .background(card)
-        .help("While Glide works, your clicks, keys and hands-free talk won't pause it. Esc still does" + (Shortcuts.label(.toggleDoNotInterrupt).map { " (\($0))" } ?? ""))
+        .help(off ? why : "While Glide works, your clicks, keys and hands-free talk won't pause it. Esc still does" + (Shortcuts.label(.toggleDoNotInterrupt).map { " (\($0))" } ?? ""))
     }
 
     private func savedTasks(enabled: Bool, why: String) -> some View {
@@ -317,7 +369,7 @@ struct MenuPanel: View {
                     Button(task.name) { model.runSaved(task) }.disabled(!enabled)
                 }
                 if !tasks.isEmpty { Divider() }
-                Button(tasks.isEmpty ? "Save a task…" : "Edit saved tasks…", action: model.editSaved)
+                Button(tasks.isEmpty ? "Save a task…" : "Edit saved tasks…", action: tasks.isEmpty ? model.newSaved : model.editSaved)
             } label: {
                 opens(tasks.isEmpty ? "Add" : "Run")
             }
@@ -334,14 +386,15 @@ struct MenuPanel: View {
     }
 
     private func lastSpoken(_ spoken: MenuModel.Spoken) -> some View {
-        HStack(spacing: DS.Space.s) {
+        let nothing = spoken == MenuModel.Spoken()
+        return HStack(spacing: DS.Space.s) {
             Image(systemName: "mic").font(DS.Font.label).frame(width: 18)
             Text("Last thing you said").font(DS.Font.label).lineLimit(1)
             Spacer()
             Menu {
-                Button("Try the request again", action: model.retryRequest).disabled(!spoken.canRetryRequest)
+                Button("Retry the request and copy the text", action: model.retryRequest).disabled(!spoken.canRetryRequest)
                 Divider()
-                Button("Try voice typing again", action: model.retryDictation).disabled(!spoken.canRetryDictation)
+                Button("Retry voice typing and copy the text", action: model.retryDictation).disabled(!spoken.canRetryDictation)
                 Button("Copy the typed text") { model.copyDictation(false) }.disabled(!spoken.canCopy)
                 Button("Copy it as spoken") { model.copyDictation(true) }.disabled(!spoken.canCopyAsSpoken)
             } label: {
@@ -351,15 +404,16 @@ struct MenuPanel: View {
             .buttonStyle(.glideSecondary)
             .controlSize(.small)
             .fixedSize()
+            .disabled(nothing)
         }
         .padding(.horizontal, DS.Space.m)
         .frame(height: 38)
         .background(card)
-        .help("When Glide heard you wrong or could not type it")
+        .help(nothing ? "Nothing said yet" : "When Glide heard you wrong or could not type it")
     }
 
     /// The words of a button that opens a menu. Its style draws no arrow of its own.
-    private func opens(_ title: String) -> some View {
+    private func opens(_ title: String) -> Text {
         Text("\(title)  \(Image(systemName: "chevron.down"))")
     }
 
@@ -378,6 +432,14 @@ struct MenuPanel: View {
 
     private func on(_ p: Power) -> Bool { p.assistantActive() || p.dictationActive() }
 
+    /// False when no AI was picked or found, or the one in use has something for the user to put right. One that was only
+    /// offline or out of quota at its last check, or never checked, still counts.
+    nonisolated static func aiReady(in memory: ConnectionMemory) -> Bool {
+        guard let chosen = Connections.chosen(in: memory) else { return false }
+        guard let found = memory[chosen] else { return true }
+        return ![.notSetUp, .signInNeeded, .notInstalled, .updateNeeded, .keyRejected].contains(ConnectionState(found))
+    }
+
     static let ultraNote = "Relaxed: sends without asking"
 
     static let unrestrictedNote = "Unrestricted: pays and deletes without asking"
@@ -387,6 +449,12 @@ struct MenuPanel: View {
     /// Said when Glide is on: only the modes that take questions away are worth a reminder.
     static func onNote(ultraFree: Bool, unrestricted: Bool = false) -> String? {
         unrestricted ? unrestrictedNote : ultraFree ? ultraNote : nil
+    }
+
+    /// What the Assistant tile says while it can't act, or nil when nothing it needs is missing.
+    static func allowFirst(_ missing: [Permission], needed: [Permission] = Guide.needed) -> String? {
+        let names = missing.filter { permission in needed.contains { $0.title == permission.title } }.map(\.name)
+        return names.isEmpty ? nil : "Allow \(names.joined(separator: " and ")) above first"
     }
 
     struct UpdateRow {
@@ -402,7 +470,7 @@ struct MenuPanel: View {
             return UpdateRow(title: "Downloading \(version)", detail: "\(percent)% downloaded", action: .busy)
         case let .installing(version): return UpdateRow(title: "Installing \(version)", detail: "Glide reopens by itself", action: .busy)
         case let .ready(version): return UpdateRow(title: "Update \(version) is ready", detail: "Installs when Glide is free", action: .install)
-        case let .confirm(version): return UpdateRow(title: "Update \(version) is ready", detail: "Install it in Settings", action: .settings)
+        case let .confirm(version): return UpdateRow(title: "Update \(version) is ready", detail: "A major update", action: .install)
         case .failed where asked: return UpdateRow(title: "Update didn't finish", detail: "See why in Settings", action: .settings)
         default: return nil
         }
@@ -421,7 +489,7 @@ struct MenuPanel: View {
             case .busy: ProgressView().controlSize(.small).accessibilityLabel("Working")
             case .install: Button("Install") { updater.check() }.buttonStyle(.glideSecondary).controlSize(.small)
             case .settings:
-                Button("Settings", action: model.openSettings).buttonStyle(.glideSecondary).controlSize(.small).accessibilityLabel("Open Settings")
+                Button("Settings", action: model.openUpdate).buttonStyle(.glideSecondary).controlSize(.small).accessibilityLabel("Open Settings")
             }
         }
         .padding(.horizontal, DS.Space.m)
@@ -437,10 +505,10 @@ struct MenuPanel: View {
         return on(p) ? Self.onNote(ultraFree: ultraFree(), unrestricted: unrestricted()) : "Off. " + (Shortcuts.label(.toggleGlide).map { "\($0) turns it on" } ?? "Turn it on here")
     }
 
-    /// Flat: the popover is already a material. The edge shows only under Increase Contrast, where the fill is too faint.
+    /// Flat: the popover is already a material.
     private var card: some View {
         let shape = RoundedRectangle(cornerRadius: DS.Radius.tile, style: .continuous)
-        return shape.fill(DS.tile).overlay { if contrast == .increased { shape.strokeBorder(DS.stroke) } }
+        return shape.fill(DS.menuTile).overlay(shape.strokeBorder(DS.stroke))
     }
 
     private var warningCard: some View { RoundedRectangle(cornerRadius: DS.Radius.tile, style: .continuous).fill(DS.warnFill) }
@@ -458,8 +526,8 @@ struct MenuPanel: View {
                     .background(Circle().fill(lit ? theme.fill : Color.primary.opacity(0.12)))
                     .animation(Motion.tileColour(reduceMotion: reduceMotion), value: lit)
                 Spacer(minLength: DS.Space.s)
-                Text(title).font(DS.Font.label.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.85)
-                Text(detail).font(DS.Font.caption).foregroundStyle(warns ? DS.warn : DS.secondary).lineLimit(1).minimumScaleFactor(0.85)
+                Text(title).font(DS.Font.label.weight(.semibold)).foregroundStyle(enabled ? DS.text : DS.disabled).lineLimit(1).minimumScaleFactor(0.85)
+                Text(detail).font(DS.Font.caption).foregroundStyle(!enabled ? DS.disabled : warns ? DS.warn : DS.secondary).lineLimit(1).minimumScaleFactor(0.85)
                     // One height, also when a long state shrinks, so the title above it stays put.
                     .frame(height: 14)
             }
@@ -476,14 +544,15 @@ struct MenuPanel: View {
         .accessibilityHint("Turns it on or off")
     }
 
-    private func action(_ title: String, icon: String, enabled: Bool = true, key: GlideAction? = nil, why: String = "",
+    private func action(_ title: String, short: String? = nil, icon: String, enabled: Bool = true, key: GlideAction? = nil, why: String = "",
                         action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 5) {
                 Image(systemName: icon).font(.system(size: 15)).frame(height: 18)
-                Text(title).font(.system(size: 10.5)).foregroundStyle(DS.secondary).lineLimit(1).minimumScaleFactor(0.9)
+                    .foregroundStyle(enabled ? DS.text : DS.disabled)
+                Text(short ?? title).font(.system(size: 10.5)).foregroundStyle(enabled ? DS.secondary : DS.disabled).lineLimit(1).minimumScaleFactor(0.85)
             }
-            .padding(.horizontal, DS.Space.xs)
+            .padding(.horizontal, DS.Space.xxs)
             .frame(maxWidth: .infinity)
             .frame(height: 56)
             .background(card)
@@ -492,18 +561,21 @@ struct MenuPanel: View {
         .buttonStyle(PressStyle())
         .disabled(!enabled)
         .help(!enabled ? why : key.flatMap { Shortcuts.label($0) }.map { "\(title) (\($0))" } ?? title)
+        .accessibilityLabel(title)
     }
 
     private func footer(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: icon)
-                .font(DS.Font.label)
-                .foregroundStyle(DS.secondary)
-                .padding(.horizontal, 8)
-                .frame(height: 28)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(PressStyle(radius: DS.Radius.control))
+        Button(action: action) { footerLabel(Text(title), icon: icon) }
+            .buttonStyle(PressStyle(radius: DS.Radius.control))
+    }
+
+    private func footerLabel(_ title: Text, icon: String) -> some View {
+        Label { title } icon: { Image(systemName: icon) }
+            .font(DS.Font.label)
+            .foregroundStyle(DS.secondary)
+            .padding(.horizontal, 8)
+            .frame(height: 28)
+            .contentShape(Rectangle())
     }
 }
 
@@ -524,10 +596,12 @@ private struct PressStyle: ButtonStyle {
             configuration.label
                 // Grey, not faded: what is off still has to be readable.
                 .foregroundStyle(enabled ? DS.text : DS.secondary)
-                .background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(enabled && hover.on ? DS.hover : .clear))
+                // On top: a light tile would cover a tint drawn behind it.
+                .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(enabled && hover.on ? DS.hover : .clear).allowsHitTesting(false))
                 .animation(.easeOut(duration: 0.12), value: hover.on)
                 .pressFeedback(configuration.isPressed)
                 .onHover { hover.on = $0 }
+                .blockedCursor()
         }
     }
 }

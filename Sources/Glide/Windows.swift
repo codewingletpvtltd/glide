@@ -9,9 +9,11 @@ enum WindowGoal: String, CaseIterable {
 }
 
 protocol WindowDriver {
-    func isMinimized() async -> Bool
-    func isFullScreen() async -> Bool
+    /// Nil when the app does not answer.
+    func isMinimized() async -> Bool?
+    func isFullScreen() async -> Bool?
     func isMaximized() async -> Bool
+    func size() async -> CGSize
     func requestMinimized(_ on: Bool) async
     func requestFullScreen(_ on: Bool) async
     func requestMaximized() async
@@ -21,9 +23,13 @@ protocol WindowDriver {
 }
 
 enum WindowControl {
-    static func reach(_ goal: WindowGoal, with window: WindowDriver) async throws {
-        let notMinimized = { await !window.isMinimized() }
-        let notFullScreen = { await !window.isFullScreen() }
+    /// `limit` is how many seconds each change may take: every question to an app that hangs waits for its own timeout.
+    static func reach(_ goal: WindowGoal, with window: WindowDriver, limit: TimeInterval = 10) async throws {
+        let notMinimized = { await window.isMinimized().map { !$0 } }
+        let notFullScreen = { await window.isFullScreen().map { !$0 } }
+        func ensure(_ what: String, _ holds: () async -> Bool?, _ request: () async -> Void) async throws -> Step {
+            try await Self.ensure(what, within: limit, holds, request)
+        }
 
         func unminimize() async throws {
             try await ensure("restore the window", notMinimized) { await window.requestMinimized(false) }
@@ -53,7 +59,18 @@ enum WindowControl {
             try await unminimize()
             try await leaveFullScreen()
             await window.focus()
-            try await ensure("make the window fill the screen", { await window.isMaximized() }) { await window.requestMaximized() }
+            // Some apps have a largest size of their own: one that grew and then stays as it is has got there.
+            let before = await window.size()
+            var last = before, asked = false
+            try await ensure("make the window fill the screen", {
+                if await window.isMaximized() { return true }
+                let now = await window.size()
+                defer { last = now }
+                return asked && before != .zero && now == last && now.width >= before.width && now.height >= before.height && now != before
+            }) {
+                asked = true
+                await window.requestMaximized()
+            }
         }
     }
 
@@ -65,15 +82,19 @@ enum WindowControl {
     }
 
     /// Does nothing if the state already holds. Otherwise asks, watches for the result, and asks again if it was swallowed.
-    private static func ensure(_ what: String, _ holds: () async -> Bool, _ request: () async -> Void) async throws -> Step {
-        if await holds() { return Step(acted: false) }
-        for _ in 0..<3 {
+    private static func ensure(_ what: String, within limit: TimeInterval, _ holds: () async -> Bool?, _ request: () async -> Void) async throws -> Step {
+        let end = Date().addingTimeInterval(limit)
+        var state = await holds()
+        if state == true { return Step(acted: false) }
+        for _ in 0..<3 where Date() < end {
             await request()
-            for _ in 0..<10 {
-                if await holds() { return Step(acted: true) }
+            for _ in 0..<10 where Date() < end {
+                state = await holds()
+                if state == true { return Step(acted: true) }
                 try await Task.sleep(nanoseconds: 200_000_000)
             }
         }
+        guard state != nil else { throw GlideError("could not \(what): the app is not answering") }
         throw GlideError("tried three times to \(what) and the window did not change; this app may not allow it")
     }
 }
@@ -95,10 +116,10 @@ struct MacWindow: WindowDriver {
         let all = Self.windows(of: app)
         // A minimised window can report itself as a dialog, so it counts regardless of subrole.
         let real = all.filter {
-            Self.value($0, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole as String || Self.flag($0, kAXMinimizedAttribute)
+            Self.value($0, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole as String || Self.flag($0, kAXMinimizedAttribute) == true
         }
-        let minimized = real.filter { Self.flag($0, kAXMinimizedAttribute) }
-        let shown = real.filter { !Self.flag($0, kAXMinimizedAttribute) }
+        let minimized = real.filter { Self.flag($0, kAXMinimizedAttribute) == true }
+        let shown = real.filter { Self.flag($0, kAXMinimizedAttribute) != true }
         var pick: AXUIElement?
         if goal == .restored { pick = minimized.first }
         for attribute in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] where pick == nil {
@@ -147,14 +168,16 @@ struct MacWindow: WindowDriver {
         ownProcess ? await MainActor.run(body: body) : body()
     }
 
-    func isMinimized() async -> Bool { await ax { Self.flag(window, kAXMinimizedAttribute) } }
-    func isFullScreen() async -> Bool { await ax { Self.flag(window, "AXFullScreen") } }
+    func isMinimized() async -> Bool? { await ax { Self.flag(window, kAXMinimizedAttribute) } }
+    func isFullScreen() async -> Bool? { await ax { Self.flag(window, "AXFullScreen") } }
 
     func isMaximized() async -> Bool {
         let now = await ax { frame() }, area = await screenArea()
         return abs(now.minX - area.minX) < 12 && abs(now.minY - area.minY) < 12
             && abs(now.width - area.width) < 24 && abs(now.height - area.height) < 24
     }
+
+    func size() async -> CGSize { await ax { frame().size } }
 
     func requestMinimized(_ on: Bool) async {
         _ = await ax { AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, on ? kCFBooleanTrue : kCFBooleanFalse) }
@@ -208,8 +231,11 @@ struct MacWindow: WindowDriver {
         return AXUIElementCopyAttributeValue(element, attribute as CFString, &out) == .success ? out : nil
     }
 
-    private static func flag(_ element: AXUIElement, _ attribute: String) -> Bool {
-        value(element, attribute) as? Bool ?? false
+    /// False also for a window without the attribute; nil when the app did not answer.
+    private static func flag(_ element: AXUIElement, _ attribute: String) -> Bool? {
+        var out: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(element, attribute as CFString, &out)
+        return result == .cannotComplete ? nil : out as? Bool ?? false
     }
 }
 

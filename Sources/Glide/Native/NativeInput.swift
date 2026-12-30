@@ -74,8 +74,8 @@ enum NativeKeys {
         } else if functionKeys.contains(token) {
             key = token
         } else if token.count == 1, let c = token.first, c.isASCII, c.isLetter || c.isNumber {
-            // A bare letter is typing, not a shortcut, and a misheard word could type it anywhere.
-            guard !mods.isEmpty, !mods.contains("ctrl") else { return nil }
+            // A letter without cmd is typing, not a shortcut, and a misheard word could type it anywhere.
+            guard mods.contains("cmd"), !mods.contains("ctrl") else { return nil }
             key = token
         } else {
             return nil

@@ -38,9 +38,10 @@ struct TaskEditor: View {
     /// The task being changed; nil for a new one.
     let original: SavedTask?
     /// Worked out once: checking it again on every keystroke would sign the whole task each time.
-    private let changedOutside: Bool
+    private let whyUntrusted: String?
     /// The steps the sheet opened with.
     private let start: [TaskStep]
+    private let startName: String
     @State private var name: String
     @State private var drafts: [Draft]
     @State private var problem: String?
@@ -57,14 +58,16 @@ struct TaskEditor: View {
         return min(size.height, window.frame.height - 64)
     }
 
-    /// `request` starts a new task with something already asked. Nothing is kept until the user presses Save.
-    init(store: SavedTasks, original: SavedTask? = nil, request: String = "", height: CGFloat = TaskEditor.size.height) {
+    /// `request` starts a new task with something already asked, `copying` with the steps of another task under a name
+    /// that is free. Nothing is kept until the user presses Save.
+    init(store: SavedTasks, original: SavedTask? = nil, copying source: SavedTask? = nil, request: String = "", height: CGFloat = TaskEditor.size.height) {
         self.store = store
         self.height = height
         self.original = original
-        changedOutside = original.map { !store.locked && !store.isTrusted($0) } ?? false
-        start = original?.steps ?? [TaskStep(kind: .ask, text: request)]
-        _name = State(initialValue: original?.name ?? "")
+        whyUntrusted = (original ?? source).flatMap { store.locked || store.isTrusted($0) ? nil : $0.whyUntrusted }
+        start = original?.steps ?? source?.unsigned.steps ?? [TaskStep(kind: .ask, text: request)]
+        startName = original?.name ?? source.map { store.freeName(from: $0.name) } ?? ""
+        _name = State(initialValue: startName)
         _drafts = State(initialValue: start.map { Draft(step: $0) })
     }
 
@@ -72,8 +75,8 @@ struct TaskEditor: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: DS.Space.xl) {
-                    if changedOutside {
-                        Label("This task was changed outside Glide. Check every step before you save.", systemImage: "exclamationmark.triangle.fill")
+                    if let whyUntrusted {
+                        Label("This task \(whyUntrusted). Check every step before you save.", systemImage: "exclamationmark.triangle.fill")
                             .font(DS.Font.label).foregroundStyle(DS.warn)
                             .padding(DS.Space.m)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -93,11 +96,12 @@ struct TaskEditor: View {
                                 }
                             }
                         } label: {
-                            Label("Add step", systemImage: "plus")
+                            Label { Text("Add step  \(Image(systemName: "chevron.down"))") } icon: { Image(systemName: "plus") }
                         }
                         .menuStyle(.button)
                         .menuIndicator(.hidden)
                         .fixedSize()
+                        .accessibilityLabel("Add step")
                         Text("Steps run in order and stop if one fails.").font(DS.Font.caption).foregroundStyle(DS.secondary)
                     }
                 }
@@ -128,12 +132,13 @@ struct TaskEditor: View {
         .buttonStyle(.glideSecondary)
         .frame(width: Self.size.width, height: height)
         .background(DS.window)
+        .onChange(of: problem) { if let problem { StateAnnouncer.post(problem) } }
         .onChange(of: name) { problem = nil }
         .onChange(of: drafts.map(\.step)) { problem = nil }
     }
 
     private var changed: Bool {
-        name != (original?.name ?? "") || drafts.map(\.step) != start
+        name != startName || drafts.map(\.step) != start
     }
 
     private func section(_ draft: Binding<Draft>) -> some View {
@@ -148,9 +153,9 @@ struct TaskEditor: View {
                 }
                 .font(DS.Font.heading).foregroundStyle(DS.text)
                 Spacer()
-                stepButton("arrow.up", "Move step \(index + 1) up", disabled: index == 0) { move(id, by: -1) }
-                stepButton("arrow.down", "Move step \(index + 1) down", disabled: index == drafts.count - 1) { move(id, by: 1) }
-                stepButton("trash", "Remove step \(index + 1)", disabled: drafts.count == 1) { drafts.removeAll { $0.id == id } }
+                stepButton("arrow.up", "Move step \(index + 1) up", off: index == 0 ? "This is already the first step" : nil) { move(id, by: -1) }
+                stepButton("arrow.down", "Move step \(index + 1) down", off: index == drafts.count - 1 ? "This is already the last step" : nil) { move(id, by: 1) }
+                stepButton("trash", "Remove step \(index + 1)", off: drafts.count == 1 ? "A task needs at least one step" : nil) { drafts.removeAll { $0.id == id } }
             }
             .padding(.leading, DS.Space.m)
             SettingsCard {
@@ -158,7 +163,7 @@ struct TaskEditor: View {
                     Picker("This step will", selection: draft.step.kind) {
                         ForEach([TaskStep.Kind.command, .open, .ask], id: \.self) { Text($0.title).tag($0) }
                     }
-                    .pickerStyle(.segmented).menuWidth(260)
+                    .themedSegments().menuWidth(260)
                 }
                 CardDivider()
                 fields(draft.step, afterCommand: drafts.prefix(index).contains { $0.step.kind == .command })
@@ -174,14 +179,14 @@ struct TaskEditor: View {
         drafts.swapAt(from, from + step)
     }
 
-    private func stepButton(_ symbol: String, _ label: String, disabled: Bool, action: @escaping () -> Void) -> some View {
-        RowIconButton(symbol, label) {
+    /// `off`: why the button can't be used now, shown as its tooltip.
+    private func stepButton(_ symbol: String, _ label: String, off: String?, action: @escaping () -> Void) -> some View {
+        RowIconButton(symbol, label, whyOff: off) {
             // A field still being typed in would write into whichever step takes its place.
             NSApp.keyWindow?.makeFirstResponder(nil)
             action()
         }
-        .disabled(disabled)
-        .opacity(disabled ? 0.4 : 1)
+        .disabled(off != nil)
     }
 
     /// Only near the limit: a count from zero says nothing.

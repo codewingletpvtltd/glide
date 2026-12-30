@@ -27,6 +27,8 @@ final class Dictate {
     var onEnd: () -> Void = {}
     /// False while something else owns the microphone.
     var canBegin: () -> Bool = { true }
+    /// False behind the lock screen or another user's session, where a paste would land on the wrong screen.
+    var sessionUsable: () -> Bool = { MacDesktop.usable(CGSessionCopyCurrentDictionary() as? [String: Any]) }
     var isWorking: () -> Bool = { false }
 
     private let ui: ScreenUI
@@ -43,20 +45,29 @@ final class Dictate {
     lazy var editText: (TextPolish, String, String) async -> String? = { await $0.edit($1, $2) }
     lazy var frontBundle: () -> String? = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }
     lazy var copy: (String) -> Void = { Clipboard.write($0, to: .general, temporary: false) }
+    lazy var beep: () -> Void = { NSSound.beep() }
+    lazy var log: (String) -> Void = { VoiceLog.add($0) }
     lazy var keyIsDown: () -> Bool = { CGEventSource.flagsState(.hidSystemState).contains(Prefs.dictationKey.eitherSide) }
     lazy var frontApp: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
     lazy var focus: () async -> TextInsert.Focus? = { await TextInsert.currentFocus() }
-    lazy var insert: (String, TextInsert.Plan) async -> TextInsert.Plan = { await TextInsert.insert($0, plan: $1) }
-    private var press = DictationPress()
+    /// The last value: the text is a password.
+    lazy var cleanUp: (String, TextPolish?, TextPolish.Place?) async -> (text: String, cleanUp: CleanUp) = {
+        await Dictate.finalText($0, warm: $1, place: $2)
+    }
+    lazy var insert: (String, TextInsert.Plan, Bool) async -> TextInsert.Plan = { await TextInsert.insert($0, plan: $1, secret: $2) }
+    var press = DictationPress()
     private var monitors: [Any] = []
     private var watchesForSleep = false
     private var tapTimer: Timer?
     private var showTimer: Timer?
     private var releaseTimer: Timer?
+    private var stillFinishingTimer: Timer?
     /// Checks in a row that found the key up although its release never arrived.
     private var missedReleases = 0
     /// When the key went down, in system uptime.
     private var began: TimeInterval = 0
+    /// When voice typing last used an Esc, in system uptime.
+    private var escapeTaken: TimeInterval = 0
     private var polish: TextPolish?
     private var recording = false
     private var finishing = false
@@ -148,14 +159,14 @@ final class Dictate {
             guard event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid()) else { return }
             MainActor.assumeIsolated {
                 guard let self, !Self.isGlobeEcho(event.keyCode, Prefs.dictationKey) else { return }
-                if self.press.active { return self.apply(self.press.otherKey(escape: event.keyCode == 53)) }
+                guard event.keyCode == 53 else { return self.press.active ? self.otherInput() : () }
                 // Holding Esc to end a locked dictation repeats it, and that must not drop the words just kept.
-                if event.keyCode == 53, !event.isARepeat { self.dropTranscription() }
+                if self.press.active || !event.isARepeat { _ = self.takeEscape() }
             }
         }
         let mouse: (NSEvent) -> Void = { [weak self] event in
             guard event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid()) else { return }
-            MainActor.assumeIsolated { self?.mouseDown() }
+            MainActor.assumeIsolated { self?.otherInput() }
         }
         // Global monitors see other apps' events, local ones see Glide's own windows.
         monitors = [
@@ -168,11 +179,22 @@ final class Dictate {
         ].compactMap { $0 }
     }
 
-    /// A click just after the key went down means the key is part of it, like ⌥-dragging a file. Later on it is only
-    /// the user clicking somewhere while they talk.
-    func mouseDown() {
-        guard press.active, !press.locked, ProcessInfo.processInfo.systemUptime - began < 0.5 else { return }
-        apply(press.otherKey(escape: false))
+    /// A click or another key just after the key went down means the key is part of it, like ⌥-dragging a file or ⌥E.
+    /// Later on it is only the user touching something while they talk, and only Esc ends the dictation.
+    func otherInput(escape: Bool = false) {
+        guard escape || ProcessInfo.processInfo.systemUptime - began < 0.5 else { return }
+        apply(press.otherKey(escape: escape))
+    }
+
+    /// Whether this Esc was for voice typing, and so not for the running task. Glide's two key monitors both see the press,
+    /// in either order, so whichever asks first acts and the other is only told.
+    func takeEscape() -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - escapeTaken < 0.05 { return true }
+        guard press.active || finishing else { return false }
+        escapeTaken = now
+        if press.active { otherInput(escape: true) } else { dropTranscription() }
+        return true
     }
 
     /// A locked dictation would go on recording the room behind a locked screen.
@@ -196,18 +218,31 @@ final class Dictate {
     private func flagsChanged(_ event: NSEvent) {
         let dictationKey = Prefs.dictationKey
         guard event.keyCode == dictationKey.keyCode else {
-            if press.active, !press.locked { apply(press.otherKey(escape: false)) }
-            return
+            return otherInput()
         }
         keyChanged(down: event.modifierFlags.rawValue & dictationKey.mask != 0, at: event.timestamp)
     }
 
     func keyChanged(down: Bool, at now: TimeInterval) {
         if down {
-            if !press.active, finishing || !canBegin() { return }
+            if !press.active, !canBegin() { return }
+            if !press.active, finishing { return sayStillFinishing() }
             apply(press.down(at: now))
         } else {
             apply(press.up(at: now))
+        }
+    }
+
+    /// Waits as long as a hold takes to show, so using the key for a character says nothing.
+    private func sayStillFinishing() {
+        stillFinishingTimer?.invalidate()
+        stillFinishingTimer = Timer.scheduledTimer(withTimeInterval: DictationPress.shortest, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                // Said even if the words have landed meanwhile: this hold is not being recorded.
+                guard let self, !self.press.active, self.keyIsDown() else { return }
+                self.beep()
+                self.tell("Still typing your last dictation. Let go, then hold the key again", seconds: 3)
+            }
         }
     }
 
@@ -367,9 +402,9 @@ final class Dictate {
 
     /// Where the words go once they are ready. The user may have gone elsewhere in the meantime, and then only the
     /// clipboard is safe. `samePlace`: the app in front, or Glide's own field, is still the one they spoke into.
-    static func plan(copyOnly: Bool, samePlace: Bool, microphoneFree: Bool, ownField: Bool, working: Bool,
+    static func plan(copyOnly: Bool, samePlace: Bool, microphoneFree: Bool, sessionUsable: Bool, ownField: Bool, working: Bool,
                      focus: @MainActor () -> TextInsert.Focus?) -> TextInsert.Plan {
-        if copyOnly || !samePlace || !microphoneFree { return .copy }
+        if copyOnly || !samePlace || !microphoneFree || !sessionUsable { return .copy }
         if ownField { return .paste }
         return TextInsert.plan(for: working ? nil : focus(), glideIsWorking: working)
     }
@@ -397,20 +432,37 @@ final class Dictate {
         round += 1
         let mine = round, app = frontApp(), inOwnField = ui.typingInField, lost = microphoneLost
         Task { @MainActor in
+            let released = ContinuousClock.now
             let heard = await transcribe()
+            let transcribed = released.duration(to: .now)
             guard mine == round else {
                 warm?.cancel()
                 edit?.polish.cancel()
                 return
             }
             if let edit { return await change(edit, as: heard, round: mine, lost: lost) }
-            await deliver(heard, warm: warm, round: mine, copyOnly: copyOnly, app: app, inOwnField: inOwnField, lost: lost)
+            await deliver(heard, warm: warm, round: mine, copyOnly: copyOnly, app: app, inOwnField: inOwnField, lost: lost, transcribed: transcribed)
         }
     }
 
     private func deliver(_ heard: String, warm: TextPolish? = nil, round mine: Int, copyOnly: Bool, app: pid_t?, inOwnField: Bool,
-                         lost: Bool = false) async {
-        let final = await Self.finalText(heard, warm: warm, place: TextPolish.Place(bundle: frontBundle()))
+                         lost: Bool = false, transcribed: Duration? = nil) async {
+        let cleaning = ContinuousClock.now
+        let spoken = heard.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Read before the clean-up: a passphrase must not reach the AI.
+        let intoPassword = spoken.isEmpty || ui.typingInField ? false : await focus()?.secure == true
+        guard mine == round else {
+            warm?.cancel()
+            return
+        }
+        let final: (text: String, cleanUp: CleanUp)
+        if intoPassword {
+            warm?.cancel()
+            final = (spoken, .notNeeded)
+        } else {
+            final = await cleanUp(heard, warm, TextPolish.Place(bundle: frontBundle()))
+        }
+        let timing = transcribed.map { SpeechTiming.Dictated(transcribed: $0, cleaned: cleaning.duration(to: .now)) }
         await waitForKeyRelease()
         let target = final.text.isEmpty || ui.typingInField ? nil : await focus()
         guard mine == round else { return }
@@ -421,8 +473,9 @@ final class Dictate {
         let free = canBegin()
         guard !final.text.isEmpty else { return sayNothingHeard(lost: lost) }
         let working = isWorking()
-        if target?.secure != true { remember(heard, final.text) }
-        let plan = Self.plan(copyOnly: copyOnly, samePlace: frontApp() == app && ownField == inOwnField, microphoneFree: free,
+        let secret = intoPassword || target?.secure == true
+        if !secret { remember(heard, final.text) }
+        let plan = Self.plan(copyOnly: copyOnly, samePlace: frontApp() == app && ownField == inOwnField, microphoneFree: free, sessionUsable: sessionUsable(),
                              ownField: ownField, working: working, focus: { target })
         var note: String?
         switch final.cleanUp {
@@ -434,16 +487,18 @@ final class Dictate {
             toldUnsupported = true
         }
         if lost { note = "Typed what Glide heard before the microphone was disconnected" }
-        await place(final.text, plan, before: target?.before, ownField: ownField, free: free, round: mine, note: note)
+        await place(final.text, plan, before: target?.before, ownField: ownField, free: free, round: mine, note: note, timing: timing, secret: secret)
     }
 
     /// Puts the text where `plan` says, and tells the user where it went.
     private func place(_ text: String, _ plan: TextInsert.Plan, before: String?, ownField: Bool, free: Bool, round mine: Int,
-                       note: String? = nil) async {
+                       note: String? = nil, timing: SpeechTiming.Dictated? = nil, secret: Bool = false) async {
         let code = !ownField && TypedRules.runsCode(frontBundle() ?? "")
         // A pasted line break can run what comes before it.
         let plan = code && text.contains(where: \.isNewline) ? .copy : plan
-        let done = await insert(plan == .paste && !code ? DictatedText.joined(text, before: before) : text, plan)
+        let inserting = ContinuousClock.now
+        let done = await insert(plan == .paste && !code ? DictatedText.joined(text, before: before) : text, plan, secret)
+        if let timing { log(SpeechTiming.dictation(timing, inserted: inserting.duration(to: .now))) }
         guard free, mine == round, !recording else { return }
         switch done {
         case .paste:
@@ -454,8 +509,8 @@ final class Dictate {
             if let note { ui.flash(note, seconds: note.count > 40 ? 8 : 4) } else { ui.dictationDone(working: isWorking()) }
         case .pasteAndKeep: ui.flash("Typed. It's on your clipboard too", seconds: 2.5)
         case .copy:
-            let trusted = AXIsProcessTrusted()
-            ui.flash(trusted ? "Copied. Press ⌘V to paste it" : "Copied. To have it typed for you, allow Accessibility in Settings > Permissions", seconds: trusted ? 4 : 7)
+            let trusted = AXAccess.hasControl
+            ui.flash(trusted ? "Copied. Press ⌘V to paste it" : "Copied. To have it typed for you, allow \(ControlPage.current.title) in Settings > Permissions", seconds: trusted ? 4 : 7)
         }
     }
 
@@ -489,7 +544,8 @@ final class Dictate {
                 warm?.cancel()
             } else {
                 let polish = warm ?? TextPolish(cleanup: cleanup, place: place)
-                better = await polish.run(text)
+                // One started only now also has to start its process.
+                better = await polish.run(text, timeout: warm == nil ? TextPolish.longestWait : TextPolish.wait(for: text))
                 missed = polish.unsupported ? .unsupported : polish.keyRefused ? .keyRefused : .failed
             }
             if cleanup { state = better != nil ? .done : missed }
@@ -545,7 +601,7 @@ final class Dictate {
             let target = ui.typingInField ? nil : await focus()
             guard mine == round, !busy else { return }
             let ownField = ui.typingInField, free = canBegin()
-            let plan = Self.plan(copyOnly: false, samePlace: frontApp() == app && ownField == inOwnField, microphoneFree: free,
+            let plan = Self.plan(copyOnly: false, samePlace: frontApp() == app && ownField == inOwnField, microphoneFree: free, sessionUsable: sessionUsable(),
                                  ownField: ownField, working: isWorking(), focus: { target })
             await place(text, plan, before: target?.before, ownField: ownField, free: free, round: mine)
         }
@@ -602,7 +658,7 @@ final class Dictate {
             return tell(edit.polish.unsupported ? "Changing text works only with Claude or a custom server" : edit.polish.keyRefused ? FriendlyError.keychainRefused : "The AI couldn't change the text, so it is as it was. Try again", seconds: 5)
         }
         let free = canBegin()
-        let plan = Self.plan(copyOnly: false, samePlace: unchanged && frontApp() == edit.app, microphoneFree: free, ownField: false,
+        let plan = Self.plan(copyOnly: false, samePlace: unchanged && frontApp() == edit.app, microphoneFree: free, sessionUsable: sessionUsable(), ownField: false,
                              working: isWorking(), focus: { target })
         await place(edited, plan, before: nil, ownField: false, free: free, round: mine)
     }

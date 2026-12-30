@@ -77,5 +77,13 @@ struct AppNotesTests {
         #expect(try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int == 0o600)
         try Data("not json".utf8).write(to: file)
         #expect(AppNotes.load(from: file).isEmpty)
+        #expect(AppNotes.save(notes, to: file))
+        let kept = try #require(try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first { $0.lastPathComponent.contains("damaged") })
+        #expect(try String(contentsOf: kept, encoding: .utf8) == "not json")
+
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+        #expect(!AppNotes.save([:], to: file))
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        #expect(AppNotes.load(from: file) == notes)
     }
 }

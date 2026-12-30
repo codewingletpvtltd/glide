@@ -29,31 +29,38 @@ enum DS {
         static let micro = SwiftUI.Font.system(size: 10, weight: .medium)
     }
 
-    static let window = dynamic(hex(0xF4F4F5), hex(0x1E1E20))
+    static let window = dynamic(hex(0xEFEFF2), hex(0x1E1E20))
     static let sidebar = dynamic(hex(0xEBEBED), hex(0x19191B))
     static let card = dynamic(hex(0xFFFFFF), hex(0x2A2A2C))
-    /// Flat fill for tiles on a surface that is already a material, such as the menu panel.
+    static let field = dynamic(hex(0xFFFFFF), hex(0x1E1E20))
+    /// Flat fill for chips and icon circles.
     static let tile = dynamic(black(0.05), white(0.08))
+    /// For tiles on a popover, which is already a material. Lighter than it in both modes, so a tile looks raised and not switched off.
+    static let menuTile = dynamic(white(0.75), white(0.08))
     static let button = dynamic(hex(0xFFFFFF), hex(0x3A3A3D))
 
-    static let stroke = dynamic(black(0.08), white(0.08), contrast: 0.45)
-    static let controlStroke = dynamic(black(0.16), white(0.10), contrast: 0.60)
+    static let stroke = dynamic(black(0.12), white(0.08), contrast: 0.45)
+    static let controlStroke = dynamic(black(0.26), white(0.10), contrast: 0.60)
+    /// The track of a switch that is off.
+    static let switchOff = dynamic(black(0.45), white(0.187))
     static let hover = dynamic(black(0.04), white(0.06))
     static let selected = dynamic(black(0.08), white(0.10))
 
     static let text = dynamic(hex(0x1C1C1E), hex(0xF2F2F4))
-    static let secondary = dynamic(hex(0x636369), hex(0xA8A8B0))
+    static let secondary = dynamic(hex(0x5A5A61), hex(0xA8A8B0))
     /// Only for text that is switched off: too faint for anything the user must read.
     static let disabled = dynamic(hex(0x8A8A90), hex(0x7C7C84))
 
     static let ok = dynamic(hex(0x15703B), hex(0x4CD68A))
     static let warn = dynamic(hex(0x8F5300), hex(0xFFB340))
-    static let error = dynamic(hex(0xC0261C), hex(0xFF857D))
+    static let error = dynamic(hex(0xC0261C), hex(0xFF9A93))
     static let okFill = dynamic(hex(0x15703B, 0.08), hex(0x4CD68A, 0.12))
     static let warnFill = dynamic(hex(0x8F5300, 0.08), hex(0xFFB340, 0.12))
-    static let errorFill = dynamic(hex(0xC0261C, 0.08), hex(0xFF857D, 0.12))
+    static let errorFill = dynamic(hex(0xC0261C, 0.08), hex(0xFF9A93, 0.12))
     /// Behind white text, in both modes.
     static let errorSolid = Color(nsColor: hex(0xC0261C))
+    /// Over a solid fill under the pointer. Darker, so the white text on it stays readable.
+    static let solidHover = Color(nsColor: black(0.12))
 
     /// `contrast` replaces the opacity while Increase Contrast is on.
     static func dynamic(_ light: NSColor, _ dark: NSColor, contrast: CGFloat? = nil) -> Color {
@@ -127,7 +134,7 @@ enum Theme: String, CaseIterable, Identifiable {
 
     /// Bright and dark ends of the theme's gradient (pointer, waveform, primary buttons). Graphite is white to grey.
     var light: NSColor { shade(white: 0.95, mix: .white, by: 0.35) }
-    var deep: NSColor { shade(white: 0.40, mix: .black, by: 0.30) }
+    var deep: NSColor { shade(white: 0.40, mix: .black, by: 0.35) }
 
     private func shade(white: CGFloat, mix: NSColor, by fraction: CGFloat) -> NSColor {
         guard let base = bright else { return NSColor(white: white, alpha: 1) }
@@ -137,6 +144,37 @@ enum Theme: String, CaseIterable, Identifiable {
     var ink: Color { accent ?? .primary }
     /// What reads on top of `fill`.
     var onInk: Color { accent == nil ? Color(nsColor: .windowBackgroundColor) : .white }
+    /// The chosen part of a segmented control, which the system always labels in white.
+    var segment: Color { Color(nsColor: strong ?? DS.hex(0x6E6E73)) }
+    /// Over `fill` under the pointer. Graphite's is almost black in light mode, where only a lighter one shows.
+    var fillHover: Color { accent == nil ? .white.opacity(0.10) : DS.solidHover }
+    /// Links inside text, which need more contrast than icons.
+    var link: Color { strong.map { DS.dynamic($0.blended(withFraction: 0.15, of: .black) ?? $0, light) } ?? .primary }
+}
+
+// Never put `.tint` on a whole window: on macOS 26 a system menu, spinner or progress bar under one keeps the colours of
+// the mode it was first drawn in, and cannot be read after a switch between light and dark.
+extension View {
+    /// For a `Picker` with two or three short choices.
+    func themedSegments() -> some View { modifier(ThemedSegments()) }
+}
+
+private struct ThemedSegments: ViewModifier {
+    @AppStorage(Theme.key) private var theme = Theme.standard
+
+    func body(content: Content) -> some View { content.pickerStyle(.segmented).tint(theme.segment) }
+}
+
+/// A progress bar in the theme's colour.
+struct ThemedProgressBar: View {
+    let fraction: Double
+    @AppStorage(Theme.key) private var theme = Theme.standard
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        // Drawn anew in each mode, because of its tint.
+        ProgressView(value: fraction).tint(theme.ink).id(scheme)
+    }
 }
 
 extension NSWindow {
@@ -223,24 +261,25 @@ struct ThemedSwitch: ToggleStyle {
                 withAnimation(Motion.knob(reduceMotion: reduceMotion)) { isOn.toggle() }
             } label: {
                 shape
-                    .fill(isOn ? theme.ink.opacity(theme.accent == nil && !dark ? 0.88 : 1) : Color.primary.opacity(dark ? 0.22 : 0.18))
-                    .opacity(enabled ? 1 : 0.4)
-                    // Without an edge a switched-off track disappears on a grey row.
+                    // Switched off and unavailable is only an outline, so it can't pass for a switch that is merely off.
+                    .fill(isOn ? theme.ink.opacity(theme.accent == nil && !dark ? 0.88 : 1) : enabled ? DS.switchOff : .clear)
+                    .opacity(enabled ? 1 : 0.35)
                     .overlay(shape.strokeBorder(DS.controlStroke).opacity(enabled ? 0 : 1))
                     .frame(width: 38, height: 22)
                     .overlay {
                         // The knob is 18 pt in a 38 pt track with 2 pt of room: it moves 16 pt, so 8 pt either side of centre.
                         Circle()
-                            .fill(knob)
-                            .shadow(color: .black.opacity(dark ? 0 : 0.18), radius: 1, y: 0.5)
+                            .fill(enabled || isOn ? knob : DS.disabled.opacity(0.5))
+                            .shadow(color: .black.opacity(dark || !enabled ? 0 : 0.18), radius: 1, y: 0.5)
                             .frame(width: 18, height: 18)
-                            .opacity(enabled ? 1 : dark ? 0.4 : 0.85)
+                            .opacity(enabled ? 1 : 0.7)
                             .offset(x: isOn ? 8 : -8)
                     }
                     .contentShape(shape)
             }
             // Not `.plain`, which fades a switched-off control a second time.
             .buttonStyle(.press)
+            .blockedCursor()
         }
     }
 }

@@ -84,6 +84,16 @@ struct MCPServerTests {
         #expect(await reply.text.hasPrefix("HTTP/1.1 200"))
     }
 
+    @Test func nothingRunsWhileAChatIsSummarised() async throws {
+        let server = try await server()
+        server.holdTools(true)
+        #expect(await talk(server.port, [request("hi", token: server.token)]).text.contains("Not done"))
+        #expect(cards.shown.isEmpty)
+        server.holdTools(false)
+        _ = await talk(server.port, [request("hi", token: server.token)])
+        #expect(cards.shown == ["hi"])
+    }
+
     @Test func withoutTheTokenNothingRuns() async throws {
         let server = try await server()
         for token in [nil, "wrong"] {

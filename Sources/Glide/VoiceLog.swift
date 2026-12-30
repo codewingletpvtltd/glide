@@ -12,14 +12,16 @@ enum VoiceLog {
     static func add(_ event: String) {
         let at = Date()
         queue.async {
-            let stamp = at.formatted(.iso8601.dateSeparator(.dash).time(includingFractionalSeconds: false).timeZone(separator: .omitted))
             var lines = ((try? String(contentsOf: url, encoding: .utf8)) ?? "").split(separator: "\n").suffix(keep - 1).map(String.init)
-            lines.append("\(stamp)  \(event)")
+            lines.append("\(at.formatted(.iso8601))  \(event)")
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try? (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }
     }
+
+    /// Everything logged so far; nil when nothing was.
+    static var saved: String? { queue.sync { try? String(contentsOf: url, encoding: .utf8) } }
 
     static func describe(_ error: Error) -> String {
         let e = error as NSError
@@ -33,7 +35,7 @@ enum VoiceLog {
 
     @MainActor static func copyReport() {
         let power = Power.saved
-        let recognizer = SFSpeechRecognizer(locale: Locale(identifier: Prefs.language))
+        let recognizer = AppleRecogniser.of(Prefs.language, for: .status)
         let lines = [
             "Glide voice report",
             glideVersion,
@@ -44,7 +46,7 @@ enum VoiceLog {
             "Speech model: \(SpeechModelStore.shared.selected.name)",
             "Assistant: \(power.assistantActive()), voice typing: \(power.dictationActive()), paused: \(power.paused()), hands-free: \(Prefs.handsFree)",
             "",
-            queue.sync { (try? String(contentsOf: url, encoding: .utf8)) ?? "(no voice activity logged yet)" },
+            saved ?? "(no voice activity logged yet)",
         ]
         let board = NSPasteboard.general
         board.clearContents()
@@ -74,5 +76,15 @@ enum SpeechTiming {
 
     static func key(transcribed: Duration, submitted: Duration) -> String {
         "timing: key transcribed \(ms(transcribed)) ms, submitted \(ms(submitted)) ms after"
+    }
+
+    /// What a dictation took before its text was put in.
+    struct Dictated {
+        var transcribed: Duration
+        var cleaned: Duration
+    }
+
+    static func dictation(_ d: Dictated, inserted: Duration) -> String {
+        "timing: dictation transcribed \(ms(d.transcribed)) ms, cleaned up \(ms(d.cleaned)) ms, inserted \(ms(inserted)) ms"
     }
 }

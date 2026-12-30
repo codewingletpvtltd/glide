@@ -26,18 +26,22 @@ struct GateProcessTests {
         let dir = TestSetup.workdir()
         var path: String { dir.appendingPathComponent("claude").path }
         private var starts: URL { dir.appendingPathComponent("starts") }
+        private var asks: URL { dir.appendingPathComponent("asks") }
 
         init() throws {
             TestSetup.ignoreBrokenPipes()
             try TestSetup.command(at: path, """
             echo started >> '\(starts.path)'
-            while IFS= read -r line; do echo '{"type":"result","result":"ACT"}'; done
+            while IFS= read -r line; do echo asked >> '\(asks.path)'; echo '{"type":"result","result":"ACT"}'; done
             """)
         }
 
         deinit { try? FileManager.default.removeItem(at: dir) }
 
-        var started: Int { ((try? String(contentsOf: starts, encoding: .utf8)) ?? "").split(separator: "\n").count }
+        var started: Int { lines(starts) }
+        var asked: Int { lines(asks) }
+
+        private func lines(_ file: URL) -> Int { ((try? String(contentsOf: file, encoding: .utf8)) ?? "").split(separator: "\n").count }
     }
 
     @Test func turningOffWhileTheAIIsBeingFoundStartsNothing() async throws {
@@ -77,6 +81,32 @@ struct GateProcessTests {
         provider.withLock { $0 = "custom" }
         #expect(await gate.judge("open my notes", working: false) == .act)
         #expect(cli.started == 2)
+    }
+
+    @Test func theSameWordsAreJudgedAgainAfterGlideSpoke() async throws {
+        let cli = try FakeCLI(), path = cli.path
+        let gate = Gate(provider: .claude, settings: { [] }, folder: cli.dir) { _ in (.claude, path) }
+        defer { gate.shutdown() }
+        #expect(await gate.judge("open my calendar", working: false) == .act)
+        let asked = cli.asked
+        #expect(await gate.judge("open my calendar", working: false) == .act)
+        #expect(cli.asked == asked)
+        gate.glideSaid("Which calendar?")
+        #expect(await gate.judge("open my calendar", working: false) == .act)
+        #expect(cli.asked == asked + 1)
+    }
+
+    @MainActor
+    @Test func anAIThatCannotBeReachedIsReportedOnce() async throws {
+        let cli = try FakeCLI()
+        let gate = Gate(provider: .claude, settings: { [] }, folder: cli.dir) { _ in throw GlideError("It is off.") }
+        defer { gate.shutdown() }
+        var told = 0
+        gate.onTrouble = { _ in MainActor.assumeIsolated { told += 1 } }
+        for words in ["open my calendar", "open my mail", "open my notes"] { #expect(await gate.judge(words, working: false) == .ignore) }
+        #expect(await TestSetup.until(5) { told > 0 })
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(told == 1)
     }
 
     @Test func aFullSessionIsReplacedWithoutWaitingForTheNextWords() async throws {

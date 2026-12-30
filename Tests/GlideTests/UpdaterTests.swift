@@ -477,8 +477,23 @@ struct UpdaterTests {
         #expect(MenuPanel.updateRow(.downloading("2.0.9", 40))?.detail == "40% downloaded")
         #expect(MenuPanel.updateRow(.installing("2.0.9"))?.action == .busy)
         #expect(MenuPanel.updateRow(.ready("2.0.9"))?.action == .install)
+        #expect(MenuPanel.updateRow(.confirm("3.0"))?.action == .install)
         #expect(MenuPanel.updateRow(.checking, asked: true)?.action == .busy)
         #expect(MenuPanel.updateRow(.failed, asked: true)?.action == .settings)
+    }
+
+    @Test func theUpdateLineOnlyPromisesWhatHappens() {
+        func text(_ state: Updater.State, _ policy: UpdatePolicy = UpdatePolicy(), automatic: Bool = true) -> String {
+            UpdateStatus.text(state, failure: .noAnswer, policy: policy, automatic: automatic)
+        }
+        #expect(text(.waiting).contains("by itself"))
+        #expect(!text(.waiting, automatic: false).contains("by itself"))
+        #expect(!text(.waiting, UpdatePolicy(autoUpdate: false)).contains("by itself"))
+        #expect(text(.failed).contains("by itself"))
+        #expect(!text(.failed, automatic: false).contains("by itself"))
+        #expect(text(.upToDate).contains("newest"))
+        #expect(!text(.upToDate, UpdatePolicy(pin: "2.0.6")).contains("newest"))
+        #expect(!text(.skipped("2.0.6")).contains("newest") && text(.skipped("2.0.6")).contains("2.0.6"))
     }
 
     @Test func onlyACheckThatNeverReachedTheDownloadIsRetriedSoon() {
@@ -501,6 +516,7 @@ struct UpdaterTests {
     @Test func aFailedUpdateSaysWhy() {
         #expect(UpdateFailure(UpdateRejection.checksum) == .notChecked)
         #expect(UpdateFailure(URLError(.notConnectedToInternet)) == .noAnswer)
+        #expect(UpdateFailure(URLError(.badServerResponse)) == .refused)
         #expect(UpdateFailure(POSIXError(.ENOSPC)) == .noRoom)
         #expect(UpdateFailure(NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError,
                                       userInfo: [NSUnderlyingErrorKey: POSIXError(.ENOSPC)])) == .noRoom)
@@ -622,9 +638,9 @@ struct UpdaterDownloadTests {
         let r = try FakeRelease()
         var (table, zip) = try Self.files(r, base: Self.page)
         table[Self.api] = .init(body: Self.releaseJSON(["SHA256SUMS.txt", "SHA256SUMS.txt.sig", zip]))
-        for (policy, skip) in [(UpdatePolicy(pin: "2.0.7"), nil), (UpdatePolicy(), "2.0.6")] {
+        for (policy, skip, outcome) in [(UpdatePolicy(pin: "2.0.7"), nil, Updater.Outcome.upToDate), (UpdatePolicy(), "2.0.6", .skipped("2.0.6"))] {
             FakeGitHub.reset(table)
-            #expect(await Self.fetch(r, policy: policy, skip: skip) == .upToDate)
+            #expect(await Self.fetch(r, policy: policy, skip: skip) == outcome)
             #expect(!FakeGitHub.seen.contains { $0.url?.lastPathComponent == zip })
         }
         FakeGitHub.reset(table)
@@ -710,8 +726,17 @@ struct UpdaterDownloadTests {
         table[Self.page + "SHA256SUMS.txt"] = .init(status: 302, headers: ["Location": "https://evil.example.com/SHA256SUMS.txt"])
         table["https://evil.example.com/SHA256SUMS.txt"] = table[Self.storage + "SHA256SUMS.txt"]
         FakeGitHub.reset(table)
-        #expect(await Self.fetch(r) == .failed(.noAnswer))
+        let outcome = await Self.fetch(r)
+        #expect(outcome == .failed(.noAnswer) || outcome == .failed(.refused))
+        #expect(FakeGitHub.seen.contains { $0.url?.absoluteString == Self.page + "SHA256SUMS.txt" })
         #expect(!FakeGitHub.seen.contains { $0.url?.host == "evil.example.com" })
+        #expect(ReleaseFeed.redirected(URLRequest(url: try #require(URL(string: "https://evil.example.com/SHA256SUMS.txt")))) == nil)
+    }
+
+    @Test func aRefusalIsNotBlamedOnTheInternet() async throws {
+        let r = try FakeRelease()
+        FakeGitHub.reset([Self.api: .init(status: 500)])
+        #expect(await Self.fetch(r) == .failed(.refused))
     }
 
     @Test func aDownloadStopsAtItsLimitInMemoryAndOnDisk() async throws {

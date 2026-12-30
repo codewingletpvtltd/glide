@@ -45,12 +45,60 @@ struct TaskRunnerTests {
         }
     }
 
+    @Test func theTaskGoesOnOnceTheUserAnswersItsQuestions() async {
+        let calls = Calls()
+        calls.reply = .question("Which account?")
+        var actions = actions(calls), questions: [String] = []
+        actions.reply = {
+            questions.append($0)
+            return questions.count == 1 ? .question("And which folder?") : .done
+        }
+        let task = SavedTask(name: "Start", steps: [TaskStep(kind: .ask, text: "Check mail"), TaskStep(kind: .open, text: "Notes")])
+        #expect(await TaskRunner.run(task, askFirst: false, actions: actions) == .done(""))
+        #expect(questions == ["Which account?", "And which folder?"])
+        #expect(calls.opened == ["Notes"])
+    }
+
     private func command(_ text: String, folder: String = "", timeout: Int = 0) -> TaskStep {
         TaskStep(kind: .command, text: text, folder: folder, timeout: timeout)
     }
 
     private func run(_ steps: [TaskStep], askFirst: Bool = false, _ calls: Calls = Calls(), answer: Bool = true) async -> TaskRunner.Outcome {
         await TaskRunner.run(SavedTask(name: "Start", steps: steps), askFirst: askFirst, actions: actions(calls, answer: answer))
+    }
+
+    @Test func aTaskGoesOnFromTheStepNobodyAnsweredFor() async {
+        var marked = TaskStep(kind: .open, text: "Mail")
+        marked.asksFirst = true
+        let task = SavedTask(name: "Start", steps: [TaskStep(kind: .open, text: "Notes"), marked, TaskStep(kind: .open, text: "Music")])
+        let calls = Calls()
+        var actions = actions(calls), began: [Int] = [], whys: [String?] = []
+        actions.began = { began.append($0) }
+        actions.confirm = {
+            calls.asked.append($0)
+            whys.append(AskReason.current)
+            return true
+        }
+        #expect(await TaskRunner.run(task, from: 1, askFirst: false, actions: actions) == .done(""))
+        #expect(calls.opened == ["Mail", "Music"] && began == [1, 2])
+        #expect(whys == [AskReason.markedStep])
+
+        let asked = SkippedStep.kept(calls.asked[0])
+        #expect(TaskRunner.canCarryOn(task, at: 1, asked: asked))
+        var changed = task
+        changed.steps[1].text = "Terminal"
+        #expect(!TaskRunner.canCarryOn(changed, at: 1, asked: asked))
+        changed.steps = [changed.steps[0]]
+        #expect(!TaskRunner.canCarryOn(changed, at: 1, asked: asked))
+        var reads = task
+        reads.steps[2] = TaskStep(kind: .ask, text: "Summarise the result")
+        #expect(TaskRunner.canCarryOn(reads, at: 1, asked: asked))
+        reads.steps[0] = command("make report")
+        #expect(!TaskRunner.canCarryOn(reads, at: 1, asked: asked), "what the command printed is gone")
+        reads.steps.insert(command("make more"), at: 2)
+        #expect(!TaskRunner.canCarryOn(reads, at: 1, asked: asked), "a later command's output does not replace it")
+        #expect(TaskRunner.canCarryOn(reads, at: 0, asked: asked))
+        #expect(TaskRunner.canCarryOn(task, at: 1, asked: SkippedStep.kept(TaskRunner.question(toRun: task))))
     }
 
     @Test func stepsRunInOrderAndTheLastLineIsKept() async {
@@ -72,6 +120,16 @@ struct TaskRunnerTests {
         #expect(outcome == .failed("“Start” stopped at step 1. The command did not work. It said: “no such thing” Check it in Settings > Saved tasks."))
         #expect(calls.opened.isEmpty)
         #expect(await run([command("true", folder: "/no/such/folder")]) == .failed("“Start” stopped at step 1. The folder /no/such/folder does not exist. Choose another in Settings > Saved tasks."))
+    }
+
+    @Test func aDiskThatDoesNotAnswerIsNotCalledAMissingFolder() async {
+        let calls = Calls()
+        var actions = actions(calls)
+        actions.place = { _ in .silent }
+        let outcome = await TaskRunner.run(SavedTask(name: "Start", steps: [command("true", folder: "/Volumes/Slow/work")]), askFirst: false, actions: actions)
+        #expect(outcome == .failed("“Start” stopped at step 1. The disk did not answer, try again."))
+        #expect(TaskRunner.place("/tmp", real: { _, _ in nil }) == .silent)
+        #expect(TaskRunner.place("/no/such/folder") == .missing)
     }
 
     @Test func aCommandReadsAccentsUnlessTheUserSetALanguage() {
@@ -112,9 +170,9 @@ struct TaskRunnerTests {
         #expect(await run([command("yes | head -c 5000000; echo; echo end")]) == .done("end"))
     }
 
-    /// Slow enough that the test itself cannot fill the disk.
+    /// It ends by itself after about a minute: a run that dies here must not leave a command that fills the disk.
     @Test func aCommandThatNeverStopsPrintingIsEnded() async {
-        let endless = "while true; do printf '%01000d' 0; sleep 0.01; done"
+        let endless = "for i in {1..5000}; do printf '%01000d' 0; sleep 0.01; done"
         let finished = await TaskRunner.execute("/bin/zsh", ["-c", endless], in: "/", seconds: 20, outputCap: 5_000)
         #expect(finished.printedTooMuch)
         #expect(!finished.timedOut)
@@ -125,7 +183,7 @@ struct TaskRunnerTests {
         let commands = TaskRunner.Commands()
         let pidFile = FileManager.default.temporaryDirectory.appendingPathComponent("glide-pid-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: pidFile) }
-        let stubborn = "trap '' TERM; echo $$ > '\(pidFile.path)'; while true; do sleep 1; done"
+        let stubborn = "trap '' TERM; echo $$ > '\(pidFile.path)'; for i in {1..60}; do sleep 1; done"
         let task = Task { await TaskRunner.execute("/bin/zsh", ["-c", stubborn], in: "/", seconds: 30, commands: commands) }
         func pid() -> pid_t { pid_t((try? String(contentsOf: pidFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0 }
         try #require(await TestSetup.until(20) { pid() > 0 })
@@ -145,6 +203,24 @@ struct TaskRunnerTests {
         #expect(await run([command("echo hi")], askFirst: true, calls, answer: false) == .stopped)
         #expect(calls.asked.count == 3)
         #expect(calls.opened.isEmpty)
+    }
+
+    /// The command only looks in a folder of Glide's, so the test does no harm should the check ever go missing.
+    @Test(arguments: [false, true])
+    func aCommandGlideNeverRunsStopsATaskInEveryMode(unrestricted: Bool) async {
+        for keepRunning in [false, true] {
+            let calls = Calls()
+            var forbidden = command("ls ~/.glide/none")
+            forbidden.keepRunning = keepRunning
+            let outcome = await TaskRunner.run(SavedTask(name: "Start", steps: [forbidden, TaskStep(kind: .open, text: "Notes")]),
+                                               askFirst: false, unrestricted: unrestricted, actions: actions(calls))
+            guard case .failed(let why) = outcome else {
+                Issue.record("it went on: \(outcome)")
+                continue
+            }
+            #expect(why.contains("stopped at step 1. Glide never runs this command"))
+            #expect(calls.terminal.isEmpty && calls.opened.isEmpty && calls.asked.isEmpty)
+        }
     }
 
     @Test func aStepWaitsUntilTheMacIsReadyAndStopEndsTheWait() async {

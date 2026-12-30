@@ -77,6 +77,9 @@ final class Gate {
         // Turned off meanwhile: there is nothing to report.
         guard !stopped else { return .ignore }
         VoiceLog.add("hands-free: the gate could not decide (\(source)), treated as IGNORE")
+        // Said once: most of what is heard was not meant for Glide, and the reason stays the same while it lasts.
+        guard toldTrouble != why else { return .ignore }
+        toldTrouble = why
         let handler = onTrouble
         let message = "I heard you, but couldn't reach the AI. \(why)"
         DispatchQueue.main.async { handler?(message) }
@@ -89,6 +92,8 @@ final class Gate {
     }
     private let fixedProvider: Provider?
     private var troubled = false
+    /// The reason the user was told last, until the AI answers again.
+    private var toldTrouble: String?
     /// The last verdict, so the same words heard again a moment later (the recogniser restarts) cost nothing.
     private var lastJudged: (key: String, verdict: Verdict, at: Date)?
     /// The agy ACP session, when hands-free runs on Antigravity.
@@ -108,7 +113,7 @@ final class Gate {
     private let folder: URL
 
     init(recordsUsage: Bool = false, provider: Provider? = nil, settings: (() -> [String])? = nil,
-         folder: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".glide"),
+         folder: URL = Journal.home,
          resolve: @escaping (Provider?) throws -> (Provider, String) = { try Providers.resolve($0) }) {
         self.recordsUsage = recordsUsage
         fixedProvider = provider
@@ -128,6 +133,8 @@ final class Gate {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         queue.async {
             self.question = trimmed.endsInQuestion ? (String(trimmed.prefix(300)), Date()) : nil
+            // A "yes" that was chatter a moment ago can be the answer now.
+            self.lastJudged = nil
         }
     }
 
@@ -147,6 +154,7 @@ final class Gate {
                     self.troubled = false
                     verdict = self.ask(utterance, working: working)
                     self.lastJudged = self.troubled ? nil : (key, verdict, Date())
+                    if !self.troubled { self.toldTrouble = nil }
                 }
                 if remember { self.note(utterance, verdict) }
                 c.resume(returning: verdict)
@@ -179,6 +187,7 @@ final class Gate {
     /// Lets the AI start again after `shutdown`, without starting it now.
     func rearm() {
         lock.withLock { if stop.isCancelled { stop = Codex.Cancel() } }
+        queue.async { self.toldTrouble = nil }
     }
 
     func warm() {
@@ -583,6 +592,10 @@ final class Listener {
     }
 
     private var engine = AVAudioEngine()
+    /// Nil when no microphone is open.
+    private var openMicrophone: OpenMicrophone?
+    /// Which wait for the last microphone to stop is the current one.
+    private var opening = 0
     private let feed = Feed()
     /// What is being said, as audio, for the speech model picked in Settings.
     private let audio = SpeechAudio()
@@ -677,7 +690,7 @@ final class Listener {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
               SFSpeechRecognizer.authorizationStatus() == .authorized
         else { throw GlideError("Turn on Microphone and Speech Recognition in Glide's Settings > Permissions") }
-        guard let r = SFSpeechRecognizer(locale: Locale(identifier: Prefs.language)), r.isAvailable else {
+        guard let r = AppleRecogniser.of(Prefs.language, for: .handsFree), r.isAvailable else {
             throw GlideError("Your Mac can't turn \(VoicePrefs.languageName()) into text right now. Try again in a minute, or pick another language in Settings > Voice.")
         }
         // An always-open microphone is only acceptable if the audio never leaves the Mac.
@@ -685,15 +698,21 @@ final class Listener {
             throw GlideError("This language can't be recognised on your Mac yet. Its speech pack may still be downloading: try again in a few minutes, or pick another language in Settings > Voice.")
         }
         recognizer = r
-        try startEngine()
+        if !MicrophoneStops.shared.busy {
+            // Echo cancellation that failed leaves an engine to stop first.
+            do { try startEngine() } catch { guard MicrophoneStops.shared.busy else { throw error } }
+        }
         running = true
         missedShown = false
         silentRestarts = 0
         silentWarned = false
-        VoiceLog.add("hands-free: listening on \(AudioRoute.microphoneName(redirected))")
+        if openMicrophone != nil { VoiceLog.add("hands-free: listening on \(AudioRoute.microphoneName(redirected))") }
         observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] note in
-            MainActor.assumeIsolated {
-                guard let self, self.running, note.object as? AVAudioEngine === self.engine else { return }
+            // Letting go of the engine inside its own notice can deadlock, so this waits for the notice to end and holds
+            // the old engine until the new one runs.
+            let changed = note.object as? AVAudioEngine
+            DispatchQueue.main.async { MainActor.assumeIsolated {
+                guard let self, self.running, let changed, changed === self.engine else { return }
                 // Pointing the engine at another microphone can report a change of its own as it starts.
                 // Echo cancellation can rebuild the device as it starts, too.
                 let sinceStart = Date().timeIntervalSince(self.engineStarted)
@@ -703,7 +722,7 @@ final class Listener {
                     VoiceLog.add("hands-free: echo cancellation keeps changing the audio device, listening without it")
                 }
                 self.restartEngine("audio device changed")
-            }
+            } }
         }
         watch = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -712,7 +731,7 @@ final class Listener {
                 self?.checkStopped()
             }
         }
-        renew()
+        if openMicrophone != nil { renew() } else { startEngine(retryingAfter: [0.5, 1, 2]) }
     }
 
     /// `keepingPending` still delivers what was said before the microphone closed, words heard so far included.
@@ -798,7 +817,7 @@ final class Listener {
     private func startEngine(redirecting: Bool = true) throws {
         pulse.reset()
         engine = AVAudioEngine()
-        let engine = self.engine, input = engine.inputNode
+        let engine = self.engine, input = engine.inputNode, microphone = OpenMicrophone(engine)
         redirected = redirecting && !redirectSilent ? AudioRoute.redirect(input) : nil
         if redirected != nil { VoiceLog.add("hands-free: using \(AudioRoute.microphoneName(redirected)) instead of the Mac's own choice") }
         voiceProcessing = false
@@ -810,12 +829,12 @@ final class Listener {
                 input.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: false, duckingLevel: .min)
                 voiceProcessing = true
             } catch {
-                return try voiceProcessingDidFail("could not be turned on", redirecting: redirecting)
+                throw voiceProcessingDidFail("could not be turned on", microphone)
             }
         }
         let format = AudioRoute.format(of: input, redirected: redirected != nil)
         guard format.sampleRate > 0, format.channelCount > 0 else {
-            if voiceProcessing { return try voiceProcessingDidFail("gave no microphone format", redirecting: redirecting) }
+            if voiceProcessing { throw voiceProcessingDidFail("gave no microphone format", microphone) }
             if redirected != nil { return try startEngine(redirecting: false) }
             throw GlideError(AudioRoute.noMicrophone)
         }
@@ -824,23 +843,26 @@ final class Listener {
         do {
             try catching {
                 input.installTap(onBus: 0, bufferSize: 1024, format: format) { tapped, _ in
-                    pulse.beat()
-                    guard tapped.frameLength > 0,
-                          let buffer = echoCancelled ? SpeechAudio.firstChannel(of: tapped) : tapped else { return }
-                    feed.append(buffer)
-                    audio.append(buffer)
-                    recorder.append(buffer, level: AudioLevel.report(buffer))
+                    microphone.pass {
+                        pulse.beat()
+                        guard tapped.frameLength > 0,
+                              let buffer = echoCancelled ? SpeechAudio.firstChannel(of: tapped) : tapped else { return }
+                        feed.append(buffer)
+                        audio.append(buffer)
+                        recorder.append(buffer, level: AudioLevel.report(buffer))
+                    }
                 }
                 engine.prepare()
                 try engine.start()
             }
         } catch {
+            if voiceProcessing { throw voiceProcessingDidFail("did not start", microphone) }
             input.removeTap(onBus: 0)
-            if voiceProcessing { return try voiceProcessingDidFail("did not start", redirecting: redirecting) }
             if redirected != nil { return try startEngine(redirecting: false) }
             VoiceLog.add("hands-free: the microphone did not start: \(VoiceLog.describe(error))")
             throw AudioRoute.startFailure(error)
         }
+        openMicrophone = microphone
         if voiceProcessing { VoiceLog.add("hands-free: echo cancellation on") }
         engineStarted = Date()
         recorder.resetFloor()
@@ -848,9 +870,9 @@ final class Listener {
         _ = recorder.takeLoudest()
         // A muted or wrong microphone delivers nothing but silence; a real one is never exactly silent.
         let started = engine
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self, weak started] in
             MainActor.assumeIsolated {
-                guard let self, self.running, self.engine === started else { return }
+                guard let self, self.running, let started, self.engine === started else { return }
                 // A device change in the first second is ignored above, but may have stopped the engine.
                 guard started.isRunning else { return self.restartEngine("engine stopped") }
                 if self.recorder.takeLoudest() > 0 { self.silentRestarts = 0 } else { self.microphoneSilent() }
@@ -870,14 +892,20 @@ final class Listener {
         active && sinceStart < 10
     }
 
-    /// Falls back to the microphone without echo cancellation, as it ran before, for the rest of this launch.
-    private func voiceProcessingDidFail(_ why: String, redirecting: Bool) throws {
+    /// The microphone is opened again without echo cancellation once this one has stopped, and stays so for the rest
+    /// of this launch.
+    private func voiceProcessingDidFail(_ why: String, _ microphone: OpenMicrophone) -> GlideError {
         voiceProcessingFailed = true
         voiceProcessing = false
         VoiceLog.add("hands-free: echo cancellation \(why), listening without it")
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        try startEngine(redirecting: redirecting)
+        close(microphone)
+        return GlideError("Echo cancellation \(why)")
+    }
+
+    private func close(_ microphone: OpenMicrophone) {
+        microphone.close()
+        MicrophoneStops.shared.stop { microphone.stop() }
+        engine = AVAudioEngine()
     }
 
     /// Another microphone was picked, on the Mac or in Glide, or the Mac woke up: one that was silent may work again.
@@ -910,13 +938,15 @@ final class Listener {
         onFailure?(AudioRoute.silentMicrophone)
     }
 
+    /// Lets go of the engine too: a stopped one still holds its echo-cancelling device, which can leave the next
+    /// microphone silent.
     private func stopEngine() {
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        // A stopped engine still holds its echo-cancelling device, which can leave the next microphone silent.
-        guard voiceProcessing else { return }
+        opening += 1
+        pulse.reset()
         voiceProcessing = false
-        engine = AVAudioEngine()
+        guard let openMicrophone else { return }
+        self.openMicrophone = nil
+        close(openMicrophone)
     }
 
     private func restartEngine(_ why: String) {
@@ -929,7 +959,10 @@ final class Listener {
             _ = audio.take()
             _ = recorder.end()
         } else {
+            let before = engine
             deliver()
+            // Handing over can stop hands-free or restart the engine itself.
+            guard running, engine === before else { return }
         }
         guard restarts.count <= 5 else {
             restarts = []
@@ -943,10 +976,27 @@ final class Listener {
 
     /// A device that was just plugged in or woke up is often not ready at once.
     private func startEngine(retryingAfter waits: [TimeInterval]) {
+        opening += 1
+        let turn = opening
+        MicrophoneStops.shared.whenFree { [weak self] free in
+            guard let self, self.running, self.opening == turn else { return }
+            guard free else {
+                VoiceLog.add("hands-free: the Mac's audio does not answer")
+                self.stop(keepingPending: true)
+                self.onFailure?("Your Mac's sound isn't answering, so hands-free stopped listening. If this keeps happening, reopen Glide.")
+                return
+            }
+            self.openEngine(retryingAfter: waits)
+        }
+    }
+
+    private func openEngine(retryingAfter waits: [TimeInterval]) {
         do {
             try startEngine()
             renew()
         } catch {
+            // Echo cancellation failed, and its engine is being stopped.
+            if MicrophoneStops.shared.busy { return startEngine(retryingAfter: waits) }
             VoiceLog.add("hands-free: microphone did not start: \(error.localizedDescription)")
             guard let wait = waits.first else {
                 stop(keepingPending: true)
@@ -990,6 +1040,8 @@ final class Listener {
             DispatchQueue.main.async {
                 guard let self, self.request === r else { return }
                 if let heard, !heard.isEmpty, heard != self.lastSegment {
+                    // Something new is being said, which may come to the same words again.
+                    self.lastSegment = ""
                     let full = self.committed.isEmpty ? heard : self.committed + " " + heard
                     if full != self.partial {
                         if self.partial.isEmpty { self.onSpeechStart?() }
@@ -1010,6 +1062,7 @@ final class Listener {
                     if self.partial.isEmpty {
                         let lasted = Date().timeIntervalSince(began)
                         if error != nil, self.failures.isBroken(after: lasted) {
+                            AppleRecogniser.forget(.handsFree)
                             self.stop()
                             self.onFailure?(Self.brokenMessage(dictationOn: Permission.dictationOn))
                             return
@@ -1033,9 +1086,9 @@ final class Listener {
     /// Why the recogniser keeps failing at once, in words the user can act on.
     nonisolated static func brokenMessage(dictationOn: Bool) -> String {
         guard dictationOn else {
-            return "Hands-free stopped because Dictation is off on this Mac. Turn it on in System Settings > Keyboard, then turn Hands-free off and on again."
+            return "Hands-free stopped because Dictation is off on this Mac. Turn it on in System Settings > Keyboard. Glide then starts listening again by itself."
         }
-        return "Hands-free stopped because your Mac can't turn speech into text right now. Its language pack may still be downloading. Turn Hands-free off and on again in a few minutes."
+        return "Hands-free stopped because your Mac can't turn speech into text right now. Its language pack may still be downloading. Glide keeps trying by itself."
     }
 
     /// How long the speaker must be quiet before what they said counts as a whole request. A request that
@@ -1324,9 +1377,10 @@ final class Listener {
 
     /// Apple's recogniser on the whole recording at once, which sometimes finds words the live one missed.
     private static func appleText(_ url: URL) async -> String {
-        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: Prefs.language)), recognizer.supportsOnDeviceRecognition
+        guard let recognizer = AppleRecogniser.of(Prefs.language, for: .savedAudio), recognizer.supportsOnDeviceRecognition
         else { return "" }
         guard let text = await SavedSpeech.appleText(url, recognizer: recognizer) else {
+            AppleRecogniser.forget(.savedAudio)
             VoiceLog.add("hands-free: Apple speech did not answer on the saved audio in time")
             return ""
         }
@@ -1408,6 +1462,28 @@ struct RecogniserFailures {
         guard inARow >= 5 else { return false }
         inARow = 0
         return true
+    }
+}
+
+/// When hands-free tries again after it could not listen, and whether to say why.
+struct ListeningRetry {
+    static let waits: [TimeInterval] = [1, 5, 15, 60, 300]
+    private var tries = 0
+    private var last = Date.distantPast
+    private var said: String?
+
+    /// How long to wait before the next try. Trouble long after the last one starts over.
+    mutating func wait(now: Date = Date()) -> TimeInterval {
+        if now.timeIntervalSince(last) > 2 * (Self.waits.last ?? 0) { self = Self() }
+        last = now
+        defer { tries += 1 }
+        return Self.waits[min(tries, Self.waits.count - 1)]
+    }
+
+    /// True the first time only: a message every few minutes helps nobody.
+    mutating func shouldSay(_ why: String) -> Bool {
+        defer { said = why }
+        return said != why
     }
 }
 

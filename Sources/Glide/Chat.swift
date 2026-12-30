@@ -42,7 +42,7 @@ final class ChatLog: ObservableObject {
         }
         let id = UUID()
         let startedAt = Date()
-        let request: String
+        private(set) var request: String
         let spoken: Bool
         var steps: [Step] = []
         var outcome = Outcome.working
@@ -52,6 +52,18 @@ final class ChatLog: ObservableObject {
         var overheard: Bool?
         /// Paths of the files the task wrote, for the buttons under its reply.
         var files: [String]?
+        /// What the AI wrote about everything above when the chat was compacted. Only on a notice, which shows as a divider.
+        var summary: String?
+        /// Steps nobody answered for, with a button each to do them after all.
+        var skipped: [SkippedStep]?
+        /// How this ended while the user was away, until they have seen it.
+        var unseen: AwayEnding?
+        /// The skipped step this turn was started for. Its request is the original one.
+        var doing: SkippedStep?
+        /// How many files the task moved, which Settings can put back.
+        var movedFiles: Int?
+        /// The answers its question offers as buttons.
+        var choices: [String]?
 
         /// What Retry sends: an overheard request stays one.
         var resent: String { overheard == true ? "(heard hands-free) " + request : request }
@@ -60,7 +72,22 @@ final class ChatLog: ObservableObject {
         /// stopped may have taken effect too.
         var mayBePartlyDone: Bool { steps.contains { !$0.said } }
 
-        private enum CodingKeys: String, CodingKey { case request, spoken, steps, outcome, notice, attachments, overheard, files }
+        /// As it is saved: the keys and passwords in it stay in memory only.
+        var withoutSecrets: Turn {
+            var turn = self
+            turn.request = Redact.remembered(request)
+            for i in turn.steps.indices { turn.steps[i].text = Redact.remembered(turn.steps[i].text) }
+            switch outcome {
+            case .working: break
+            case .replied(let text): turn.outcome = .replied(Redact.remembered(text))
+            case .failed(let text): turn.outcome = .failed(Redact.remembered(text))
+            }
+            turn.summary = summary.map(Redact.remembered)
+            turn.choices = choices?.map(Redact.remembered)
+            return turn
+        }
+
+        private enum CodingKeys: String, CodingKey { case request, spoken, steps, outcome, notice, attachments, overheard, files, summary, skipped, unseen, doing, movedFiles, choices }
     }
 
     struct Step: Equatable, Codable {
@@ -77,7 +104,7 @@ final class ChatLog: ObservableObject {
                 }
             }
         }
-        let text: String
+        fileprivate(set) var text: String
         /// Written by Glide to the user, as opposed to something it did.
         let said: Bool
         /// Set for a tool call; steps saved before these existed have neither.
@@ -88,7 +115,12 @@ final class ChatLog: ObservableObject {
     /// What the running task streams. Kept in memory only and cleared when the task ends.
     struct Live: Equatable {
         var thinking = ""
-        var text = ""
+        /// What the AI has written, with the line of answers a question can have.
+        var written = "" {
+            didSet { text = AnswerChoices.hidden(from: written) }
+        }
+        /// `written` as the user sees it.
+        private(set) var text = ""
         var plan: [String] = []
         /// A passing problem, such as a retry, shown in place of "Working".
         var status: String?
@@ -113,6 +145,10 @@ final class ChatLog: ObservableObject {
     @Published var plan: TaskPlan?
     /// Requests that run once the current one is done, set by the app and shown above the message box.
     @Published var waiting: [TaskQueue.Item] = []
+    /// They do not start by themselves, since the last task failed for a reason each of them would meet too.
+    @Published var waitingHeld = false
+    /// The task that goes on once the usage limit has reset, set by the app and shown above the message box.
+    @Published var later: ContinueStrip?
     private var shellOrder: [String] = []
     /// Calls whose end arrived before their start.
     private var earlyEnds: [String: Step.State] = [:]
@@ -127,7 +163,7 @@ final class ChatLog: ObservableObject {
     private var past: URL? { file?.deletingLastPathComponent().appendingPathComponent("chats") }
     private var saving: Task<Void, Never>?
     /// One write at a time, in order.
-    private static let disk = DispatchQueue(label: "glide.chat.save", qos: .utility)
+    nonisolated static let disk = DispatchQueue(label: "glide.chat.save", qos: .utility)
 
     init(file: URL? = nil) {
         guard let file, FileManager.default.fileExists(atPath: file.path) else {
@@ -139,10 +175,17 @@ final class ChatLog: ObservableObject {
         // Saving over a file that could not be read would lose it, so this chat stays in memory only.
         self.file = state == .unreadable ? nil : file
         // The task did not survive the restart.
-        turns = Array(Self.settled(saved, as: .failed("Glide closed before this finished.")).suffix(Self.keep))
-        if state == .whole { Self.tidy(turns, file) }
+        turns = Array(Self.settled(saved, as: .failed("Glide closed before this finished."), unseen: .failed).suffix(Self.keep))
+        if state == .whole {
+            Self.tidy(turns, file)
+            // An older version saved the keys and passwords in it too.
+            if !turns.isEmpty { save() }
+        }
+        if state == .salvaged {
+            notice("This chat's file was damaged, so some messages may be missing. Glide kept the damaged file.")
+        }
         if state == .unreadable {
-            notice("Glide can't read the file this chat is kept in, so new messages here will be gone when Glide closes. Quit Glide and open it again to try once more.")
+            notice("Glide can't read the file this chat is kept in, so new messages here will be gone when Glide closes. Reopen Glide to try once more.")
         }
     }
 
@@ -169,12 +212,13 @@ final class ChatLog: ObservableObject {
         disk.async { PastChats.tidyAttachments(besides: kept, chat: file) }
     }
 
-    /// Turns whose task is no longer running.
-    private static func settled(_ turns: [Turn], as outcome: Turn.Outcome) -> [Turn] {
+    /// Turns whose task is no longer running. `unseen`: for those with steps nobody answered for.
+    private static func settled(_ turns: [Turn], as outcome: Turn.Outcome, unseen: AwayEnding? = nil) -> [Turn] {
         turns.map { turn in
             guard turn.outcome == .working else { return turn }
             var turn = turn
             turn.outcome = outcome
+            if turn.skipped != nil { turn.unseen = unseen }
             for s in turn.steps.indices where turn.steps[s].state == .running { turn.steps[s].state = .stopped }
             return turn
         }
@@ -205,33 +249,43 @@ final class ChatLog: ObservableObject {
     @discardableResult
     private nonisolated static func write(_ turns: [Turn], to file: URL) -> Bool {
         guard !turns.isEmpty else { return (try? FileManager.default.removeItem(at: file)) != nil }
-        guard let data = try? JSONEncoder().encode(turns) else { return false }
+        guard let data = try? JSONEncoder().encode(turns.map(\.withoutSecrets)) else { return false }
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         return (try? data.write(to: file, options: .atomic)) != nil
     }
 
-    func asked(_ request: String, attachments: [Attachment] = []) {
+    /// `doing`: only this skipped step of the request is asked for.
+    func asked(_ request: String, attachments: [Attachment] = [], doing: SkippedStep? = nil) {
         if open == nil { live = Live() }
         let text = spokenText(request, limit: .max)
         turns.append(Turn(request: text, spoken: request.hasPrefix("(spoken)") || request.hasPrefix("(heard hands-free)"),
-                          attachments: attachments.isEmpty ? nil : attachments))
+                          attachments: attachments.isEmpty ? nil : attachments, doing: doing))
         if request.hasPrefix("(heard hands-free)") { turns[turns.count - 1].overheard = true }
-        if turns.count > 200 { turns.removeFirst() }
+        if turns.count > 200 { dropFirst() }
+    }
+
+    private func dropFirst() {
+        let dropped = turns.removeFirst()
+        guard let file, let attachments = dropped.attachments else { return }
+        // A message sent again names the same files.
+        let kept = Set(turns.flatMap { $0.attachments ?? [] }.map(\.file)), gone = attachments.map(\.file).filter { !kept.contains($0) }
+        let folder = file.deletingLastPathComponent().appendingPathComponent("attachments")
+        Self.disk.async { Attachments.remove(gone, in: folder) }
     }
 
     func step(_ what: String, said: Bool = false) {
-        let step = Step(text: what, said: said)
+        let step = Step(text: said ? AnswerChoices.split(what).text.trimmingCharacters(in: .whitespacesAndNewlines) : what, said: said)
         guard let i = open, turns[i].steps.last != step else { return }
         append(step, to: i)
         // Streamed text has arrived whole as a said step, or belonged to an attempt that was dropped.
-        live.text = ""
+        live.written = ""
         live.status = nil
     }
 
     func toolStarted(id: String, what: String, command: String?) {
         guard let i = open else { return }
         append(Step(text: what, said: false, id: id, state: earlyEnds.removeValue(forKey: id) ?? .running), to: i)
-        live.text = ""
+        live.written = ""
         live.status = nil
         guard let command else { return }
         shell[id] = Shell(command: String(command.prefix(Activity.outputLimit)))
@@ -254,7 +308,7 @@ final class ChatLog: ObservableObject {
         guard open != nil else { return }
         if !thinking.isEmpty { live.thinking = String((live.thinking + thinking).suffix(Self.thinkingLimit)) }
         // The start of a reply is what is read first; the whole of it arrives as a step anyway.
-        if !text.isEmpty, live.text.count < Self.textLimit { live.text = String((live.text + text).prefix(Self.textLimit)) }
+        if !text.isEmpty, live.written.count < Self.textLimit { live.written = String((live.written + text).prefix(Self.textLimit)) }
         live.status = nil
     }
 
@@ -278,11 +332,18 @@ final class ChatLog: ObservableObject {
         turns[i].steps.append(step)
     }
 
-    func ended(_ outcome: Turn.Outcome) {
+    /// `unseen`: how it ended, when nobody was there to see it.
+    func ended(_ outcome: Turn.Outcome, unseen: AwayEnding? = nil) {
         guard let last = open else { return }
-        // The final message also arrives as the last thing said.
-        if case .replied(let text) = outcome, turns[last].steps.last == Step(text: text.trimmingCharacters(in: .whitespacesAndNewlines), said: true) {
-            turns[last].steps.removeLast()
+        // A follow-up closed together with this one can hold skipped steps of its own.
+        for i in turns.indices where turns[i].outcome == .working && (i == last || turns[i].skipped != nil) { turns[i].unseen = unseen }
+        var outcome = outcome
+        if case .replied(let message) = outcome {
+            let (text, choices) = AnswerChoices.split(message)
+            outcome = .replied(text)
+            turns[last].choices = choices.isEmpty ? nil : choices
+            // The final message also arrives as the last thing said.
+            if turns[last].steps.last == Step(text: text.trimmingCharacters(in: .whitespacesAndNewlines), said: true) { turns[last].steps.removeLast() }
         }
         var finished = false
         if case .replied(let text) = outcome { finished = text != "Stopped." }
@@ -303,9 +364,87 @@ final class ChatLog: ObservableObject {
         earlyEnds = [:]
     }
 
+    private static let skippedPerTurn = 20
+
+    /// A question of the running task that nobody answered. The AI may try the same step again.
+    func skipped(_ step: SkippedStep) {
+        guard let i = open else { return }
+        let earlier = turns[i].skipped ?? []
+        guard earlier.count < Self.skippedPerTurn, !earlier.contains(where: { $0.what == step.what }) else { return }
+        turns[i].skipped = earlier + [step]
+    }
+
+    /// The same step was asked about again and the user decided, so it is not left to do. Offered once more, it could be done
+    /// twice. The turn before counts too: a reply that asks about a skipped step is answered in a turn of its own.
+    func answered(_ question: String) {
+        guard let first = turns.firstIndex(where: { $0.outcome == .working }) else { return }
+        let what = SkippedStep.kept(question)
+        for i in turns.indices where i >= first - 1 && turns[i].skipped?.contains(where: { $0.what == what && !$0.started }) == true {
+            let left = turns[i].skipped?.filter { $0.what != what || $0.started } ?? []
+            turns[i].skipped = left.isEmpty ? nil : left
+        }
+    }
+
+    var openHasSkips: Bool { turns.contains { $0.outcome == .working && $0.skipped != nil } }
+
+    var unseen: [Turn] { turns.filter { $0.unseen != nil } }
+
+    /// Marks a skipped step as begun, once. Nil when it is gone or already was.
+    func startSkipped(_ id: Turn.ID, _ index: Int) -> SkippedStep? {
+        guard let i = turns.firstIndex(where: { $0.id == id }), let steps = turns[i].skipped, steps.indices.contains(index),
+              !steps[index].started else { return nil }
+        turns[i].skipped?[index].started = true
+        return steps[index]
+    }
+
+    /// `keepingSteps`: those with a skipped step left stay for the next summary.
+    func awaySeen(keepingSteps: Bool = false) {
+        guard turns.contains(where: { $0.unseen != nil }) else { return }
+        turns = turns.map { turn in
+            var turn = turn
+            if !keepingSteps || turn.skipped?.contains(where: { !$0.started }) != true { turn.unseen = nil }
+            return turn
+        }
+    }
+
     func notice(_ text: String) {
         turns.append(Turn(request: text, spoken: false, outcome: .replied(""), notice: true))
     }
+
+    /// The user asked for this chat to be compacted and the AI is writing its summary.
+    @Published private(set) var compacting = false
+
+    /// Why the chat cannot be compacted now, or nil when it can.
+    var cannotCompact: String? {
+        if compacting { return "Glide is summarising this chat" }
+        if isWorking { return "You can compact the chat once Glide has finished" }
+        return ChatSummary.transcript(turns).isEmpty ? "There is nothing to compact yet" : nil
+    }
+
+    func compactStarted() { compacting = true }
+
+    /// The AI goes on from `summary`. Every message stays here, above a divider. Nil: the summary the user asked for did not come.
+    func compacted(_ summary: String?) {
+        let asked = compacting
+        compacting = false
+        guard let summary else {
+            if asked { notice("This chat could not be compacted. Every message is still here. Try again.") }
+            return
+        }
+        guard !turns.isEmpty else { return }
+        // A task that is still running goes on below the divider.
+        var at = turns.firstIndex { $0.outcome == .working } ?? turns.count
+        if at > 0, turns[at - 1].summary != nil {
+            at -= 1
+            turns.remove(at: at)
+        }
+        turns.insert(Turn(request: Self.divider, spoken: false, outcome: .replied(""), notice: true, summary: summary), at: at)
+    }
+
+    private static let divider = "Earlier messages summarised"
+
+    /// Without a divider that has nothing above it: the chat's first task was summarised while it ran.
+    var shown: [Turn] { turns.first?.summary == nil ? turns : Array(turns.dropFirst()) }
 
     /// A file the task has written.
     func wrote(_ path: String) {
@@ -313,16 +452,28 @@ final class ChatLog: ObservableObject {
         turns[i].files = (turns[i].files ?? []) + [path]
     }
 
+    func moved(_ count: Int) {
+        guard let i = open else { return }
+        turns[i].movedFiles = (turns[i].movedFiles ?? 0) + count
+    }
+
     /// Set while a past chat is being opened, so that moving this one to the past chats does not push it out.
     var reopening: PastChat.ID?
 
     /// Starts an empty chat. This one moves to the past chats, with its attachments.
     func clear() {
-        if let past {
+        awaySeen()
+        if let past, let file {
             let ended = Array(Self.settled(turns, as: .replied("Stopped.")).suffix(Self.keep))
-            Self.disk.async { [reopening] in PastChats.add(ended, in: past, reopening: reopening) }
+            Self.disk.async { [reopening] in
+                guard !PastChats.add(ended, in: past, reopening: reopening), ended.contains(where: { $0.notice != true }) else { return }
+                // The empty chat is saved next, which deletes this file. The newest messages may not be in it yet.
+                Self.write(ended, to: file)
+                _ = DamagedFile.setAside(file)
+            }
         }
         turns = []
+        compacting = false
         live = Live()
         shell = [:]
         shellOrder = []
@@ -351,6 +502,9 @@ final class ChatLog: ObservableObject {
 
     var isWorking: Bool { open != nil }
 
+    /// The newest request: a line about the chat itself leaves its question open.
+    var latest: Turn? { turns.last { $0.notice != true } }
+
     private var open: Int? { turns.lastIndex { $0.outcome == .working } }
 }
 
@@ -364,8 +518,22 @@ enum ChatModel {
     static let claude = [Option(id: "sonnet", title: "Sonnet"), Option(id: "haiku", title: "Haiku"), Option(id: "opus", title: "Opus"),
                          Option(id: ModelTier.opusPlan, title: "Opus plan")]
     static let antigravity = Option(id: "antigravity", title: "Antigravity")
-    static let custom = Option(id: "custom", title: "Custom model")
-    static let codex = Option(id: "codex", title: "ChatGPT (beta)")
+    static let custom = Option(id: "custom", title: Connection.custom.name)
+    static let codex = Option(id: "codex", title: Connection.codex.name)
+
+    /// The choices on Amazon Bedrock with a model set, where Sonnet, Opus and Opus plan all run that model.
+    /// Nil when Claude's own names apply.
+    static func bedrock(in memory: ConnectionMemory = .shared) -> [Option]? {
+        let setup = memory.bedrock
+        guard memory.connection(.claude) == .bedrock, !setup.model.isEmpty else { return nil }
+        let hasFast = !setup.fastModel.isEmpty && setup.fastModel != setup.model
+        return [Option(id: "sonnet", title: "Bedrock model")] + (hasFast ? [Option(id: ModelTier.fast, title: "Bedrock fast model")] : [])
+    }
+
+    /// The saved name's place among the choices on Bedrock.
+    static func onBedrock(_ model: String, _ options: [Option]) -> String {
+        options.contains { $0.id == model } ? model : options.first?.id ?? model
+    }
 
     static func current(provider: String, model: String, lastChoice: Provider?) -> String {
         if provider == "custom" { return custom.id }
@@ -374,14 +542,15 @@ enum ChatModel {
         return model
     }
 
-    static func options(current: String, antigravityInstalled: Bool, customReady: Bool, codexReady: Bool = false) -> [Option] {
-        claude + (antigravityInstalled || current == antigravity.id ? [antigravity] : [])
+    static func options(current: String, antigravityInstalled: Bool, customReady: Bool, codexReady: Bool = false,
+                        bedrock: [Option]? = nil) -> [Option] {
+        (bedrock ?? claude) + (antigravityInstalled || current == antigravity.id ? [antigravity] : [])
             + (customReady || current == custom.id ? [custom] : [])
             + (codexReady || current == codex.id ? [codex] : [])
     }
 
-    static func title(of id: String) -> String {
-        (claude + [antigravity, custom, codex]).first { $0.id == id }?.title ?? id.capitalized
+    static func title(of id: String, bedrock: [Option]? = ChatModel.bedrock()) -> String {
+        ((bedrock ?? claude) + [antigravity, custom, codex]).first { $0.id == id }?.title ?? id.capitalized
     }
 
     /// What to save for a choice. A Claude model keeps Automatic only while Automatic is using Claude.
@@ -447,15 +616,30 @@ final class ChatDraft: ObservableObject {
                 defer { preparing -= 1 }
                 do {
                     let source = try await load()
-                    let file = try await within(20, "Adding that file took too long. Try again.") { try await Attachments.prepare(source) }
-                    var added = Attachment(file: file, region: region)
-                    if !added.isPicture { added = Attachment(file: file, name: source.name) }
-                    let files = pictures.map(\.file) + [file]
-                    guard await Task.detached(operation: { Attachments.pdfsFit(files) }).value else {
-                        Attachments.remove([file])
-                        throw GlideError("Together those PDFs are too large. Use up to \(Attachments.maxPDFPages) pages and 20 MB in one message.")
-                    }
-                    pictures.append(added)
+                    var file = try await within(20, "Adding that file took too long. Try again.") { try await Attachments.prepare(source) }
+                    var others: [String]
+                    repeat {
+                        others = pictures.map(\.file)
+                        let whole = file, together = others + [file]
+                        if await !Task.detached(operation: { Attachments.pdfsFit(together) }).value {
+                            do {
+                                file = try await within(20, "Reading that PDF took too long. Add it to a message of its own.") {
+                                    try await Task.detached { try Attachments.reduceToWords(whole) }.value
+                                }
+                            } catch {
+                                Attachments.remove([whole])
+                                throw error
+                            }
+                        }
+                        let files = others + [file]
+                        guard await Task.detached(operation: { Attachments.textsFit(files) }).value else {
+                            Attachments.remove([file])
+                            throw GlideError("Together those files hold too much text. Use up to 500 KB of text in one message.")
+                        }
+                        // Another file may have been added while these were read.
+                    } while pictures.map(\.file) != others
+                    let picture = Attachment(file: file, region: region)
+                    pictures.append(picture.isPicture ? picture : Attachment(file: file, name: source.name))
                 } catch {
                     problem = error.localizedDescription
                 }
@@ -500,6 +684,9 @@ final class ChatDraft: ObservableObject {
     }
 
     func dismissProblem() { problem = nil }
+
+    /// Says why what was typed was not done, and keeps it.
+    func refuse(_ why: String) { problem = why }
 
     func remove(_ picture: Attachment) {
         pictures.removeAll { $0 == picture }
@@ -566,6 +753,24 @@ enum SlashTasks {
         guard draft.hasPrefix("/"), !draft.contains(where: \.isNewline) else { return [] }
         let words = draft.dropFirst().split(whereSeparator: \.isWhitespace)
         return Array(tasks.filter { task in words.allSatisfy { task.name.localizedCaseInsensitiveContains($0) } }.prefix(6))
+    }
+
+    /// A row of the list: a saved task, or Chat's own command.
+    enum Row: Equatable {
+        case compact, task(SavedTask)
+
+        var name: String { if case .task(let task) = self { task.name } else { "Compact chat" } }
+    }
+
+    static func isCompact(_ draft: String) -> Bool {
+        draft.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "/compact"
+    }
+
+    /// Saved tasks come first, so Return after a slash still runs one, except when the command is typed in full.
+    static func rows(_ draft: String, in tasks: [SavedTask]) -> [Row] {
+        let saved = matching(draft, in: tasks).map(Row.task)
+        if isCompact(draft) { return [.compact] + saved }
+        return matching(draft, in: [SavedTask(name: "Compact chat", steps: [])]).isEmpty ? saved : saved + [.compact]
     }
 }
 
@@ -639,6 +844,10 @@ struct MessageField: NSViewRepresentable {
             case .type, nil: super.keyDown(with: event)
             }
         }
+
+        /// Tab leaves the box, so the buttons beside it can be reached from the keyboard.
+        override func insertTab(_ sender: Any?) { window?.selectNextKeyView(sender) }
+        override func insertBacktab(_ sender: Any?) { window?.selectPreviousKeyView(sender) }
 
         /// Ready to type when Chat opens and after "Type instead".
         override func viewDidMoveToWindow() {
@@ -759,6 +968,7 @@ struct ReplyText: View {
     let text: String
     /// Still being written: every version is a new text, so none is kept in the cache.
     var streaming = false
+    @AppStorage(Theme.key) private var theme = Theme.standard
 
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Space.s) {
@@ -766,6 +976,7 @@ struct ReplyText: View {
                 switch part {
                 case .text(let words):
                     Text(streaming ? markdown(words) : MarkdownCache.shared.text(words)).lineSpacing(3)
+                        .tint(theme.link)
                         .fixedSize(horizontal: false, vertical: true)
                 case .code(let code):
                     HStack(alignment: .top, spacing: DS.Space.xs) {
@@ -843,6 +1054,33 @@ enum MadeFile {
     }
 }
 
+/// One step a task left out because nobody answered its question, under its reply.
+private struct SkippedRow: View {
+    let step: SkippedStep
+    let working: Bool
+    let start: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: DS.Space.s) {
+            Image(systemName: "forward.end").font(DS.Font.label).foregroundStyle(DS.secondary).accessibilityLabel("Skipped")
+            VStack(alignment: .leading, spacing: DS.Space.xxs) {
+                Text(step.what).font(DS.Font.label)
+                Text(step.why).font(DS.Font.caption).foregroundStyle(DS.secondary)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: start) { Text(step.started ? "Started" : "Do it now").frame(width: 58) }
+                .buttonStyle(.glideSecondary)
+                .controlSize(.small)
+                .disabled(step.started || working)
+                .help(step.started ? "Glide started this. See below" : working ? "Wait until Glide is done" : "Glide may ask you again before this step")
+                .accessibilityLabel(step.started ? "Started: \(step.what)" : "Do it now: \(step.what)")
+        }
+        .padding(DS.Space.s)
+        .background(DS.tile, in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+    }
+}
+
 /// One file a task wrote, under its reply. The same height and buttons whatever the check finds.
 private struct MadeFileRow: View {
     let path: String
@@ -860,7 +1098,8 @@ private struct MadeFileRow: View {
                 .help(offer == .missing ? "This file is no longer there" : "Show in Finder")
             Button("Open") { act(open: true) }
                 .disabled(offer != .open)
-                .help(offer == .reveal ? "Glide opens only documents and pictures. Use Show in Finder" : "Open")
+                .help(offer == .missing ? "This file is no longer there"
+                      : offer == .reveal ? "Glide opens only documents and pictures. Use Show in Finder" : "Open")
         }
         .buttonStyle(.glideSecondary)
         .controlSize(.small)
@@ -895,10 +1134,27 @@ private struct MadeFileRow: View {
 final class ChatHooks {
     /// Sends a request again that may be partly done, with a note that says so. Without it, it is sent as it was.
     var resend: ((String, [Attachment]) -> Bool)?
+    /// Does a step nobody answered for, by its place in the turn's list.
+    var doSkipped: ((ChatLog.Turn.ID, Int) -> Void)?
+    /// Tries the one skipped step again that this turn was started for.
+    var redoSkipped: ((ChatLog.Turn) -> Void)?
     /// Runs a saved task chosen in Chat, the way the menu does. False when it was not taken.
     var runSaved: ((SavedTask) -> Bool)?
     var removeWaiting: ((TaskQueue.Item.ID) -> Void)?
+    /// Drops the unfinished plan.
+    var discardPlan: (() -> Void)?
+    /// Starts the waiting requests that are held back.
+    var resumeWaiting: (() -> Void)?
+    /// For the task the usage limit stopped.
+    var continueNow: (() -> Void)?
+    var cancelLater: (() -> Void)?
+    /// Shows the files Glide moved, in Settings.
+    var showMovedFiles: (() -> Void)?
+    /// Has the AI summarise this chat and go on from the summary. False when it was not started.
+    var compact: (() -> Bool)?
     var openAISettings: (() -> Void)?
+    /// Lets Glide use files and carries on with what was asked.
+    var allowFiles: (() -> Void)?
     /// Adds the front window of the app the user came from.
     var addWindow: (() -> Void)?
     /// A past chat is the current one again, so the AI needs its last messages.
@@ -906,6 +1162,13 @@ final class ChatHooks {
 }
 
 private extension View {
+    /// A 24 pt target around a small glyph that takes no more height in its row than before.
+    func hitArea() -> some View {
+        frame(width: 24, height: 24)
+            .contentShape(Rectangle())
+            .padding(.vertical, -5)
+    }
+
     /// The round 28 pt buttons of the header and the message box.
     func iconCircle(_ fill: Color = DS.tile) -> some View {
         frame(width: DS.Size.iconButton, height: DS.Size.iconButton)
@@ -917,6 +1180,16 @@ private extension View {
     func chip() -> some View {
         let shape = RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
         return background(DS.button, in: shape).overlay(shape.strokeBorder(DS.controlStroke)).contentShape(shape)
+    }
+}
+
+extension View {
+    /// `hoverRow` with a little room around the words, for a clickable label that has no padding of its own. Moves nothing.
+    func outsetHoverRow() -> some View {
+        padding(.horizontal, DS.Space.xs).padding(.vertical, DS.Space.xxs)
+            .contentShape(Rectangle())
+            .hoverRow()
+            .padding(.horizontal, -DS.Space.xs).padding(.vertical, -DS.Space.xxs)
     }
 }
 
@@ -952,13 +1225,16 @@ struct ChatView: View {
     @AppStorage("customURL") private var customURL = ""
     @AppStorage("customModel") private var customModel = ""
 
-    private var currentModel: String { ChatModel.current(provider: provider, model: model, lastChoice: Providers.lastChoice) }
+    private var currentModel: String {
+        let shown = ChatModel.bedrock().map { ChatModel.onBedrock(model, $0) } ?? model
+        return ChatModel.current(provider: provider, model: shown, lastChoice: Providers.lastChoice)
+    }
 
     private var modelChoices: some View {
         let current = currentModel
         let options = ChatModel.options(current: current, antigravityInstalled: antigravityInstalled,
                                         customReady: !customURL.isEmpty && !customModel.isEmpty,
-                                        codexReady: codexInstalled)
+                                        codexReady: codexInstalled, bedrock: ChatModel.bedrock())
         return Picker("Model", selection: Binding(get: { current }, set: choose)) {
             ForEach(options, id: \.id) { Text($0.title).tag($0.id) }
         }
@@ -994,10 +1270,11 @@ struct ChatView: View {
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
+        .blockedCursor()
         // Changing the model under a running task would restart it.
         .disabled(log.isWorking)
         .help(log.isWorking ? "You can change the model once Glide has finished" : "The AI that does the work. Changing it starts fresh, with a short summary of this chat.")
-        .accessibilityLabel("Model")
+        .accessibilityLabel("Model: \(ChatModel.title(of: currentModel))")
     }
 
     private func choose(_ id: String) {
@@ -1011,13 +1288,14 @@ struct ChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: DS.Space.s) {
-                modelPicker
-                Spacer(minLength: 0)
+                // Not a Spacer, whose own gap would leave too little room for the buttons in the narrowest window.
+                modelPicker.frame(maxWidth: .infinity, alignment: .leading)
+                compactButton
                 headerButton("clock", "Past chats") { showsPast = true }
                     .popover(isPresented: $showsPast, arrowEdge: .bottom) { PastChatsView(log: log, resume: resume) }
                 headerButton(onSide ? "sidebar.right" : "rectangle.righthalf.inset.filled",
                              onSide ? "Stop keeping Chat on the side" : "Keep on the side", action: toggleSide)
-                headerButton("square.and.pencil", "New chat", hint: "New chat (⌘N)") {
+                headerButton("square.and.pencil", "New chat", hint: log.turns.isEmpty ? "This chat is already empty" : "New chat (⌘N)") {
                     // While a task runs, newConversation asks its own question.
                     if log.turns.count > 1, !log.stoppable { confirmingClear = true } else { newConversation() }
                 }
@@ -1048,15 +1326,19 @@ struct ChatView: View {
             } else {
                 // Built once per update, not once per turn.
                 let choices = AnyView(modelChoices)
+                let latest = log.latest?.id
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: DS.Space.xl) {
-                            ForEach(log.turns) { turn in
+                            ForEach(log.shown) { turn in
                                 let newest = turn.id == log.turns.last?.id
                                 TurnView(turn: turn, newest: newest, retry: { retry(turn) },
                                          edit: { edit(turn) }, draft: draft, openAISettings: hooks.openAISettings,
+                                         showMovedFiles: { hooks.showMovedFiles?() },
                                          modelChoices: choices, working: log.isWorking,
-                                         live: newest && turn.outcome == .working ? log.live : nil, shell: log.shell).id(turn.id)
+                                         live: newest && turn.outcome == .working ? log.live : nil, shell: log.shell,
+                                         doSkipped: { hooks.doSkipped?(turn.id, $0) },
+                                         answer: turn.id == latest ? { answer(turn, $0) } : nil, allowFiles: hooks.allowFiles).id(turn.id)
                                     .transition(Motion.bubbleTransition(reduceMotion: reduceMotion))
                             }
                             Color.clear.frame(height: 1).id("end")
@@ -1098,8 +1380,13 @@ struct ChatView: View {
                 }
             }
             if examples.shown, !log.turns.isEmpty { examplesStrip }
-            if let plan = log.plan, let current = plan.current { PlanChecklist(plan: plan, current: current, working: log.isWorking) }
-            if !log.waiting.isEmpty { WaitingRequests(items: log.waiting) { hooks.removeWaiting?($0) } }
+            if let plan = log.plan, let current = plan.current {
+                PlanChecklist(plan: plan, current: current, working: log.isWorking) { hooks.discardPlan?() }
+            }
+            if let later = log.later { ContinueRow(strip: later, go: { hooks.continueNow?() }, cancel: { hooks.cancelLater?() }) }
+            if !log.waiting.isEmpty {
+                WaitingRequests(items: log.waiting, resume: log.waitingHeld ? { hooks.resumeWaiting?() } : nil) { hooks.removeWaiting?($0) }
+            }
             ChatInput(log: log, voice: voice, draft: draft, send: send, stop: stop, markArea: markArea, hooks: hooks)
                 // The list of saved tasks reaches up over the messages.
                 .zIndex(1)
@@ -1107,7 +1394,6 @@ struct ChatView: View {
         .frame(minWidth: 340, minHeight: 360)
         .foregroundStyle(DS.text)
         .background(DS.window)
-        .tint(theme.accent ?? .gray)
         .environment(\.openURL, ReplyLink.action)
         .task { await findCommands() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
@@ -1139,8 +1425,15 @@ struct ChatView: View {
     private func retry(_ turn: ChatLog.Turn) {
         // The second click of a double-click can arrive before the button is disabled.
         guard !log.isWorking else { return }
+        if turn.doing != nil, let redo = hooks.redoSkipped { return redo(turn) }
         let again = turn.mayBePartlyDone ? hooks.resend ?? send : send
         _ = again(turn.resent, turn.attachments ?? [])
+    }
+
+    func answer(_ turn: ChatLog.Turn, _ choice: String) {
+        // The second click of a double-click can arrive before the buttons are gone.
+        guard !log.isWorking, log.latest?.id == turn.id else { return }
+        _ = send(AnswerChoices.reply(choice), [])
     }
 
     private func edit(_ turn: ChatLog.Turn) {
@@ -1218,8 +1511,10 @@ struct ChatView: View {
                         .chip()
                 }
                 .buttonStyle(.press)
+                .blockedCursor()
                 .disabled(log.isWorking)
-                .help("Send “\(example)”")
+                .opacity(log.isWorking ? 0.4 : 1)
+                .help(log.isWorking ? "Wait until Glide is done" : "Send “\(example)”")
             }
         }
     }
@@ -1229,7 +1524,7 @@ struct ChatView: View {
             HStack {
                 Text("Things to try").font(DS.Font.heading)
                 Spacer()
-                Button { examples.shown = false } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)) }
+                Button { examples.shown = false } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).hitArea() }
                     .buttonStyle(.press)
                     .foregroundStyle(.secondary)
                     .help("Hide")
@@ -1242,9 +1537,27 @@ struct ChatView: View {
         .padding(.horizontal, DS.Space.m)
     }
 
+    /// The spinner takes the icon's place in the same circle.
+    private var compactButton: some View {
+        let blocked = log.cannotCompact
+        return Button { _ = hooks.compact?() } label: {
+            Image(systemName: "arrow.down.right.and.arrow.up.left").font(.system(size: 12, weight: .medium))
+                .opacity(log.compacting ? 0 : 1)
+                .overlay { if log.compacting { ProgressView().controlSize(.small) } }
+                .iconCircle()
+        }
+        .buttonStyle(.press)
+        .blockedCursor()
+        .disabled(blocked != nil)
+        .opacity(blocked == nil || log.compacting ? 1 : 0.4)
+        .help(blocked ?? "Compact chat: Glide goes on from a short summary, which keeps a long chat quick. Your messages stay here.")
+        .accessibilityLabel(log.compacting ? "Compacting chat" : "Compact chat")
+    }
+
     private func headerButton(_ icon: String, _ label: String, hint: String? = nil, action: @escaping () -> Void) -> some View {
         Button(action: action) { Image(systemName: icon).font(.system(size: 13, weight: .medium)).iconCircle() }
             .buttonStyle(.press)
+            .blockedCursor()
             .help(hint ?? label)
             .accessibilityLabel(label)
     }
@@ -1253,12 +1566,24 @@ struct ChatView: View {
 /// Requests that run once the current one is done. Three rows show; the rest scroll.
 private struct WaitingRequests: View {
     let items: [TaskQueue.Item]
+    /// Set while they are held back.
+    let resume: (() -> Void)?
     let remove: (TaskQueue.Item.ID) -> Void
     private static let rowHeight: CGFloat = 26
+    private static let whyHeld = "The last task could not run, and these would stop the same way."
 
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Space.xs) {
-            Text("Up next").font(DS.Font.label.weight(.semibold))
+            HStack(spacing: DS.Space.s) {
+                Text(resume == nil ? "Up next" : "On hold").font(DS.Font.label.weight(.semibold))
+                    .help(resume == nil ? "" : Self.whyHeld)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let resume {
+                    Button("Continue", action: resume).buttonStyle(.glideSecondary).controlSize(.small)
+                        .help("\(Self.whyHeld) Continue once that is fixed.")
+                }
+            }
+            .frame(height: Self.rowHeight)
             ScrollView {
                 VStack(spacing: 0) {
                     ForEach(items) { item in
@@ -1285,6 +1610,38 @@ private struct WaitingRequests: View {
         .padding(.leading, DS.Space.m)
         .padding(.trailing, DS.Space.s)
         .padding(.vertical, DS.Space.s)
+        .cardSurface(radius: DS.Radius.tile)
+        .padding(.horizontal, DS.Space.m)
+        .padding(.top, DS.Space.s)
+    }
+}
+
+/// The task the usage limit stopped. One size in every state, so nothing moves as the time comes.
+struct ContinueRow: View {
+    let strip: ContinueStrip
+    let go: () -> Void
+    let cancel: () -> Void
+
+    var body: some View {
+        HStack(spacing: DS.Space.s) {
+            Image(systemName: "clock").font(DS.Font.label).foregroundStyle(DS.secondary).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: DS.Space.xxs) {
+                Text(strip.title).font(DS.Font.label.weight(.semibold)).lineLimit(1).truncationMode(.tail)
+                Text(strip.request).font(DS.Font.label).foregroundStyle(DS.secondary).lineLimit(1).truncationMode(.tail).help(strip.request)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .help(strip.help)
+            Button("Cancel", action: cancel)
+                .help("Don't go on with this task")
+            Button("Continue", action: go)
+                .disabled(!strip.canContinue)
+                .help(strip.canContinue ? strip.help : "Your Claude limit hasn't reset yet")
+        }
+        .buttonStyle(.glideSecondary)
+        .controlSize(.small)
+        .padding(.leading, DS.Space.m)
+        .padding(.trailing, DS.Space.s)
+        .frame(height: 48)
         .cardSurface(radius: DS.Radius.tile)
         .padding(.horizontal, DS.Space.m)
         .padding(.top, DS.Space.s)
@@ -1318,44 +1675,72 @@ private struct ChatInput: View {
         }
     }
 
-    private var offered: [SavedTask] { listClosed ? [] : SlashTasks.matching(draft.text, in: tasks.all) }
+    private var offered: [SlashTasks.Row] { listClosed ? [] : SlashTasks.rows(draft.text, in: tasks.all) }
 
     private func listKey(_ key: MessageField.Field.ListKey) -> Bool {
         let offered = offered
         guard !offered.isEmpty else { return false }
         switch key {
-        case .up: chosen = max(0, chosen - 1)
-        case .down: chosen = min(offered.count - 1, chosen + 1)
+        case .up: highlight(max(0, chosen - 1), in: offered)
+        case .down: highlight(min(offered.count - 1, chosen + 1), in: offered)
         case .choose: run(offered[min(chosen, offered.count - 1)])
         case .close: listClosed = true
         }
         return true
     }
 
+    /// The message box keeps the keyboard, so VoiceOver is told which row Return would run.
+    private func highlight(_ index: Int, in rows: [SlashTasks.Row]) {
+        chosen = index
+        if rows.indices.contains(index) { StateAnnouncer.post(rows[index].name) }
+    }
+
     /// The task goes by its name, as from the menu, so it passes the same checks. Files in the box stay there.
-    private func run(_ task: SavedTask) {
-        if hooks.runSaved?(task) ?? send(task.name, []) { draft.text = "" }
+    private func run(_ row: SlashTasks.Row) {
+        switch row {
+        case .task(let task): if hooks.runSaved?(task) ?? send(task.name, []) { draft.text = "" }
+        case .compact: compact()
+        }
+    }
+
+    private func compact() {
+        if let why = log.cannotCompact { return draft.refuse(why + ".") }
+        if hooks.compact?() == true {
+            draft.text = ""
+            draft.dismissProblem()
+        }
     }
 
     private var taskList: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(offered.enumerated()), id: \.element.id) { index, task in
-                Button { run(task) } label: {
-                    Text(task.name).font(DS.Font.label).foregroundStyle(DS.text).lineLimit(1).truncationMode(.tail)
+            ForEach(Array(offered.enumerated()), id: \.offset) { index, row in
+                let compacts = row == .compact
+                let name = row.name
+                let blocked = compacts ? log.cannotCompact : nil
+                Button { run(row) } label: {
+                    HStack(spacing: DS.Space.s) {
+                        Text(name).foregroundStyle(blocked == nil ? DS.text : DS.disabled).layoutPriority(1)
+                        if compacts {
+                            Text(blocked ?? "Go on from a short summary").foregroundStyle(DS.secondary)
+                        }
+                    }
+                    .font(DS.Font.label).lineLimit(1).truncationMode(.tail)
                         .padding(.horizontal, DS.Space.s)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .frame(height: DS.Size.control)
                         .background(index == chosen ? DS.selected : .clear, in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
                         .contentShape(Rectangle())
+                        .hoverRow()
                 }
                 .buttonStyle(.plain)
-                .help("Run “\(task.name)”")
+                .disabled(blocked != nil)
+                .help(blocked ?? (compacts ? "Compact chat" : "Run “\(name)”"))
                 .accessibilityAddTraits(index == chosen ? .isSelected : [])
             }
         }
         .padding(DS.Space.xs)
         .cardSurface()
-        .accessibilityLabel("Saved tasks")
+        .accessibilityLabel("Saved tasks and commands")
     }
 
     private var voiceBar: some View {
@@ -1385,15 +1770,17 @@ private struct ChatInput: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.press)
+                .blockedCursor()
                 .disabled(off)
+                .help(stopping ? "Wait until Glide has stopped" : off ? "Wait until your file is added" : voice.listening ? "Send what you said" : "Start talking")
                 .accessibilityLabel(voice.listening ? "Send what you said" : "Start talking")
                 HStack {
                     if voice.listening { modeButton("xmark", "Cancel, send nothing") { voice.cancel() } } else { stopButton }
                     Spacer()
-                    modeButton("keyboard", "Type instead") { voice.on = false }
+                    modeButton("keyboard", "Type instead", hint: voice.listening ? "Send or cancel what you're saying first" : nil) { voice.on = false }
                         // Leaving mid-sentence would strand an open microphone.
                         .disabled(voice.listening)
-                        .opacity(voice.listening ? 0.6 : 1)
+                        .opacity(voice.listening ? 0.4 : 1)
                 }
             }
         }
@@ -1402,10 +1789,11 @@ private struct ChatInput: View {
         .padding(.bottom, 18)
     }
 
-    private func modeButton(_ icon: String, _ label: String, action: @escaping () -> Void) -> some View {
+    private func modeButton(_ icon: String, _ label: String, hint: String? = nil, action: @escaping () -> Void) -> some View {
         Button(action: action) { Image(systemName: icon).font(.system(size: 13, weight: .medium)).iconCircle() }
             .buttonStyle(.press)
-            .help(label)
+            .blockedCursor()
+            .help(hint ?? label)
             .accessibilityLabel(label)
     }
 
@@ -1446,8 +1834,9 @@ private struct ChatInput: View {
                         .iconCircle(empty ? DS.tile : theme.fill)
                 }
                 .buttonStyle(.press)
+                .blockedCursor()
                 .disabled(empty)
-                .help("Send")
+                .help(draft.preparing > 0 ? "Wait until your file is added" : empty ? "Type a request first" : "Send")
                 .accessibilityLabel("Send")
             }
             .padding(DS.Space.s)
@@ -1473,6 +1862,7 @@ private struct ChatInput: View {
                 .iconCircle(active ? DS.selected : DS.tile)
         }
         .buttonStyle(.press)
+        .blockedCursor()
         .disabled(!active)
         .help(stopping ? "Stopping" : active ? "Stop" : "Nothing to stop")
         .accessibilityLabel(stopping ? "Stopping" : "Stop")
@@ -1482,6 +1872,7 @@ private struct ChatInput: View {
     private var empty: Bool { draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draft.preparing > 0 }
 
     private func submit() {
+        if SlashTasks.isCompact(draft.text) { return compact() }
         guard !empty, send(draft.text, draft.pictures) else { return }
         draft.sent()
     }
@@ -1500,7 +1891,9 @@ private struct ChatInput: View {
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help(draft.room == 0 ? "You can add up to \(Attachments.limit) files" : "Add a file, or mark an area on screen")
+        .blockedCursor()
+        .disabled(draft.room == 0)
+        .help(draft.room == 0 ? "You can add up to \(Attachments.limit) files" : "Add a file, or mark an area on screen" + (AreaKey.isOn ? " (double-tap the Right Command key)" : ""))
         .accessibilityLabel("Add a file")
     }
 
@@ -1530,10 +1923,11 @@ private struct ChatInput: View {
                                     .foregroundStyle(theme.onInk)
                                     .frame(width: 18, height: 18)
                                     .background(theme.fill, in: Circle())
+                                    .frame(width: 24, height: 24)
                                     .contentShape(Circle())
                             }
                             .buttonStyle(.press)
-                            .offset(x: 5, y: -5)
+                            .offset(x: 8, y: -8)
                             .help(picture.isPicture ? "Remove this picture" : "Remove this file")
                             .accessibilityLabel(picture.isPicture ? "Remove picture" : "Remove file")
                         }
@@ -1556,7 +1950,7 @@ private struct ChatInput: View {
                         .lineLimit(3)
                         .help(problem)
                     Spacer(minLength: 0)
-                    Button(action: draft.dismissProblem) { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)) }
+                    Button(action: draft.dismissProblem) { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).hitArea() }
                         .buttonStyle(.press)
                         .foregroundStyle(.secondary)
                         .help("Hide")
@@ -1574,6 +1968,7 @@ struct PlanChecklist: View {
     let plan: TaskPlan
     let current: Int
     let working: Bool
+    let discard: () -> Void
     @AppStorage(Theme.key) private var theme = Theme.standard
     @State private var open = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1607,21 +2002,30 @@ struct PlanChecklist: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Button { withAnimation(Motion.disclosure(reduceMotion: reduceMotion)) { open.toggle() } } label: {
-                HStack(spacing: DS.Space.s) {
-                    Text("Step \(current + 1) of \(plan.steps.count)").font(DS.Font.label.weight(.semibold)).fixedSize()
-                    Text(plan.goal).font(DS.Font.label).foregroundStyle(DS.secondary).lineLimit(1).truncationMode(.tail)
-                    Spacer(minLength: 0)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 8, weight: .bold))
-                        .rotationEffect(.degrees(open ? 90 : 0))
-                        .foregroundStyle(.secondary)
+            HStack(spacing: DS.Space.s) {
+                Button { withAnimation(Motion.disclosure(reduceMotion: reduceMotion)) { open.toggle() } } label: {
+                    HStack(spacing: DS.Space.s) {
+                        Text("Step \(current + 1) of \(plan.steps.count)").font(DS.Font.label.weight(.semibold)).fixedSize()
+                        Text(plan.goal).font(DS.Font.label).foregroundStyle(DS.secondary).lineLimit(1).truncationMode(.tail)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8, weight: .bold))
+                            .rotationEffect(.degrees(open ? 90 : 0))
+                            .foregroundStyle(.secondary)
+                    }
+                    .outsetHoverRow()
                 }
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .help(open ? "Hide the steps": "Show every step")
+                .accessibilityLabel("Plan: step \(current + 1) of \(plan.steps.count), \(plan.goal)")
+                .accessibilityValue(open ? "Open" : "Closed")
+                Button("Discard plan", action: discard)
+                    .buttonStyle(.glideSecondary)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(working)
+                    .help(working ? "Stop the task first" : "Glide forgets this plan and never goes on with it")
             }
-            .buttonStyle(.plain)
-            .help(open ? "Hide the steps" : "Show every step")
-            .accessibilityLabel("Plan: step \(current + 1) of \(plan.steps.count), \(plan.goal)")
             if open {
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -1677,6 +2081,7 @@ struct PlanChecklist: View {
         let glyph: (name: String, size: CGFloat, weight: Font.Weight, tint: Color, label: String) = switch step.state {
         case .done: ("checkmark", 8.5, .bold, theme.accent ?? Color.secondary, "Done")
         case .blocked: ("exclamationmark", 9, .heavy, DS.warn, "Needs you")
+        case .skipped: ("minus", 9, .heavy, DS.warn, "Skipped")
         case .todo where index == current: ("circle", 9, .bold, theme.accent ?? Color.secondary, working ? "Now" : "Next")
         case .todo: ("circle", 5, .bold, .secondary, "To do")
         }
@@ -1730,10 +2135,30 @@ private struct EditButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.press)
+        .blockedCursor()
         .disabled(!draft.isEmpty)
         .help(draft.isEmpty ? "Edit and send again" : "Send or clear your message first")
         .accessibilityLabel("Edit and send again")
     }
+}
+
+/// Where the chat was compacted. The summary itself shows on hover.
+struct SummaryDivider: View {
+    let label: String
+    let summary: String
+
+    var body: some View {
+        HStack(spacing: DS.Space.s) {
+            line
+            Text(label).font(DS.Font.caption).foregroundStyle(DS.secondary).lineLimit(1).fixedSize()
+            line
+        }
+        .contentShape(Rectangle())
+        .help(summary)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var line: some View { Rectangle().fill(DS.stroke).frame(height: 1) }
 }
 
 private struct TurnView: View {
@@ -1743,6 +2168,7 @@ private struct TurnView: View {
     var edit: () -> Void
     let draft: ChatDraft
     let openAISettings: (() -> Void)?
+    let showMovedFiles: () -> Void
     /// The chat header's model list, so a limit or plan error can be fixed where it is shown.
     let modelChoices: AnyView
     /// A task is running somewhere in the chat.
@@ -1750,6 +2176,10 @@ private struct TurnView: View {
     /// What the running task streams, for the newest turn while it works.
     let live: ChatLog.Live?
     let shell: [String: ChatLog.Shell]
+    let doSkipped: (Int) -> Void
+    /// Sends an answer to this turn's question. Nil for all but the newest request.
+    let answer: ((String) -> Void)?
+    let allowFiles: (() -> Void)?
     @AppStorage(Theme.key) private var theme = Theme.standard
     @State private var showsThinking = false
     @State private var openCommands: Set<String> = []
@@ -1788,6 +2218,8 @@ private struct TurnView: View {
                 .fixedSize()
                 // Changing the model under a running task would restart it, as in the header.
                 .disabled(working)
+                .help(working ? "Wait until Glide is done" : "")
+                tryAgain
             case .tryAgain:
                 tryAgain
             }
@@ -1799,11 +2231,41 @@ private struct TurnView: View {
 
     /// Off while a task runs: the request would join that task.
     private var tryAgain: some View {
-        Button("Try again", action: retry).disabled(working)
+        Button("Try again", action: retry).disabled(working).help(working ? "Wait until Glide is done" : "")
+    }
+
+    /// One below the other and all alike, so none looks recommended.
+    private func answers(_ choices: [String], _ answer: @escaping (String) -> Void) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.s) {
+            ForEach(choices, id: \.self) { choice in
+                Button(choice) { answer(choice) }
+                    .help(working ? "Wait until Glide is done" : "Answer “\(choice)”")
+            }
+        }
+        .buttonStyle(.glideSecondary)
+        // Long answers often differ only at the end.
+        .truncationMode(.middle)
+        .disabled(working)
+        .padding(.top, DS.Space.xs)
+    }
+
+    @ViewBuilder private func filesOffer(_ reply: String, _ allow: @escaping () -> Void) -> some View {
+        if FileOffer.isDue(reply, allowed: Prefs.usesFiles, canTurnOn: Agent.hasFileTools), let note = FileOffer.note(FileFolders.open()) {
+            VStack(alignment: .leading, spacing: DS.Space.xs) {
+                Button("Allow files and go on", action: allow)
+                    .buttonStyle(.glideSecondary)
+                    .disabled(working)
+                    .help(working ? "Wait until Glide is done" : "Turn on “\(FileOffer.setting)” and carry on")
+                Text(note).font(DS.Font.caption).foregroundStyle(DS.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.top, DS.Space.xs)
+        }
     }
 
     var body: some View {
-        if turn.notice == true {
+        if let summary = turn.summary {
+            SummaryDivider(label: turn.request, summary: summary)
+        } else if turn.notice == true {
             Text(turn.request)
                 .font(DS.Font.caption).foregroundStyle(DS.secondary)
                 .multilineTextAlignment(.center)
@@ -1844,7 +2306,7 @@ private struct TurnView: View {
                     Text(live?.plan.isEmpty == false ? "Plan and thinking" : "Thinking").font(DS.Font.caption)
                 }
                 .foregroundStyle(DS.secondary)
-                .contentShape(Rectangle())
+                .outsetHoverRow()
             }
             .buttonStyle(.plain)
             .accessibilityLabel(showsThinking ? "Hide thinking" : "Show thinking")
@@ -1912,10 +2374,10 @@ private struct TurnView: View {
                         .rotationEffect(.degrees(open ? 90 : 0))
                         .foregroundStyle(.secondary)
                 }
-                .contentShape(Rectangle())
+                .outsetHoverRow()
             }
             .buttonStyle(.plain)
-            .help(open ? "Hide the command" : "Show the command and what it printed")
+            .help(open ? "Hide the command": "Show the command and what it printed")
             .accessibilityLabel(step.text)
             .accessibilityValue(step.state?.label ?? "")
             .accessibilityHint(open ? "Hide the command" : "Show the command and what it printed")
@@ -1970,6 +2432,14 @@ private struct TurnView: View {
                 .background(theme.accent == nil ? Color.primary.opacity(0.12) : theme.fill,
                             in: RoundedRectangle(cornerRadius: DS.Radius.tile, style: .continuous))
             }
+            if let doing = turn.doing {
+                Text("Only this step: \(doing.what)")
+                    .font(DS.Font.caption).foregroundStyle(DS.secondary)
+                    .lineLimit(2).truncationMode(.tail).help(doing.what)
+                    .multilineTextAlignment(.trailing)
+                    .padding(.leading, DS.Space.xxxl)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
             if waitingForReply {
                 ThinkingPlaceholder(animating: live?.stopping != true)
             } else if hasThoughts || !boxed.isEmpty {
@@ -2019,6 +2489,10 @@ private struct TurnView: View {
                     if !["", "Stopped.", "Continued below", "Done"].contains(text) {
                         CopyIconButton(text: text).padding(.leading, -5)
                     }
+                    if let answer {
+                        if let choices = turn.choices { answers(choices, answer) }
+                        if let allowFiles { filesOffer(text, allowFiles) }
+                    }
                 }
                 .padding(.horizontal, DS.Space.m)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2039,6 +2513,12 @@ private struct TurnView: View {
             }
             if turn.outcome != .working, let files = turn.files {
                 VStack(spacing: DS.Space.xs) { ForEach(files, id: \.self) { MadeFileRow(path: $0) } }
+            }
+            if turn.outcome != .working, let moved = turn.movedFiles { MovedFilesRow(count: moved, show: showMovedFiles) }
+            if turn.outcome != .working, let skipped = turn.skipped {
+                VStack(spacing: DS.Space.xs) {
+                    ForEach(Array(skipped.enumerated()), id: \.offset) { index, step in SkippedRow(step: step, working: working) { doSkipped(index) } }
+                }
             }
         }
         // Only the newest running turn animates, so reading or scrolling old turns never moves anything.
@@ -2227,7 +2707,7 @@ final class ChatWindow: NSObject, NSWindowDelegate {
             window = w
         }
         if !isVisible, Prefs.chatOnSide { dock() }
-        NSApp.activate(ignoringOtherApps: true)
+        ComingForward.forOwnWindow()
         window?.makeKeyAndOrderFront(nil)
     }
 }

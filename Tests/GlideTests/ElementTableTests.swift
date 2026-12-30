@@ -85,6 +85,13 @@ struct ElementTableTests {
         #expect(t.find(role: "button").count == 2)
     }
 
+    @Test func aLongOrTwoLineNameIsFoundAsItWasListed() {
+        let long = String(repeating: "word ", count: 30) + "end"
+        let t = ElementTable(app: "A", elements: [el(1, "link", long, x: 0, y: 0), el(2, "button", "Save\nnow", x: 0, y: 30)])
+        #expect(t.elements[0].shownName != long)
+        for e in t.elements { #expect(t.find(name: e.shownName).map(\.id) == [e.id]) }
+    }
+
     @Test func onlyTheFirstPartIsListedAndAllOfItIsSearched() {
         let t = ElementTable(app: "A", elements: (1...70).map { el($0, "button", "B\($0)", x: 0, y: CGFloat($0) * 30) })
         #expect(t.listed.elements.count == ElementTable.cap)
@@ -92,6 +99,13 @@ struct ElementTableTests {
         #expect(t.text.hasSuffix("(more on screen than listed)"))
         #expect(!t.text.contains("\"B61\""))
         #expect(t.find(name: "B65").map(\.id) == [65])
+    }
+
+    @Test func theMessageBoxAtTheBottomOfABusyWindowIsListed() {
+        var items = (1...100).map { el($0, "button", "B\($0)", x: 0, y: CGFloat($0) * 30) }
+        items.append(el(101, "text area", "Message", x: 0, y: 3100))
+        let t = ElementTable(app: "A", elements: items, focus: 99)
+        #expect(t.listed.elements.map(\.id) == Array(1...58) + [99, 101])
     }
 
     @Test func theListSaysWhatHasTheKeyboardAndWhatIsSelected() {
@@ -172,6 +186,7 @@ struct ElementTableTests {
         #expect(e.staleReason(now: el(1, "button", "Cancel", x: 10, y: 10)) != nil)
         #expect(e.staleReason(now: el(1, "button", "Pay", x: 10, y: 10, enabled: false)) != nil)
         #expect(e.staleReason(now: el(1, "button", "Pay", x: 30, y: 10)) != nil)
+        #expect(el(1, "button", "Send", x: 10, y: 10, enabled: false).staleReason(now: el(1, "button", "Send", x: 10, y: 10)) == nil)
     }
 
     @Test func thinWhenFewNamedControls() {

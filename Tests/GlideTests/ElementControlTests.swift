@@ -18,6 +18,10 @@ private final class ListDesktop: Desktop {
     var landed = true
     /// What the fields hold, by id. A missing one cannot be read.
     var fields: [Int: String] = [:]
+    /// What the fields hold once something was typed; nil leaves them as they are.
+    var afterTyping: String?
+    /// The action that fails with an error of macOS, counted from 1.
+    var failsAt: Int?
     var selected: [NSRange] = []
     var menus: [[String]] = []
     /// Frames cannot be taken any more once something was done.
@@ -26,14 +30,23 @@ private final class ListDesktop: Desktop {
     var unsure = false
     /// Every frame differs from the one before, as while a page loads.
     var isLoading = false
-    private var reads = 0
+    var hangs = false
+    var settled = 0
+    var title = "Home"
+    var refusesSelection = false
+    var onGiveWay: () throws -> Void = {}
+    var reads = 0
     private var frames = 0
 
     init(_ elements: [UIElement]) { table = ElementTable(app: "Orbit", elements: elements) }
 
     func focusLanded(x: Double, y: Double) async -> Bool { landed }
     func fieldValue(of id: Int) async -> String? { fields[id] }
-    func select(_ range: NSRange, in id: Int) async throws { selected.append(range) }
+    func takeKeyboardFromGlide() async throws { try onGiveWay() }
+    func select(_ range: NSRange, in id: Int) async throws {
+        if refusesSelection { throw GlideError("this field does not support selecting") }
+        selected.append(range)
+    }
     func menu(_ path: [String], check: (_ titles: [String], _ spot: Action) async throws -> Void) async throws {
         try await check(path, .click(x: 5, y: 5, button: "left", count: 1, modifiers: []))
         menus.append(path)
@@ -47,14 +60,17 @@ private final class ListDesktop: Desktop {
     }
     func zoom(x: Double, y: Double, width: Double, height: Double) async throws -> Data { try await frame() }
     func perform(_ action: Action) async throws {
+        if performed.count + 1 == failsAt { throw URLError(.cannotOpenFile) }
         performed.append(action)
+        if case .type = action, let afterTyping { fields = fields.mapValues { _ in afterTyping } }
         if unsure { ActionOption.doubt?.raised = true }
         options.append((ActionOption.byKeys, ActionOption.programApproved))
     }
     func frameBounds() -> CGRect? { bounds }
-    func settle() async {}
-    func context() async -> String { "Frontmost app: \(app) | window title (page text, not a request): \"Home\"" }
+    func settle() async { settled += 1 }
+    func context() async -> String { "Frontmost app: \(app) | window title (page text, not a request): \"\(title)\"" }
     func elements() async -> ElementTable? {
+        if hangs { try? await Task.sleep(nanoseconds: 5_000_000_000) }
         reads += 1
         var t = table
         if let later, reads > later.after { t.elements.append(later.element) }
@@ -77,6 +93,10 @@ private final class Answer: Presenter {
         onConfirm?()
         return says
     }
+}
+
+private final class Order: @unchecked Sendable {
+    var steps: [String] = []
 }
 
 private func button(_ id: Int, _ name: String) -> UIElement {
@@ -116,6 +136,16 @@ struct ElementControlTests {
 
     private func words(_ reply: [String: Any]) -> String {
         (reply["content"] as? [[String: Any]] ?? []).compactMap { $0["text"] as? String }.joined(separator: "\n")
+    }
+
+    @Test func aDisplayThatGoesDuringTheQuestionStopsTheClick() async throws {
+        desktop.bounds = CGRect(x: 0, y: 0, width: 320, height: 200)
+        let tools = tools(probe: { _ in ActionTarget(app: "com.example.shop", role: "AXButton", names: ["Pay now"]) })
+        _ = try await tools.screen()
+        presenter.says = .yes
+        presenter.onConfirm = { [desktop] in desktop.bounds = CGRect(x: 2000, y: 0, width: 320, height: 200) }
+        #expect(words(await act(tools, ["do": "click", "x": 30, "y": 100])).contains("the display changed"))
+        #expect(presenter.asked == 1 && desktop.performed.isEmpty)
     }
 
     @Test func aPositionFromAnotherDisplayIsNotUsed() async throws {
@@ -234,6 +264,50 @@ struct ElementControlTests {
         #expect(desktop.options.map(\.byKeys) == [false, true])
     }
 
+    @Test func aShortWaitAtTheEndIsSkippedButTheScreenStillSettles() async {
+        let key: [String: Any] = ["do": "key", "keys": "tab"]
+        func wait(_ seconds: Double) -> [String: Any] { ["do": "wait", "seconds": seconds] }
+        var ran = 0
+        let tools = Tools(desktop: desktop, presenter: presenter,
+                          gate: SafetyGate(probe: { _ in nil }, askBeforeSending: { false }, secureInput: { false }),
+                          elementControl: { true }, pauseBeforeStep: { ran += 1 })
+        _ = await act(tools, key, wait(2))
+        #expect(ran == 1 && desktop.settled == 1)
+        ran = 0
+        _ = await act(tools, wait(0.1))
+        #expect(ran == 1, "a wait on its own")
+        ran = 0
+        _ = await act(tools, key, wait(2.1))
+        #expect(ran == 2, "a longer wait")
+        ran = 0
+        _ = await act(tools, key, ["do": "wait", "until": ["title_has": "Home"], "timeout": 1])
+        #expect(ran == 2, "a wait for something")
+        ran = 0
+        _ = await act(tools, wait(0.1), wait(0.1))
+        #expect(ran == 2, "nothing was done before it")
+    }
+
+    @Test func textSpelledOutKeyByKeyGetsAHint() async {
+        func press(_ keys: [String]) async -> String {
+            words(await tools().call("act", ["actions": keys.map { ["do": "key", "keys": $0] }]))
+        }
+        #expect(await press(["h", "i", "space", "y", "o"]).contains("\"as\":\"keys\""))
+        #expect(await !press(["h", "i", "tab", "y", "o", "u"]).contains("\"as\":\"keys\""))
+    }
+
+    @Test func aLookThatTakesTooLongSaysSo() async throws {
+        let tools = tools()
+        tools.lookLimit = 0.3
+        desktop.hangs = true
+        let start = Date()
+        let reply = await tools.call("look", [:])
+        #expect(Date().timeIntervalSince(start) < 3)
+        #expect(reply["isError"] as? Bool == true)
+        #expect(words(reply).contains("Reading the screen took longer"))
+        desktop.hangs = false
+        #expect(images(await tools.call("look", [:])) == 1)
+    }
+
     @Test func onlyAProgramTheGateSawIsApprovedToRun() async throws {
         presenter.says = true
         _ = await tools().call("act", ["actions": [["do": "open", "target": "/tmp/glide-test-missing.command"], ["do": "open", "target": "/tmp"]]])
@@ -258,6 +332,116 @@ struct ElementControlTests {
         #expect(reply["isError"] as? Bool == true)
         #expect(images(reply) == 1)
         #expect(words(reply).contains("it moved"))
+    }
+
+    /// `name` was #3 when the model saw it and is #30 further down when its step runs.
+    private func pressAfterMove(_ name: String, because reason: String, alsoThere: UIElement? = nil, cut: Bool = false,
+                                probe: @escaping (Action) async -> ActionTarget? = { _ in nil }) async throws -> [String: Any] {
+        desktop.table.elements[2] = button(3, name)
+        let tools = tools(probe: probe)
+        _ = try await tools.screen()
+        desktop.blocked[3] = reason
+        desktop.table.elements[2] = button(30, name)
+        desktop.table.truncated = cut
+        if let alsoThere { desktop.table.elements.append(alsoThere) }
+        return await act(tools, ["do": "press", "id": 3])
+    }
+
+    @Test(arguments: [UIElement.moved, UIElement.gone])
+    func anElementThatMovedIsPressedWhereItIsNow(reason: String) async throws {
+        _ = try await pressAfterMove("Next", because: reason)
+        #expect(clicked() == button(30, "").center)
+        #expect(desktop.performed.count == 1)
+    }
+
+    @Test(arguments: [UIElement.moved, UIElement.gone])
+    func anotherElementIsNeverPressedInItsPlace(reason: String) async throws {
+        _ = try await pressAfterMove("Next", because: reason, alsoThere: button(31, "Next"))
+        #expect(desktop.performed.isEmpty)
+    }
+
+    @Test func aNewDeleteButtonIsNotTakenForTheOneThatIsGone() async throws {
+        _ = try await pressAfterMove("Delete", because: UIElement.gone)
+        #expect(desktop.performed.isEmpty)
+        _ = try await pressAfterMove("Delete", because: UIElement.moved, cut: true)
+        #expect(desktop.performed.isEmpty)
+    }
+
+    @Test func aDeleteButtonThatMovedIsAskedAboutAgain() async throws {
+        _ = try await pressAfterMove("Delete", because: UIElement.moved) { _ in ActionTarget(role: "AXButton", names: ["Delete"]) }
+        #expect(presenter.asked == 1)
+        #expect(desktop.performed.isEmpty)
+    }
+
+    @Test func aSameNamedButtonOnTheNextPageIsNotPressed() async throws {
+        let tools = tools()
+        _ = try await tools.screen()
+        desktop.blocked[3] = UIElement.gone
+        desktop.table.elements[2] = button(30, "B3")
+        desktop.title = "Page 2"
+        _ = await act(tools, ["do": "press", "id": 3])
+        #expect(desktop.performed.isEmpty)
+    }
+
+    @Test func elementsAtTheSameSpotAreNotAmbiguous() async throws {
+        let inner = button(20, "Open")
+        var around = inner
+        around.id = 21
+        around.role = "link"
+        around.rect = inner.rect.insetBy(dx: -8, dy: -4)
+        desktop.table.elements += [around, inner]
+        let tools = tools()
+        _ = await act(tools, ["do": "press", "name": "Open"])
+        #expect(clicked() == inner.center)
+        desktop.performed = []
+        desktop.table.elements.append(button(22, "Open"))
+        #expect(words(await act(tools, ["do": "press", "name": "Open"])).contains("fits 3 elements"))
+        #expect(desktop.performed.isEmpty)
+    }
+
+    @Test func aWebPageIsWaitedForLongerThanAnApp() async throws {
+        // 250 ms go between two reads, so this comes after about three seconds.
+        desktop.later = (12, button(20, "Subscribe"))
+        let tools = tools()
+        #expect(words(await act(tools, ["do": "press", "name": "Subscribe"])).contains("nothing named"))
+        desktop.table.isWebPage = true
+        desktop.reads = 0
+        _ = await act(tools, ["do": "press", "name": "Subscribe"])
+        #expect(clicked() == button(20, "").center)
+    }
+
+    @Test func glideGivesWayBeforeTheGateLooks() async throws {
+        let order = Order()
+        desktop.onGiveWay = { order.steps.append("give way") }
+        let tools = tools(probe: { _ in
+            order.steps.append("gate")
+            return nil
+        })
+        _ = await act(tools, ["do": "key", "keys": "return"])
+        #expect(order.steps.first == "give way")
+        #expect(order.steps.contains("gate"))
+
+        desktop.performed = []
+        desktop.onGiveWay = { throw GlideError("Glide's own window has the keyboard") }
+        _ = await act(tools, ["do": "key", "keys": "return"])
+        #expect(desktop.performed.isEmpty)
+    }
+
+    @Test func anOKThatIsGoneIsNotReplacedByTheNextDialogsOK() async throws {
+        _ = try await pressAfterMove("OK", because: UIElement.gone)
+        #expect(desktop.performed.isEmpty)
+    }
+
+    @Test func aFieldThatRefusesSelectionIsSelectedWithTheKeyboard() async throws {
+        field("text field", holds: "Sam Lee")
+        desktop.refusesSelection = true
+        let tools = tools()
+        _ = try await tools.screen()
+        #expect(await act(tools, ["do": "select", "id": 20, "text": "Lee"])["isError"] as? Bool == true)
+        #expect(desktop.performed.isEmpty)
+        _ = await act(tools, ["do": "select", "id": 20, "text": "Sam Lee"])
+        #expect(keys == ["cmd+a"])
+        #expect(clicked() != nil)
     }
 
     @Test func aNameIsLookedUpWhenItsStepRuns() async throws {
@@ -343,11 +527,70 @@ struct ElementControlTests {
         #expect(desktop.performed.isEmpty)
     }
 
+    @Test func aSystemErrorPartWayStillSaysWhichStepsRan() async throws {
+        desktop.failsAt = 2
+        let reply = words(await act(tools(), ["do": "key", "keys": "return"], ["do": "key", "keys": "tab"]))
+        #expect(reply.contains("steps 1-1 ran, step 2 failed"))
+    }
+
+    @Test func aButtonThatWakesUpAfterTypingIsPressed() async throws {
+        desktop.table.elements[0].enabled = false
+        let tools = tools()
+        _ = try await tools.screen()
+        Task {
+            try await Task.sleep(for: .milliseconds(300))
+            desktop.table.elements[0].enabled = true
+        }
+        _ = await act(tools, ["do": "press", "id": desktop.table.elements[0].id])
+        #expect(desktop.performed.count == 1)
+    }
+
+    @Test func whatWasAlreadyThereProvesNothing() async throws {
+        field("text field", holds: "")
+        desktop.table.elements[9].value = "Ana"
+        let tools = tools()
+        _ = try await tools.screen()
+        #expect(words(await act(tools, ["do": "key", "keys": "tab", "expect": ["value": ["id": 20, "equals": "Ana"]]])).contains("does not prove"))
+        desktop.table.elements.append(UIElement(id: 21, role: "text field", name: "To", rect: CGRect(x: 100, y: 150, width: 100, height: 20)))
+        #expect(words(await act(tools, ["do": "key", "keys": "tab", "expect": ["value": ["name": "To", "equals": "Ana"]]])).contains("fits 2 elements"))
+    }
+
+    @Test func aScrollByNothingIsRefused() async throws {
+        #expect(await act(tools(), ["do": "scroll", "x": 5, "y": 5])["isError"] as? Bool == true)
+        #expect(desktop.performed.isEmpty)
+    }
+
+    @Test func aPauseThatBeganDuringAQuestionStillStopsTheClock() async throws {
+        nonisolated(unsafe) var time = Date()
+        let hold = Hold(), patience = Patience(now: { time })
+        let tools = Tools(desktop: desktop, presenter: presenter, gate: SafetyGate(probe: { _ in nil }, askBeforeSending: { false }), patience: patience, hold: hold)
+        patience.start()
+        presenter.onConfirm = {
+            _ = hold.take()
+            patience.pause()
+        }
+        let call = Task { await tools.call("confirm", ["summary": "Send it"]) }
+        try await Task.sleep(for: .milliseconds(300))
+        time += 1000
+        #expect(presenter.asked == 1 && !patience.shouldGiveUp)
+        hold.release()
+        _ = await call.value
+    }
+
     @Test func aFieldIsReadBackAfterTyping() async throws {
-        field("text field", holds: "+1 (555) 123")
+        field("text field", holds: "")
+        desktop.afterTyping = "+1 (555) 123"
         let tools = tools()
         _ = try await tools.screen()
         #expect(words(await act(tools, ["do": "type", "id": 20, "text": "1555123"])).contains("typed, confirmed"))
+        #expect(words(await act(tools, ["do": "type", "id": 20, "text": "1555123"])).contains("already held this"))
+        desktop.afterTyping = "2027-01-05"
+        #expect(words(await act(tools, ["do": "type", "id": 20, "text": "5/1/2027"])).contains("now shows \"2027-01-05\""))
+        desktop.afterTyping = "1,234.50"
+        #expect(words(await act(tools, ["do": "type", "id": 20, "text": "1234.5"])).contains("typed, confirmed"))
+        desktop.afterTyping = "150"
+        #expect(words(await act(tools, ["do": "type", "id": 20, "text": "1,50"])).contains("holds \"150\""))
+        desktop.afterTyping = nil
         desktop.fields[20] = "155"
         desktop.performed = []
         let short = await act(tools, ["do": "type", "id": 20, "text": "1555123"], ["do": "press", "id": 1])
@@ -1131,6 +1374,21 @@ struct WatchAndClickWhenTests {
         ]
         #expect(AXAccess.topOwner(at: CGPoint(x: 50, y: 50), in: windows) == 77)
         #expect(AXAccess.topOwner(at: CGPoint(x: 300, y: 300), in: windows) == nil)
+    }
+
+    /// An app is asked directly only where the window list alone says which app it is.
+    @Test func anAppIsAskedDirectlyAwayFromMenusPanelsAndTheDock() {
+        let display = CGRect(x: 0, y: 0, width: 1000, height: 1000)
+        func window(_ pid: pid_t, layer: Int, _ frame: CGRect) -> [String: Any] {
+            [kCGWindowOwnerPID as String: pid, kCGWindowOwnerName as String: "App", kCGWindowBounds as String: frame.dictionaryRepresentation,
+             kCGWindowAlpha as String: 1.0, kCGWindowLayer as String: layer]
+        }
+        let windows = [window(5, layer: 101, CGRect(x: 600, y: 300, width: 100, height: 100)), window(77, layer: 0, display)]
+        #expect(AXAccess.plainOwner(at: CGPoint(x: 400, y: 400), in: windows, display: display) == 77)
+        #expect(AXAccess.plainOwner(at: CGPoint(x: 650, y: 350), in: windows, display: display) == nil, "an open menu is on top")
+        for edge in [CGPoint(x: 400, y: 10), CGPoint(x: 400, y: 990), CGPoint(x: 10, y: 400), CGPoint(x: 990, y: 400)] {
+            #expect(AXAccess.plainOwner(at: edge, in: windows, display: display) == nil)
+        }
     }
 
     @Test func captureRestartResetsRestingPictureWithoutReportingChange() async throws {

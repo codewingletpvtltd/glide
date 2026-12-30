@@ -33,12 +33,13 @@ struct GuideTests {
         #expect(GuideStep.allCases.map(\.rawValue) == [0, 1, 2, 3, 4, 5], "saved by copies in use")
     }
 
-    @Test func theOnlyReadyProgramIsUsedWithoutAsking() async {
+    @Test func aReadyProgramIsPickedWithoutAsking() async {
         let memory = ConnectionMemory(SharedDefaults())
         let guide = await model(memory) { Detection(provider: $0.provider, problem: $0 == .codex ? nil : .missing) }
         await guide.lookForAI()
         #expect(memory.provider == "codex")
-        #expect(Guide.onlyReady([.claudeCode: Detection(provider: .claude), .codex: Detection(provider: .codex)]) == nil, "the user picks")
+        #expect(Guide.firstReady([.claudeCode: Detection(provider: .claude), .codex: Detection(provider: .codex)]) == .claudeCode)
+        #expect(Guide.firstReady([.claudeCode: Detection(provider: .claude, problem: .signedOut)]) == nil)
     }
 
     @Test func lookingForAnAIKeepsTheOneTheUserPicked() async {
@@ -136,6 +137,11 @@ struct GuideTests {
             #expect(!Guide.triedTask(log.turns, since: before))
             log.ended(.failed("No internet connection"))
             #expect(!Guide.triedTask(log.turns, since: before))
+            for nothing in ["Stopped.", "I couldn't open Calculator."] {
+                log.asked("Open Calculator")
+                log.ended(.replied(nothing))
+                #expect(!Guide.triedTask(log.turns, since: before))
+            }
             log.asked("Open Calculator")
             log.ended(.replied("Done"))
             #expect(Guide.triedTask(log.turns, since: before))
@@ -201,6 +207,8 @@ struct GuideTests {
         #expect(Tips.next(spoken: true, finished: 1, shown: [Tips.esc]) == nil)
         #expect(Tips.next(spoken: false, finished: 3, shown: [Tips.esc]) == Tips.chat)
         #expect(Tips.next(spoken: false, finished: 4, shown: [Tips.esc, Tips.chat]) == nil)
+        #expect(Tips.mayShow(guideDone: false, guideSkipped: true), "nothing else teaches someone who skipped the guide")
+        #expect(!Tips.mayShow(guideDone: false, guideSkipped: false))
     }
 }
 

@@ -14,6 +14,13 @@ enum Action {
     case wait(Double)
     case window(WindowGoal, app: String?)
     case moveWindow(display: Int, app: String?)
+
+    var usesKeyboard: Bool {
+        switch self {
+        case .type, .key: true
+        default: false
+        }
+    }
 }
 
 struct GlideError: LocalizedError {
@@ -38,10 +45,18 @@ enum ActionOption {
     @TaskLocal static var doubt: Doubt?
     /// Skip the repeat guard for clicks triggered by a detected change in `click_when`.
     @TaskLocal static var allowRepeat = false
+    /// Puts the step through the safety gate once more. Without it nothing is pressed a second time.
+    @TaskLocal static var checkAgain: CheckAgain?
 
     /// Only the one task that performs the step touches it.
     final class Doubt: @unchecked Sendable {
         var raised = false
+    }
+
+    /// Only the one task that performs the step calls it.
+    final class CheckAgain: @unchecked Sendable {
+        let pass: () async throws -> Void
+        init(_ pass: @escaping () async throws -> Void) { self.pass = pass }
     }
 }
 
@@ -70,6 +85,12 @@ protocol Desktop: AnyObject {
     func refusal(for action: Action) async -> String?
     /// Whether a click at this point of the frame gave the keyboard to a field there. True also when that cannot be read.
     func focusLanded(x: Double, y: Double) async -> Bool
+    /// Brings back the app the next keys are for when Glide's own window is in front and nobody is typing in it.
+    /// Called before the safety gate, so the gate judges the app that gets the keys. Throws when Glide stays in front:
+    /// the gate would judge Glide, and the app could still come forward before the keys are sent.
+    func takeKeyboardFromGlide() async throws
+    /// Whether the keyboard is in a browser's own bar, outside the page. Nil where no browser with tabs is in front.
+    func addressBarHasKeyboard() async -> Bool?
     /// The text element `id` holds now. Nil for a password field, and where it cannot be read.
     func fieldValue(of id: Int) async -> String?
     /// Selects part of the text in element `id`, in UTF-16 units.
@@ -90,6 +111,8 @@ extension Desktop {
     func elements() async -> ElementTable? { nil }
     func blocker(of id: Int, listed: UIElement) async -> String? { "elements cannot be checked here" }
     func focusLanded(x: Double, y: Double) async -> Bool { true }
+    func takeKeyboardFromGlide() async throws {}
+    func addressBarHasKeyboard() async -> Bool? { nil }
     func fieldValue(of id: Int) async -> String? { nil }
     func select(_ range: NSRange, in id: Int) async throws { throw GlideError("text cannot be selected here") }
     func menu(_ path: [String], check: (_ titles: [String], _ spot: Action) async throws -> Void) async throws {
@@ -131,6 +154,8 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
     private var keyTarget: pid_t?
     /// The window of `keyTarget` that had the keyboard then. Nil when unknown, and after a step that may open or close one itself.
     private var keyWindow: AXUIElement?
+    /// What had the keyboard in the clicked app right before the last click; nil when the app did not say.
+    private var focusBeforeClick: AXUIElement?
     /// When the window and the keyboard's owner were last checked: too slow to ask before every few characters.
     private var focusCheckedAt = Date.distantPast
     /// The last action that should show on screen, and how long an app may take to react to it.
@@ -420,15 +445,69 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
         await MainActor.run { NSWorkspace.shared.frontmostApplication }
     }
 
-    private func retarget() async {
-        let front = await frontmost()
-        let pid = front?.processIdentifier
-        let window = pid.flatMap { $0 == getpid() || NeverTouch.blocks(bundle: front?.bundleIdentifier) ? nil : focusedWindow(of: $0) }
+    /// `clicked`: the app under a click, which may have stayed behind Glide's own window.
+    private func retarget(clicked: pid_t? = nil) async {
+        let pid = Self.keyTarget(front: await frontmost()?.processIdentifier, clicked: clicked, before: targetApp)
+        let window = pid.flatMap { $0 == getpid() || NeverTouch.blocks(pid: $0) ? nil : focusedWindow(of: $0) }
         lock.withLock {
             keyTarget = pid
             keyWindow = window
             focusCheckedAt = .distantPast
         }
+    }
+
+    /// The app keys are for. Glide's windows are left out of the pictures, so while one is in front it stays the app
+    /// the model chose last.
+    static func keyTarget(front: pid_t?, clicked: pid_t?, before: pid_t?) -> pid_t? {
+        front == getpid() ? clicked ?? before ?? front : front
+    }
+
+    /// Whether Glide's own window has the keyboard, and whether the user is typing in it.
+    private func keyboardInOwnWindow() async -> (isThere: Bool, userTyping: Bool) {
+        await MainActor.run {
+            let window = NSApplication.shared.keyWindow
+            // A key just pressed counts too: a box opened this moment is still empty.
+            let justTyped = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown) < 5
+            return (window != nil, justTyped || (window?.firstResponder as? NSTextView)?.string.isEmpty == false)
+        }
+    }
+
+    /// Whether Glide may give way to `target`: only the app whose window is on top once Glide's are left out, because
+    /// that is the one the model sees.
+    static func mayGiveWay(front: pid_t?, to target: pid_t?, onTop: pid_t?, userTyping: Bool, isAsking: Bool) -> Bool {
+        front == getpid() && target != nil && target != getpid() && onTop == target && !userTyping && !isAsking
+    }
+
+    private static func ownerOnTop() -> pid_t? {
+        NeverTouch.windows()?.lazy
+            .filter { $0[kCGWindowLayer as String] as? Int == 0 && ($0[kCGWindowAlpha as String] as? Double ?? 1) > 0 }
+            .compactMap { $0[kCGWindowOwnerPID as String] as? pid_t }
+            .first { $0 != getpid() }
+    }
+
+    func takeKeyboardFromGlide() async throws {
+        let front = await frontmost()?.processIdentifier
+        guard front == getpid() else { return }
+        if stopped { throw stopError }
+        let userTyping = await keyboardInOwnWindow().userTyping
+        let refused = GlideError(Self.keyboardInGlide(userTyping: userTyping))
+        let isAsking = await MainActor.run { NSApplication.shared.modalWindow != nil }
+        guard let target = targetApp, !NeverTouch.blocks(pid: target),
+              Self.mayGiveWay(front: front, to: target, onTop: Self.ownerOnTop(), userTyping: userTyping, isAsking: isAsking),
+              let app = AXAccess.application(target, timeout: 0.6)
+        else { throw refused }
+        AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        for _ in 0..<20 {
+            if await frontmost()?.processIdentifier == target, await !keyboardInOwnWindow().isThere { return }
+            try await pause(50)
+        }
+        throw refused
+    }
+
+    func addressBarHasKeyboard() async -> Bool? {
+        // The gate's own look at the focused field, which tells the address bar from the page only for a web address.
+        guard let target = await AXProbe.target(for: .type("example.com"), on: self), TabbedApps.hasTabs(target.app) else { return nil }
+        return target.outsidePage
     }
 
     func noteWindowChange(_ goal: WindowGoal) {
@@ -445,12 +524,7 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
             throw GlideError("A window was just minimised, so the app now in front was not chosen and nothing was typed. Open or click the window you want to type into first.")
         }
         let front = await frontmost()
-        let (glideIsKey, typing) = await MainActor.run {
-            let window = NSApplication.shared.keyWindow
-            // A key just pressed counts too: a box opened this moment is still empty.
-            let justTyped = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown) < 5
-            return (window != nil, justTyped || (window?.firstResponder as? NSTextView)?.string.isEmpty == false)
-        }
+        let (glideIsKey, typing) = await keyboardInOwnWindow()
         if Self.keysGoToGlide(front: front?.processIdentifier, glideIsKey: glideIsKey) {
             throw GlideError(Self.keyboardInGlide(userTyping: typing))
         }
@@ -481,6 +555,7 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
 
     func focusLanded(x: Double, y: Double) async -> Bool {
         guard let p = screenRect(x: x, y: y, width: 0, height: 0)?.origin, let pid = targetApp, pid != getpid() else { return true }
+        let before = lock.withLock { focusBeforeClick }
         return await Self.focusLanded(at: p) {
             guard let app = AXAccess.application(pid, timeout: 0.25) else { return nil }
             var value: CFTypeRef?, role: CFTypeRef?
@@ -492,16 +567,22 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
             guard AXUIElementCopyAttributeValue(focused, kAXRoleAttribute as CFString, &role) == .success, let role = role as? String,
                   let frame = self.frame(of: focused)
             else { return nil }
-            return (role, frame)
+            return (role, frame, before.map { !CFEqual($0, focused) } ?? true)
         }
     }
 
-    /// `read`: the role and frame of the element with the keyboard; nil when the app does not say, which then counts as landed.
-    static func focusLanded(at point: CGPoint, within seconds: Double = 0.3, read: () -> (role: String, frame: CGRect)?) async -> Bool {
+    /// `read`: the element with the keyboard, and whether it got it from the click; nil when the app does not say, which
+    /// then counts as landed. Some apps type through a hidden field elsewhere, so a text field that just took the keyboard
+    /// counts wherever it is, and so does one too small to see. A list never does: selecting all there takes every file or row.
+    static func focusLanded(at point: CGPoint, within seconds: Double = 0.6,
+                            read: () -> (role: String, frame: CGRect, changed: Bool)?) async -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
         while true {
             guard let focused = read() else { return true }
-            if ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXSecureTextField"].contains(focused.role) || focused.frame.contains(point) { return true }
+            let takesText = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXSecureTextField"].contains(focused.role)
+            let isList = ["AXOutline", "AXTable", "AXList", "AXRow", "AXCell"].contains(focused.role)
+            let isHidden = min(focused.frame.width, focused.frame.height) < 5
+            if takesText && (focused.changed || isHidden) || !isList && focused.frame.contains(point) { return true }
             if Date() >= deadline || Task.isCancelled { return false }
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
@@ -535,7 +616,8 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
 
     func zoom(x: Double, y: Double, width: Double, height: Double) async throws -> Data {
         let image = CIImage(cvPixelBuffer: try await newest())
-        let k = image.extent.width / (bounds.width * scale)
+        let shown = shown
+        let k = image.extent.width / (shown.bounds.width * shown.scale)
         let rect = CGRect(x: x * k, y: image.extent.height - (y + height) * k, width: width * k, height: height * k)
             .intersection(image.extent)
         guard !rect.isEmpty else { throw GlideError("that region is outside the screen") }
@@ -603,7 +685,7 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
     }
 
     func elements() async -> ElementTable? {
-        guard AXIsProcessTrusted(), let app = await frontmost(), app.processIdentifier != getpid(),
+        guard AXAccess.hasControl, let app = await frontmost(), app.processIdentifier != getpid(),
               !NeverTouch.blocks(bundle: app.bundleIdentifier)
         else { return nil }
         let (area, k) = lock.withLock { (bounds, scale) }
@@ -635,9 +717,7 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
 
     func menu(_ path: [String], check: (_ titles: [String], _ spot: Action) async throws -> Void) async throws {
         try Task.checkCancellation()
-        guard AXIsProcessTrusted() else {
-            throw GlideError("Glide can't use menus because Accessibility is off. The user can turn it on in Glide's Settings > Permissions.")
-        }
+        guard AXAccess.hasControl else { throw GlideError(ControlPage.current.refusal("use menus")) }
         guard let app = await frontmost(), app.processIdentifier != getpid() else { throw GlideError("no app is in front, so there is no menu to use") }
         if NeverTouch.blocks(bundle: app.bundleIdentifier) { throw GlideError(NeverTouch.refusal(NeverTouch.name(of: app.bundleIdentifier))) }
         if let screen = await focusedScreen(in: await Displays.current()), !screen.allowed {
@@ -675,11 +755,19 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    private func point(_ x: Double, _ y: Double) -> CGPoint {
-        // Kept inside the captured display, so a bad coordinate cannot click on a neighbouring one.
-        CGPoint(x: bounds.minX + min(max(x / scale, 0), bounds.width - 1),
-                y: bounds.minY + min(max(y / scale, 0), bounds.height - 1))
+    /// Where the frames come from. Read in one go: a request spoken meanwhile can move them to another display at any time.
+    private struct Shown: Equatable {
+        let bounds: CGRect
+        let scale: Double
+
+        func point(_ x: Double, _ y: Double) -> CGPoint {
+            // Kept inside the captured display, so a bad coordinate cannot click on a neighbouring one.
+            CGPoint(x: bounds.minX + min(max(x / scale, 0), bounds.width - 1),
+                    y: bounds.minY + min(max(y / scale, 0), bounds.height - 1))
+        }
     }
+
+    private var shown: Shown { lock.withLock { Shown(bounds: bounds, scale: scale) } }
 
     /// `previous` and `number` make the events of one drag belong together, as a real mouse's do.
     private func mouse(_ type: CGEventType, _ p: CGPoint, _ button: CGMouseButton = .left, clicks: Int = 1, flags: CGEventFlags = [],
@@ -823,17 +911,19 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
         case .type:
             points = []
         }
-        if !points.isEmpty {
-            try? await start()
-            guard frameBounds() != nil else { return "Glide could not tell which app is under that spot, so nothing was done. Look again." }
+        if !points.isEmpty { try? await start() }
+        let shown = shown
+        guard points.isEmpty || shown.bounds != .zero else {
+            return "Glide could not tell which app is under that spot, so nothing was done. Look again."
         }
-        let global = points.map { point($0.0, $0.1) }
+        let global = points.map { shown.point($0.0, $0.1) }
         return NeverTouch.refusal(front: await frontmost()?.bundleIdentifier, points: global, list: list)
     }
 
     func perform(_ action: Action) async throws {
         try Task.checkCancellation()
         try requireSession()
+        let chosenOn = shown
         if let why = await refusal(for: action) { throw GlideError(why) }
         switch action {
         case let .open(target, app):
@@ -845,9 +935,7 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
         default:
             break
         }
-        guard AXIsProcessTrusted() else {
-            throw GlideError("Glide can't click or type because Accessibility is off. The user can turn it on in Glide's Settings > Permissions.")
-        }
+        guard AXAccess.hasControl else { throw GlideError(ControlPage.current.refusal("click or type")) }
         if case let .window(goal, app) = action {
             let pid = try await appPID(named: app)
             // Finding our own window is an Accessibility query on ourselves, so it runs on the main thread.
@@ -862,25 +950,40 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
             await retarget()
             return
         }
-        let id = lock.withLock { displayID }
-        if id != 0, CGDisplayIsActive(id) == 0 {
-            stop()
-            throw GlideError("the display this was happening on was disconnected, so nothing was done. Look at the screen again.")
+        // Keys go to the window with the keyboard, wherever it is; only a position belongs to one display.
+        let usesPosition = switch action {
+        case .click, .move, .drag, .scroll: true
+        default: false
         }
-        // Resolution, scaling or arrangement: the positions the model has belong to the old picture.
-        if id != 0, CGDisplayBounds(id) != lock.withLock({ bounds }) {
-            stop()
-            throw GlideError("the display changed, so nothing was done. Look at the screen again.")
+        if usesPosition {
+            let id = lock.withLock { displayID }
+            if id != 0, CGDisplayIsActive(id) == 0 {
+                stop()
+                throw GlideError("the display this was happening on was disconnected, so nothing was done. Look at the screen again.")
+            }
+            // Resolution, scaling or arrangement: the positions the model has belong to the old picture.
+            if id != 0, CGDisplayBounds(id) != lock.withLock({ bounds }) {
+                stop()
+                throw GlideError("the display changed, so nothing was done. Look at the screen again.")
+            }
         }
         try await start()
+        let shown = shown
+        if usesPosition, chosenOn.bounds != .zero, shown != chosenOn {
+            throw GlideError("the display changed, so nothing was done. Look at the screen again.")
+        }
         switch action {
         case let .click(x, y, button, count, modifiers):
-            try await click(at: point(x, y), right: button == "right", count: count, modifiers: modifiers)
+            let p = shown.point(x, y)
+            let owner = SilentPress.owner(of: p)
+            let focused = owner.flatMap { AXAccess.focusedElement(of: $0, timeout: 0.25) }
+            lock.withLock { focusBeforeClick = focused }
+            try await click(at: p, right: button == "right", count: count, modifiers: modifiers)
             try? await pause(80)
             lock.withLock { keysHeld = false }
-            await retarget()
+            await retarget(clicked: owner)
         case let .move(x, y):
-            let p = point(x, y)
+            let p = shown.point(x, y)
             await pointer?.move(to: p)
             // Held a little longer than a click, so hover menus have time to open.
             try await borrowingCursor {
@@ -889,7 +992,7 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
                 try? await self.pause(450)
             }
         case let .drag(x, y, toX, toY):
-            let a = point(x, y), b = point(toX, toY)
+            let a = shown.point(x, y), b = shown.point(toX, toY)
             await pointer?.move(to: a)
             var finished = false
             var previous = a
@@ -910,14 +1013,14 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
             guard finished else { throw stopError }
             await pointer?.move(to: b)
         case let .scroll(x, y, dx, dy):
-            let p = point(x, y)
+            let p = shown.point(x, y)
             await pointer?.move(to: p)
             try await borrowingCursor {
                 self.mouse(.mouseMoved, p)
                 try? await self.pause(30)
                 self.noteAction(cap: 0.35)
                 CGEvent(scrollWheelEvent2Source: self.source, units: .pixel, wheelCount: 2,
-                        wheel1: Int32(-dy / self.scale), wheel2: Int32(-dx / self.scale), wheel3: 0)?.post(tap: .cghidEventTap)
+                        wheel1: Int32(-dy / shown.scale), wheel2: Int32(-dx / shown.scale), wheel3: 0)?.post(tap: .cghidEventTap)
                 try? await self.pause(60)
             }
         case .type(let text):
@@ -1004,6 +1107,9 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
     }
 
     private func openTarget(_ target: String, app: String?) async throws {
+        if let app, !ActionOption.programApproved, WebAddress.runsProgram(app) {
+            throw GlideError("\(app) would run a program. Use the Bash tool if that is really the task.")
+        }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         var path = (target as NSString).expandingTildeInPath
@@ -1114,9 +1220,10 @@ enum InputMethod {
 
 enum Typing {
     /// Long or non-ASCII text is pasted: web editors and Electron apps drop synthetic unicode keystrokes. So is a tab,
-    /// even when keys were asked for: pressed, it moves to the next field, which nothing has checked.
+    /// even when keys were asked for: pressed, it moves to the next field, which nothing has checked. And so are several
+    /// lines: in a spreadsheet Shift+Return goes up, over what is already there.
     static func pastes(_ text: String, byKeys: Bool, inputMethod: Bool) -> Bool {
-        text.contains("\t") || !byKeys && (inputMethod || text.count > 30 || text.unicodeScalars.contains { !$0.isASCII })
+        text.contains("\t") || !byKeys && (inputMethod || text.contains("\n") || text.count > 30 || text.unicodeScalars.contains { !$0.isASCII })
     }
 
     /// Why typing stopped, for a message that already says how much was typed.

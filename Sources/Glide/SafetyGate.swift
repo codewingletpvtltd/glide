@@ -2,7 +2,7 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 
-enum Risk: String {
+enum Risk: String, Codable {
     case send = "send this"
     case post = "post this"
     case pay = "pay or place this order"
@@ -53,6 +53,8 @@ struct ActionTarget: Equatable {
     var frame = ControlFrame()
     /// True when the topmost non-pass-through window at a click or drag point belongs to Glide itself.
     var isGlide = false
+    /// The web site of the page a button that pays is on; empty outside a browser and when it cannot be read.
+    var site = ""
 
     var isPassword: Bool { role == "AXSecureTextField" || subrole == "AXSecureTextField" }
 }
@@ -81,6 +83,13 @@ enum RiskRules {
         "net.kovidgoyal.kitty", "com.github.wez.wezterm", "com.anthropic.claudefordesktop",
     ]
 
+    private static let price = #"([$€£₹¥₩]|\b(usd|eur|gbp|inr|rs\.?))\s?\d|(?<![\d.,])\d[\d.,]*+\s?([$€£₹¥₩]|(usd|eur|gbp|inr|dollars?|euros?|pounds|rupees|btc|eth|usdc|usdt)\b)"#
+
+    static func namesPrice(_ text: String) -> Bool { matches(text, price) }
+
+    /// "Send $50" pays and sends, so a no to sending holds it back too.
+    static func sendsMoney(_ target: ActionTarget?) -> Bool { target?.names.contains { matches(clean($0), #"^(send|transfer)\b"#) } == true }
+
     static let labels = patterns(few: ".*", more: ".*", orButton: (pay: "|donate( now)?|withdraw( funds| money)?|start (my |your )?free trial", delete: #"|uninstall\b.{0,30}"#))
     /// A long link is more likely a headline ("Pay attention to these five signs") than something it does, and
     /// a "Donate" link only opens a page.
@@ -88,8 +97,11 @@ enum RiskRules {
 
     private static func patterns(few: String, more: String, orButton: (pay: String, delete: String)) -> [(Risk, String)] {
         [
+            // Before `.send`, whose words the first of these start with. "Subscribe" alone follows a channel.
+            (.pay, #"^((send|transfer)( (the|your|my|all))? (money|payments?|funds|amount)\b(?! (reminder|request|link|receipt|details))\#(few)|"#
+                + #"(place (the |your |my )?)?order (and|&) pay( now)?|pay (and|&) (place )?order)$|^(send|transfer|subscribe)\b.{0,40}?(\#(price))"#),
             // A price or count may follow the phrase after a separator ("Place order · $12.99"); a plain word may not ("Purchase history").
-            (.pay, #"^(pay\b\#(few)|(place (your )?(order|bid)|buy now|order now|complete (purchase|order|payment)|confirm (and pay|payment|order|purchase)|submit (order|payment)|purchase|transfer (money|funds)|sign and pay\#(orButton.pay))(\s*[·•|:(\[$€£₹¥–—-]\#(more))?)$"#),
+            (.pay, #"^(pay\b\#(few)|(place (your )?(order|bid)|buy now|order now|complete (purchase|order|payment)|(confirm|accept|agree|continue) (and|&) (pay|buy|order)|confirm (payment|order|purchase)|submit (order|payment)|purchase|transfer (money|funds)|sign and pay\#(orButton.pay))(\s*[·•|:(\[$€£₹¥–—-]\#(more))?)$"#),
             // "Send to Back" and "Send Backward" order shapes in a drawing.
             (.send, #"^(send\b(?! (to back|to the back|backwards?)$)\#(few)|schedule send)$"#),
             (.post, #"^(post|publish|tweet|repost)( now| all| reply| comment)?$"#),
@@ -109,7 +121,15 @@ enum RiskRules {
             + "(अभी )?भुगतान करें|अभी खरीदें|ऑर्डर दें|bhugtan kar(ein|en|o)|"
             + "(立即|确认|確認)?(支付|付款)|立即(购买|購買)|提交(订单|訂單)|支払う|今すぐ(支払う|購入|買う)|支払いを確定(する)?|購入する|注文を確定(する)?|"
             + "결제(하기)?|지금 (결제|구매)|구매하기|주문하기|ادفع( الآن)?|دفع|اشتر الآن|تأكيد (الدفع|الطلب)|"
-            + "оплатить( сейчас)?|купить сейчас|подтвердить (оплату|заказ)"),
+            + "оплатить( сейчас)?|купить сейчас|подтвердить (оплату|заказ)|"
+            // "Confirm & pay", "Pay with card" and moving money.
+            + "(confirmar|aceptar|aceitar|continuar) (y|e|&) (pagar|comprar)|(confirmer|valider|accepter|continuer|commander) (et|&) (payer|acheter|commander)|"
+            + "(bestätigen|weiter|bestellen) (und|&) (be)?zahlen|(conferma|accetta|continua|ordina) (e|&) (paga|acquista)|"
+            + "(pagar|paga) con .{1,25}|pagar com .{1,25}|payer (avec|par) .{1,25}|mit .{1,25} (be)?zahlen|"
+            + "transferir (dinero|dinheiro)|(effectuer|valider) le virement|geld überweisen|überweisung (ausführen|bestätigen)|invia (denaro|bonifico)|"
+            + "подтвердить и оплатить|оплатить (картой|через) .{0,25}|перевести деньги|"
+            + "(确认|確認)(并|並)(支付|付款)|(确认|確認|立即)?(转账|轉帳)|(確認|確定)して(支払う|購入(する)?)|振り込む|동의하고 결제(하기)?|송금(하기)?|"
+            + "تأكيد ودفع|تحويل الأموال|पुष्टि करें और भुगतान करें|पैसे भेजें"),
         (.send, "enviar( ahora| agora| mensaje| mensagem| correo| e-?mail)?|envoyer( maintenant| le message)?|((jetzt|nachricht) )?senden|"
             + "invia( ora| messaggio)?|(संदेश )?भेज(ें|ो)|bhej(o|ein|en)|(发送|發送|傳送)(消息|訊息)?|(今すぐ)?送信(する)?|((메시지|지금) )?보내기|전송|"
             + "أرسل|إرسال( الآن)?|отправить( сейчас| сообщение)?"),
@@ -138,7 +158,11 @@ enum RiskRules {
             (şimdi )?öde|ödeme yap|(şimdi )?satın al|siparişi (ver|onayla)|ödemeyi onayla|\
             bayar( sekarang)?|beli sekarang|buat pesanan|\
             thanh toán ngay|mua ngay|đặt hàng|xác nhận thanh toán|\
-            betala( nu)?|köp nu|slutför köp
+            betala( nu)?|köp nu|slutför köp|\
+            (bevestigen|bestellen) (en|&) betalen|betalen met .{1,25}|geld overmaken|\
+            (potwierdź|potwierdzam) i (zapłać|płacę)|zapłać (kartą|przez) ?.{0,25}|wyślij przelew|\
+            onayla ve öde|para gönder|konfirmasi (dan|&) bayar|bayar dengan .{1,25}|transfer uang|\
+            xác nhận và thanh toán|chuyển tiền|(bekräfta|godkänn) (och|&) betala|betala med .{1,25}|skicka pengar
             """)),
         (.send, wholeLabel("""
             verzend(en)?|versturen|verstuur|\
@@ -396,6 +420,23 @@ enum RiskRules {
                        #"\b(delet(e|ing)|eras(e|ing)|empty(ing)?|remov(e|ing)|trash(ing)?|asking|checking|confirming|telling|showing|ok|okay|approval|permission)\b"#)
     }
 
+    /// The request says in so many words not to delete. `forbidsDeleting` also counts "without asking", which here would
+    /// turn a request that wants no questions into one that asks about every file.
+    static func forbidsAnyDelete(_ request: String) -> Bool {
+        let text = plain(request)
+        let verb = #"\b(delet(e|ed|es|ing)|eras(e|ed|ing)|remov(e|ed|ing)|trash(ed|ing)?|empty(ing)? (the )?(trash|bin)|mov(e|ing)\b[^.,;!?\n]{0,60}?\bto (the )?(trash|bin))\b"#
+        // "Files that aren't needed" says which ones, and "don't ask before deleting" wants them gone.
+        let no = #"\b(don'?t|do\s+not|never|without|(mustn|shouldn|can|won)'?t|must\s+not|should\s+not|not\s+to|cannot)\b(?!\s+(forget|hesitate|fail|worry|wait|mind|stop|ask|check|confirm|tell|bother|warn)(ing)?\b)"#
+        // "Files that don't open and remove duplicates" gives two orders; "don't go and delete" gives one.
+        let another = #"\b(just|but|until|so|then|before)\b|(?<!\b(go|move|rename|touch|change) )\band (also )?"# + verb
+        return matches(text, no + "((?!" + another + #")[^.,;!?\n]){0,60}?"# + verb)
+            || matches(text, #"\b(delet|eras|remov)e\s+(nothing|mat|nahi)\b|\b(mat|nahi)\s+(delet|eras|remov)e\b"#)
+            || matches(text, foreignDeleting) && (matches(text, foreignNo) || matches(text, #"\b(nada|nichts|rien|niente|nulla|kein\w*)\b"#))
+    }
+
+    private static let foreignDeleting = #"\b(b[oó]rr[aeo]\w*|elim[ií]n[aeo]\w*|supprim\w+|(ge)?lösch\w*|apagu?[aeo]\w*|exclu(a|as|am|ir|indo)|удал\w+|verwijder\w*|usuwa\w*|usuń|(meng)?hapus\w*|(di)?hapus|xóa|xoá|radera\w*|hata(o|na)?)\b|"#
+        + "删除|刪除|删掉|削除|消さ|삭제|지우|حذف|تحذف|हटा|मिटा|डिलीट"
+
     /// Words added to a running task that may narrow it ("leave the PDFs alone", "only the old ones").
     static func limits(_ request: String) -> Bool {
         matches(plain(request), #"\b(\w+n't|dont|not|no|nothing|never|without|mat|nahi|leave|keep|skip|except|only|just|instead|wait|hold|stop|cancel|unless|until|before|first)\b"#)
@@ -411,18 +452,150 @@ enum RiskRules {
         return matches(rest, #"\bdrafts?\b"#)
     }
 
+    /// The request says in so many words not to send, or asks for a draft and no more. `forbidsSending` also counts
+    /// "don't forget to attach it" and "email the draft proposal", which here would hold back a send the user asked for.
+    static func forbidsAnySend(_ request: String) -> Bool {
+        let text = plain(request)
+        let verb = #"(send(ing)?|post(ing)?|publish(ing)?|tweet(ing)?)\b"#
+        // "Raj didn't reply" and "the email" tell of something; "don't reply yet" holds back.
+        let other = #"(?<!\b(the|a|an|my|his|her|this|that|your)\s)(e-?mail(ing)?|reply(ing)?|forward(ing)?|submit(ting)?)\b"#
+        let no = #"\b(don'?t|do\s+not|never|nahi|without)\b(?!\s+(forget|hesitate|fail|worry|wait|mind|stop|ask|check|confirm|tell|bother|warn)(ing)?\b)"#
+        // "Don't open the attachment and send it to Raj" gives two orders.
+        let another = #"\b(just|but|until|so|then|and)\b"#
+        if matches(text, refusing + "(" + verb + #"|be\s+(sent|posted|published)\b)"#)
+            || matches(text, no + "((?!" + another + #")[^.,;!?\n]){0,60}?\b("# + notNamed + verb + "|" + other + ")")
+            || matches(text, #"\bbefore\s+(it goes|sending|posting|publishing|you\s+(\w+\s+){0,2}(send|post|publish|tweet))\b"#)
+            || matches(text, #"\b(send|post|publish|tweet)\s+nothing\b|\bmat\s+(bhej\w*|kar\w*|do|dena|post|send)\b|\bbhej\w*\s+mat\b(?!\s+ko\b)"#)
+            || matches(text, foreignSending) && matches(text, foreignNo) { return true }
+        // "Draft replies to my mail", "save it as a draft", "send me a draft". Not "send Raj a draft" or "the draft proposal".
+        let draftOnly = #"(^\W*|[.,;!?\n]\s*|\b(and|then|please|just|also|you|to|only|but)\s+)draft(ing)?\s+\w|\b(as|in|into|to)\s+((a|my|the)\s+)?drafts?\b|"#
+            + #"\bdrafts?\s+(only|folder)\b|\b(only|just)\s+(a\s+)?draft\b|\b(send|show|give|write|make|prepare|create|want|need)\s+((me|us)\s+)?an?\s+draft\b"#
+        let rest = text.replacingOccurrences(of: sendsADraft, with: " ", options: [.regularExpression, .caseInsensitive])
+        guard let draft = rest.range(of: draftOnly, options: [.regularExpression, .caseInsensitive, .backwards]) else { return false }
+        // "Draft an email and send it" wants it sent; "send Sam the report, keep it in draft" and "then send me a copy" do not.
+        return !matches(String(rest[draft.upperBound...]), #"([.,;!?\n]|\b(and|then|please|also|now)\s)\s*(send|post|publish|tweet)\b(?!-|\s+(me|us)\b)"#)
+    }
+
+    /// "this blog post" and "her tweet" are things, not orders.
+    private static let notNamed = #"(?<!\b(a|an|the|this|that|my|his|her|its|our|your|their|last|latest|every|each|blog)\s)"#
+        + #"(?<!\b(a|an|the|this|that|my|his|her|its|our|your|their|last|latest|every|each)\s((?!(and|then|to|please|or|also|now)\b)\w){1,20}\s)"#
+    /// "What did Raj send me?" asks about a message. "Can you send it?" asks for one.
+    private static let asking = #"\b(what|who|whom|whose|when|why|where|which|how|did|does|kya|kisne|kab|kaun|kyu\w*)\b|"#
+        + #"^\s*(is|are|was|were|has|have|had|should|do (i|we|you|they)|(can|could|will|would)\s+(?!(you|u|we)\b)\w)"#
+
+    /// What people ask to have done with a text they put beside it.
+    private static let handling = #"(summari[sz]e|translate|explain|proofread|rewrite|rephrase|what (does|do|is)|(reply to|answer) (this|it))\b"#
+    /// A quoted line, a mail header, a greeting or a sign-off on a line of its own.
+    private static let pastedLine = #"^\s*(>|(from|sent|date|subject|cc)\s*:|(hi|hello|hey|dear)\b[^\n]{0,40},\s*$|((best|kind|warm) )?regards\b|(thanks|cheers|sincerely)[^\n]{0,10},\s*$)"#
+
+    /// The user telling Glide what to do, without what they quoted or pasted beside it: that can hold somebody else's order.
+    /// shortcut: pasted text is told by its shape; upgrade to marking what was pasted in the message box.
+    static func ownWords(_ request: String) -> String {
+        // Before the apostrophes are made one kind, which turns the backticks of a code block into them. No quote reaches past the
+        // next opening mark, so a long paste with unpaired marks takes no longer than another.
+        let unquoted = spokenText(request, limit: .max)
+            .replacingOccurrences(of: #"```[\s\S]*?(```|$)|"[^"\s]*\s[^"]*"|“[^“”\s]*\s[^“”]*”|„[^„“”\s]*\s[^„“”]*[“”]|«[^«»\s]*\s[^«»]*»"#, with: " … ", options: .regularExpression)
+        let text = straightApostrophes(unquoted)
+            .replacingOccurrences(of: #"(?<!\w)'(?=([^'\n]|(?<=\w)'(?=\w))*\s)([^'\n]|(?<=\w)'(?=\w))+'(?!\w)"#, with: " … ", options: .regularExpression)
+            .replacingOccurrences(of: #"^\W*(hi|hello|hey|dear)\s+glide\b[\s,.!]*"#, with: "", options: [.regularExpression, .caseInsensitive])
+        let lines = text.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines)
+        let own: String
+        if lines.count > 1, let last = lines.last, matches(last, #"^\W*((please|can you|could you|glide)\W+)*"# + handling) {
+            own = last
+        } else if lines.count > 1, matches(lines[0], #"^\W*((please|can you|could you|glide)\W+)*"# + handling) {
+            own = lines[0]
+        } else {
+            own = lines.prefix { !$0.trimmingCharacters(in: .whitespaces).isEmpty && !matches($0, pastedLine) }.joined(separator: "\n")
+        }
+        guard let given = own.range(of: #"\b"# + handling + #"[^:\n]{0,80}:"#, options: [.regularExpression, .caseInsensitive]) else { return own }
+        return String(own[..<given.upperBound])
+    }
+
+    /// Whether the verb is told to Glide somewhere, and not only part of a question.
+    private static func orders(_ request: String, _ verb: String) -> Bool {
+        let text = ownWords(request)
+        guard let regex = try? NSRegularExpression(pattern: verb, options: .caseInsensitive) else { return false }
+        let whole = text as NSString
+        let all = NSRange(location: 0, length: whole.length)
+        var starts = clauseStart.matches(in: text, range: all).map { NSMaxRange($0.range) }[...]
+        var clause = 0, judged: Int?
+        for found in regex.matches(in: text, range: all) {
+            while let next = starts.first, next <= found.range.location { clause = starts.removeFirst() }
+            // What asks before the first verb of a clause also stands before its others. Looking back again for each one
+            // froze the app on a long paste.
+            guard clause != judged else { continue }
+            judged = clause
+            if !matches(whole.substring(with: NSRange(location: clause, length: found.range.location - clause)), asking) { return true }
+        }
+        return false
+    }
+    private static let clauseStart = try! NSRegularExpression(pattern: #"[.,;:!?\n]|\b(and|then|so|but|please)\b"#, options: .caseInsensitive)
+
     /// What the user's own words already permit, once each. Paying is never among them.
     static func granted(by request: String, askBeforeSending: Bool, forbidden: Bool? = nil) -> Set<Risk> {
         if request.hasPrefix("(heard hands-free)") { return [] }
         var allowed: Set<Risk> = []
-        if matches(request, #"\b(send|bhej\w*)\b"#) { allowed.insert(.send) }
-        if matches(request, #"\b(post|publish|tweet)\b"#) { allowed.insert(.post) }
-        if matches(request, #"\b(delete|erase|empty (the )?(trash|bin)|move\b.{0,60}?\bto (the )?(trash|bin)|trash (it|this|that|these|those|them|the))\b"#),
+        if orders(request, #"\b(send|bhej\w*)\b"#) { allowed.insert(.send) }
+        if orders(request, notNamed + #"\b(post|publish|tweet)\b"#) { allowed.insert(.post) }
+        if orders(request, #"\b(delete|erase|empty (the )?(trash|bin)|move\b.{0,60}?\bto (the )?(trash|bin)|trash (it|this|that|these|those|them|the))\b"#),
            !forbidsDeleting(request) { allowed.insert(.delete) }
         for (risk, order) in [(Risk.send, foreignSend), (.post, foreignPost), (.delete, foreignDelete)]
-        where matches(request, order) && !matches(plain(request), foreignNo) { allowed.insert(risk) }
+        where matches(ownWords(request), order) && !matches(plain(request), foreignNo) { allowed.insert(risk) }
         if askBeforeSending || (forbidden ?? forbidsSending(request)) { allowed.subtract([.send, .post]) }
         return allowed
+    }
+
+    private static let payVerb = #"\b((?<!best )buy(?!\s+(ratings?|signals?|box|list|buttons?|now\s+buttons?|orders?|side)\b)|purchase(?!\s+(history|orders?|receipts?|dates?|prices?|lists?|details|confirmations?|requests?)\b)|donate|"#
+        + #"pay\s+(?!(attention|more|close|special|respects?|heed|no|slips?|stubs?|raises?|rises?|gap|scale|grade|period|check|day|now\s+button)\b)\S|(?<=\band |\bthen )pay(?=\s*($|[.,;!]))|"#
+        + #"check\s?out(?=\s*($|[.,;!]|with\b|using\b|now\b|and\b|for me\b|(the|my) (cart|basket|order)\b))|"#
+        + #"subscribe\b(?!.{0,60}\b(newsletter|channel|mailing list|feed|rss|calendar|updates)\b)|place\s+(an|the|my|a|this|that)\s+(order|bid)|top\s+up|"#
+        + #"renew\s+(my|the|our|this)\s+(\S{1,20}\s+){0,2}(subscription|membership|plan|licen[cs]e|domain|policy|insurance|pass)\b|"#
+        + #"(order|reorder)\s+(?!((an?|the|my|this|that|these|those|all)\s+)?(by|of|in|to|files?|lists?|rows?|columns?|items?|results?|tabs?|photos?|status|history|number|details|page|form|confirmation)\b)"#
+        + #"(?!.{0,60}\b(by|alphabetically|chronologically|newest|oldest)\b)\S|"#
+        + #"book\b.{0,30}?\b(flights?|tickets?|hotels?|cabs?|taxis?|trains?|airbnb|cinema)\b|"#
+        + #"(send\s(?!(me|us)\b)(\S{1,20}\s){0,2}|(transfer|wire)\b.{0,40}?)([$€£₹¥]\s?\d[\d.,]*|\d+\s?(dollars?|euros?|rupees|rs|usd|eur|gbp|inr|bucks|pounds)\b|(money|funds)\b)(?=\s*($|[.,;!?]|(to|from|via|by|with|using|on|through|over|and|for|now|today)\b)))"#
+    /// Where a clause that tells Glide to do something begins. Anywhere else the verb is a noun or somebody else's: "the last
+    /// purchase", "people buy", "should I pay".
+    private static let payStart = #"(^|[.,;!?\n]\s*|\b(and|then|please|just|also|help me|(can|could|would|will) you|^(hey )?glide)\s+)$"#
+    private static let payWanted = #"\b(want|wants|like|need|needs|have|going|ahead|trying|go|you|please|and)(\s+(you|me|us))?\s+to\s+$"#
+    /// The words before it are what to tell somebody, not what to do.
+    private static let paySaid = #"\b(say(ing|s)?|tell(ing)?\s+\w+|remind\w*|note)\b[^.!?\n]{0,40}$"#
+    private static let payNo: String = {
+        let no = #"\b(don'?t|do\s+not|never|without|not|no|nothing|stop|before|until|unless|instead\s+of|\w+n't)\b"#
+        let verb = #"\b(pay\w*|buy\w*|bought|purchas\w*|(re)?order\w*|check(ing)?\s?out|book(ing)?|subscrib\w*|donat\w*|renew\w*|transfer\w*|spend\w*)\b"#
+        // A comma or "just" ends what the no is about ("don't ask me, just buy it"), unless a list goes on with "or".
+        return no + #"((?!\b(just|but)\b)[^.,;!?\n]){0,60}?"# + verb + "|" + no + #"[^.!?\n]{0,100}?\bn?or\b[^.!?\n]{0,30}?"# + verb
+            + #"|\b(don'?t|do\s+not|never)\s*,[^.!?\n]{0,80}?"# + verb
+    }()
+    /// Many of these words are also nouns ("la compra", "la commande", "el pago"), so on their own they count only as an order:
+    /// at the start of a sentence or after "and", with what to buy behind them.
+    private static let foreignPay = #"\b((có|co)mpra(lo|la|me|los|las)|p[áa]ga(lo|la)|acquistal[oa]|ordinami|achète-\w+|commande-moi|kharid (do|lo)|kharido|order kar(o|do| do)|satın al|belikan|pesankan)\b|"#
+        + #"(^|[.,;!?\n]\s*|\b(y|e|et|und|и|en|i|ve|dan|và|och|luego|puis|dann|por favor|bitte|please)\s+)(compra|compre|paga|pague|achète|achetez|paie|paye[sz]?|commande[sz]?|kaufe?|bezahle?|bestelle?|acquista|"#
+        + #"купи(те)?|оплати(те)?|закажи(те)?|koop|betaal|bestel|kup|zapłać|zamów|öde|bayar(kan)?|mua|thanh toán|köp|betala|beställ)\s+(?!(de|del|des|du|der|av|van|npm)\b)\S|"#
+        + #"(购买|購買|支付|付款|下单|下單)(?!记录|記錄|历史|歷史|宝|寶|方式|页|頁|清单|清單|按钮|按鈕|功能)|(帮我|幫我|请|請|给我|給我|替我)(买|買)|買って|購入して|注文して|支払って|사줘|구매해|결제해|주문해|اشتر |ادفع |खरीद(ो|ें| दो| दें| लो)|भुगतान कर|ऑर्डर कर"#
+
+    /// Any form of paying or buying in those languages, for a request that says not to.
+    private static let foreignPayTalk = #"\b(pag[aouiéá]\w*|compr[aeé]\w*|pa[iy]e\w*|ach[eè]t\w*|command[eo]\w*|(be)?zahl\w*|(ein)?kauf\w*|bestell?\w*|acquist\w*|ordin(a|o|are|ami|arlo|arla|iamo)|"#
+        + #"купи\w*|покупа\w*|плати\w*|оплач\w*|оплати\w*|заказ\w*|закаж\w*|koop\w*|kop\w*|betaal\w*|kup\w*|płac\w*|zapłac\w*|zamawia\w*|satın|öde\w*|sipariş|(mem)?beli(kan|lah)?|bayar\w*|pesan\w*|mua|thanh toán|köp\w*|betala\w*|beställ\w*|kharid\w*)\b|"#
+        + "购买|購買|支付|付款|下单|下單|买|買|支払|購入|注文|사지|구매|결제|주문|اشتر|شراء|ادفع|دفع|खरीद|भुगतान"
+
+    /// What a request says about spending money: true when it asks for it, false when it says not to, nil when it says neither.
+    /// In doubt nil, so that Glide asks.
+    static func wantsToPay(_ request: String) -> Bool? {
+        let text = plain(request)
+        if matches(text, payNo) { return false }
+        if matches(text, foreignPayTalk), matches(text, foreignNo) { return false }
+        let own = ownWords(request)
+        if matches(own, foreignPay) { return true }
+        guard let regex = try? NSRegularExpression(pattern: payVerb, options: .caseInsensitive) else { return nil }
+        let whole = own as NSString
+        let asks = regex.matches(in: own, range: NSRange(location: 0, length: whole.length)).contains { found in
+            let before = whole.substring(to: found.range.location)
+            // Cut, the first word left would look like the start of the request.
+            let near = before.utf16.count > 80 ? "…" + String(before.suffix(80)) : before
+            return (matches(near, payStart) || matches(near, payWanted)) && !matches(near, paySaid)
+        }
+        return asks ? true : nil
     }
 }
 
@@ -528,6 +701,15 @@ enum WebAddress {
         return host
     }
 
+    /// "www.shop.co.uk" and "pay.shop.co.uk" are both shop.co.uk.
+    /// shortcut: told by the length of the endings, so two shops on one host for shops ("a.github.io") count as one; upgrade to the public suffix list.
+    static func site(_ host: String) -> String {
+        let labels = host.lowercased().split(separator: ".")
+        guard labels.count > 2, labels.last?.allSatisfy(\.isNumber) == false else { return host.lowercased() }
+        let shared = labels[labels.count - 1].count == 2 && labels[labels.count - 2].count <= 3
+        return labels.suffix(shared ? 3 : 2).joined(separator: ".")
+    }
+
     /// Typed text a browser would open rather than search for: a site, or a link of any kind ("javascript:…"). "TODO: call" is neither.
     static func opensSomething(_ text: String) -> Bool {
         host(text) != nil || text.range(of: #"^\s*[a-zA-Z][a-zA-Z0-9+.-]*:\S+\s*$"#, options: .regularExpression) != nil
@@ -559,6 +741,20 @@ enum WebAddress {
 
     private static let programExtensions: Set<String> = ["command", "sh", "tool", "terminal", "pkg", "mpkg", "scpt", "scptd", "applescript", "workflow", "action"]
 
+    /// Whether opening this starts a program: the file, or the app it is opened with.
+    static func runsProgram(_ action: Action) -> Bool {
+        guard case let .open(target, app) = action else { return false }
+        return runsProgram(target) || app.map { runsProgram($0) } == true
+    }
+
+    /// A folder that is there, which a terminal only opens. A bundle such as an app is not one.
+    static func isFolder(_ target: String) -> Bool {
+        let path = ((target.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath as NSString).standardizingPath
+        var isDirectory: ObjCBool = false
+        return path.hasPrefix("/") && FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
+            && !NSWorkspace.shared.isFilePackage(atPath: path)
+    }
+
     /// A file whose opening runs something: a script, an installer, a workflow, or an app outside the system folders.
     static func runsProgram(_ target: String) -> Bool {
         var path = (target.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
@@ -586,6 +782,8 @@ enum TypedRules {
 
     static let maxInCodeApp = 2_000
     static let passwordRefusal = "Glide never types into a password field. Ask the user to type it themselves."
+    static let shellRefusal = "That text is a dangerous shell command, so it was not typed: it can delete files, change the system or run code nobody checked. "
+        + "Tell the user which command it was and why, so they can run it themselves if they want it."
     /// Every repeat is bounded or possessive: the model's text reaches these, and a running match cannot be cancelled.
     static let shell = [
         #"\brm\s++(?:-\S*+\s++){0,100}?(?:-(?=[a-z]*?r)[a-z]++\b|--recursive\b)"#, #"\bsudo\b"#, #"\bmkfs\b"#,
@@ -613,7 +811,10 @@ enum TypedRules {
         + #"\b(?:curl|wget)\b.{0,200}?(?:\s-[a-zA-Z]*[oOTd]|\s--(?:data|upload-file|output))|\b(?:node|deno|bun)\b.{0,200}?\s(?:-e|--eval)\b|\b(?:python[\d.]{0,10}|perl|ruby)\b.{0,200}?\s-[ce]\b|\bpnpm\s+dlx\b|\bpipx\s+run\b|"#
         + #"\b(?:pip3?|brew|npm|gem|cargo)\s+install\b|\b(?:ba|z)?sh\s+[^-\s]|\bosascript\s+[^-\s]|\bopen\b.{0,200}?\.(?:command|sh|app)\b|\bcp\s+/dev/null\b|\bsed\b.{0,200}?\s-(?:[a-zA-Z]*i|-in-place)|"#
         + #"\bdiskutil\s+(?:apfs\s+delete\w*|eraseVolume)\b|"#
-        + #"\bgit\b.{0,200}?\b(?:reset\b.{0,200}?--hard|clean\b.{0,200}?(?:\s-[a-zA-Z]*f|--force)|push\b.{0,200}?(?:\s-[a-zA-Z]*f|--force|\s\+\S|\s:\S|--delete\b|--mirror\b|\s-d\b)|checkout\b.{0,200}?(?:\s--(?:\s|$)|\s\.(?:\s|$)|\s-f\b|--force\b)|restore\b|config\b|branch\b.{0,200}?\s-D\b|stash\s+clear\b|reflog\s+expire\b|switch\b.{0,200}?--discard-changes\b)"#
+        + #"\bgit\b.{0,200}?\b(?:reset\b.{0,200}?--hard|clean\b.{0,200}?(?:\s-[a-zA-Z]*f|--force)|push\b.{0,200}?(?:\s-[a-zA-Z]*f|--force|\s\+\S|\s:\S|--delete\b|--mirror\b|\s-d\b)|checkout\b.{0,200}?(?:\s--(?:\s|$)|\s\.(?:\s|$)|\s-f\b|--force\b)|restore\b|config\b|branch\b.{0,200}?\s-D\b|stash\s+clear\b|reflog\s+expire\b|switch\b.{0,200}?--discard-changes\b)|"#
+        // One plain command that deletes, reaches the network, changes the Mac or starts a downloaded file. Only as the
+        // command itself, since a prompt typed to an AI in a terminal may have these words in it. macOS also finds "RM".
+        + #"^\s*+(?:\w++=\S*+\s++){0,9}(?:(?:command|builtin|nohup|time|nice|exec|caffeinate|timeout|stdbuf)\s++(?:(?:-\S++|\d++[smhd]?)\s++){0,5}){0,5}(?:(?i:\S{0,200}/)?(?i:rm(?=.{0,2000}?(?:\s-|/))|mv|scp|rsync|sftp|ssh|launchctl|crontab|security(?=\s+[a-z]+-)|defaults(?=\s+(?:-\w+\s+(?:\S+\s+)?)?(?:write|delete|import|rename)))(?:\s|$)|\.\.?/\S)"#
     /// Compiled once; a pattern that fails to compile treats every text as matching, so a typo cannot switch the rules off.
     private static let shellRegex = compiled(shell, options: [.caseInsensitive])
     private static let chainingRegex = compiled(chaining, options: [])
@@ -710,7 +911,12 @@ enum TypedRules {
         let held = flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift])
         if code == 53 { return held.isSuperset(of: [.maskCommand, .maskAlternate]) }
         guard code == (try? Keys.parse("cmd+q"))?.0 else { return false }
-        return [[.maskCommand, .maskControl], [.maskCommand, .maskShift], [.maskCommand, .maskAlternate, .maskShift]].contains(held)
+        return held == [.maskCommand, .maskControl] || logsOut(combo)
+    }
+
+    static func logsOut(_ combo: String) -> Bool {
+        guard let (code, flags) = try? Keys.parse(combo), code == (try? Keys.parse("cmd+q"))?.0 else { return false }
+        return flags.intersection([.maskCommand, .maskControl, .maskShift]) == [.maskCommand, .maskShift]
     }
 
     /// The line a code app may be holding, after a key. Escape, ⌃U and the arrows leave or bring back what was typed,
@@ -726,6 +932,40 @@ enum TypedRules {
         // The shell joins the next line on after a backslash, and waits for more after a pipe or &&.
         if line.hasSuffix("\\") { return String(line.dropLast()) }
         return line.range(of: #"(\||&&)\s*$"#, options: .regularExpression) == nil ? "" : line + " "
+    }
+
+    /// Terminals only: `codeApps` also has editors, where these keys and signs mean something else.
+    static func isShell(_ app: String) -> Bool {
+        app.range(of: #"(terminal|\bterm|shell|console|iterm|warp|kitty|ghostty|alacritty|wezterm|hyper\b|tabby|herdr)"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    private static func isKey(_ combo: String, _ names: [String]) -> Bool {
+        guard let given = try? Keys.parse(combo) else { return false }
+        let held: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]
+        return names.contains { name in (try? Keys.parse(name)).map { $0.0 == given.0 && $0.1.intersection(held) == given.1.intersection(held) } == true }
+    }
+
+    static func completes(_ combo: String) -> Bool { isKey(combo, ["tab", "ctrl+i"]) }
+    static func runsLine(_ combo: String) -> Bool { isKey(combo, ["return", "enter", "ctrl+j", "ctrl+m"]) }
+    /// Steps after which a terminal still reads the same text line by line.
+    static func goesOnTyping(_ action: Action) -> Bool {
+        switch action {
+        case .type, .wait: return true
+        case .key(let combo, _): return runsLine(combo) || isKey(combo, ["delete"])
+        default: return false
+        }
+    }
+    /// The keys that bring back or search earlier commands, and the shell's own signs for the same.
+    static func recallsHistory(key combo: String) -> Bool { isKey(combo, ["up", "ctrl+p", "ctrl+r", "ctrl+s", "ctrl+o", "alt+.", "alt+p"]) }
+    /// Keys that leave the end of the line or cut or bring back more of it than one sign. "right" takes over a suggested command.
+    static func editsInside(_ combo: String) -> Bool {
+        isKey(combo, ["left", "right", "home", "end", "ctrl+a", "ctrl+b", "ctrl+e", "ctrl+f", "ctrl+k", "ctrl+t", "ctrl+u", "ctrl+w", "ctrl+x", "ctrl+/", "ctrl+-",
+                      "alt+left", "alt+right", "ctrl+left", "ctrl+right", "cmd+left", "cmd+right", "alt+b", "alt+f", "alt+d", "alt+t", "alt+delete", "ctrl+delete", "cmd+delete",
+                      "forwarddelete", "ctrl+d"])
+    }
+    static func recallsHistory(_ text: String) -> Bool {
+        let shown = text.replacingOccurrences(of: #"'[^'\n]{0,2000}'"#, with: "''", options: .regularExpression)
+        return shown.range(of: #"(?<!\\)!([!$*^#?]|-\d)|(?<![\\\w=$\[({])!\w|^\^|(^|[;&|\n]\s*)(fc|r)(\s|$)"#, options: .regularExpression) != nil
     }
 
     static func isPaste(combo: String) -> Bool {
@@ -777,7 +1017,7 @@ enum TypedRules {
         if codeApp, text.unicodeScalars.count > maxInCodeApp {
             return .deny("That is more than \(maxInCodeApp) characters, too much to check in an app that can run what is typed. Type a shorter piece.")
         }
-        if isDangerousShell(text) { return .deny("That text is a dangerous shell command, so it was not typed.") }
+        if isDangerousShell(text) { return .deny(shellRefusal) }
         guard codeApp else { return .allow }
         if hasHiddenCharacter(target?.app == chatGPT ? text.replacingOccurrences(of: "\n", with: " ") : text) {
             return .deny("Line breaks and hidden characters are not typed into an app that can run what is typed. Type one plain line at a time.")
@@ -859,15 +1099,39 @@ final class SafetyGate {
     /// Sites the user said yes to during this task.
     private var approvedHosts: Set<String> = []
     /// The model's own approved `confirm`: when it was given, and how many `act` batches had started by then.
-    private var approval: (at: Date, acts: Int, words: Set<String>)?
+    private var approval: (at: Date, acts: Int, words: Set<String>, pays: Bool)?
     private var actsStarted = 0
     private var halted = false
     private var actsRunning = 0
     private var lastAct: Date?
-    private var asking = false
+    private var questionsOpen = 0
     private var request = ""
     private var sendForbidden = false
+    private var deleteForbidden = false
+    /// What the last request that forbade something itself did not allow, and when it was given or its task ended. One that
+    /// only inherits it does not count, or it would never run out.
+    private var ban: (risks: [Risk], request: String, at: Date)?
+    private var forbidsItself = false
+    /// What Glide asked at the end of the last task, until the next request.
+    private var question: (text: String, at: Date)?
+    private static let followUpWithin: TimeInterval = 600
     private var overheard = false
+    /// The request itself was overheard, not only words that joined it. Unrestricted is off for all of it.
+    private var startedOverheard = false
+    /// What the user's own words asked for in this task; unlike `allowed`, not used up.
+    private var ownRisks: Set<Risk> = []
+    /// Overheard words joined the user's own request, and what they asked for.
+    private var overheardJoined = false
+    private var overheardRisks: Set<Risk> = []
+    /// The user's own words ask for something to be paid, and the sites or apps that yes went to. Only Unrestricted goes by these.
+    private var paymentAsked = false
+    private var paidAt: Set<String> = []
+    /// The checkout the last payment step went to, how many steps of it were let through, and when the last one was.
+    private var checkout: (payee: String, steps: Int, at: Date)?
+    private static let checkoutSteps = 2
+    private static let checkoutWithin: TimeInterval = 300
+    /// Questions in a row that nobody answered, in Unrestricted.
+    private var unanswered = 0
     /// The text a send would put out, while it is known for certain: one type step and nothing since that could change it.
     private enum Typed {
         case one(app: String, text: String)
@@ -878,6 +1142,13 @@ final class SafetyGate {
     private var sent: Set<[String]> = []
     /// What each code app's current line holds, by bundle id.
     private var lines: [String: String] = [:]
+    /// The lines each terminal has run in this task, in Unrestricted.
+    private var ran: [String: String] = [:]
+    /// The terminal the last steps typed into, and the lines they gave it. Any other step in between could have ended or
+    /// left the text those lines belong to, so it starts afresh.
+    private var typedOn: (app: String, lines: String)?
+    /// What `run_command` was let through with in this task, each in brackets of its own: a file one saved, the next can run.
+    private var commandsRun: [String] = []
     private let secureInput: () -> Bool
     private let systemPrompt: () -> Bool
     /// The name people know the app of a bundle id by, for the question. Nil leaves the app out.
@@ -910,10 +1181,10 @@ final class SafetyGate {
         self.secureInput = secureInput
         self.systemPrompt = systemPrompt
         self.probe = probe
-        // A terminal agent's gate stays strict whatever the user's safety settings say.
+        // A terminal agent's gate stays strict whatever the user's safety settings say, except in Unrestricted.
         self.askBeforeSending = blocksCodeApps ? { true } : askBeforeSending
         self.ultraFree = blocksCodeApps ? { false } : ultraFree
-        self.unrestricted = blocksCodeApps ? { false } : unrestricted
+        self.unrestricted = unrestricted
         self.now = now
         self.pasteboard = pasteboard
         self.blocksCodeApps = blocksCodeApps
@@ -949,7 +1220,7 @@ final class SafetyGate {
     /// use the Mac while Glide thinks. Not while a confirmation waits for their click.
     var interruptible: Bool {
         lock.withLock {
-            guard !asking, !halted else { return false }
+            guard questionsOpen == 0, !halted else { return false }
             if actsRunning > 0 { return true }
             guard let lastAct else { return false }
             return now().timeIntervalSince(lastAct) < Self.takeoverGrace
@@ -977,16 +1248,52 @@ final class SafetyGate {
     }
 
     /// `joining`: the words add to a running task, which stays overheard, or told not to send, if it was.
-    func begin(request: String, joining: Bool = false) {
+    /// `keeping`: what a new task may not do although its own words don't say so, because an earlier request it goes on from did.
+    /// `answering`: the user answers what Glide just asked, see `isAnswer`. The request before goes on, with what it allowed and has not used.
+    /// `firmly`: what an open plan forbade that these words share only a word with. Their own "send" does not lift it.
+    func begin(request: String, joining: Bool = false, keeping held: [Risk] = [], firmly firm: [Risk] = [], answering: Bool = false) {
+        let joining = joining || answering
         // An outside agent's words never grant permissions, even if a caller passes them here.
         let request = blocksCodeApps ? "" : request
         // Scanned once: on a very long prompt each scan takes a noticeable moment.
-        let forbids = RiskRules.forbidsSending(request)
+        let forbids = RiskRules.forbidsSending(request), forbidsDelete = RiskRules.forbidsAnyDelete(request)
+        let forbidsSend = RiskRules.forbidsAnySend(request)
         let grants = RiskRules.granted(by: request, askBeforeSending: askBeforeSending(), forbidden: forbids)
         let overheardPrefix = "(heard hands-free)"
         let heard = request.hasPrefix(overheardPrefix)
-        let keepsEarlier = joining && !forbids && !heard && !RiskRules.limits(request)
+        // "The first one" limits a request, and is an answer.
+        let keepsEarlier = joining && !forbids && !heard && (answering || !RiskRules.limits(request))
+        let wantsToPay = RiskRules.wantsToPay(request)
+        let named = RiskRules.granted(by: heard ? String(request.dropFirst(overheardPrefix.count)) : request, askBeforeSending: false)
+        // "Ask before sending" may still be stored under Unrestricted, where it asks nothing.
+        let lifts = unrestricted()
         lock.withLock {
+            if !joining {
+                startedOverheard = heard
+                overheardJoined = false
+                overheardRisks = []
+                paymentAsked = false
+                paidAt = []
+            }
+            if wantsToPay == false || answering && !paidAt.isEmpty {
+                paymentAsked = false
+                paidAt = []
+            }
+            if heard {
+                // Overheard words can only hold back: what they ask for is asked about.
+                overheardJoined = joining
+                overheardRisks.formUnion(named)
+                if wantsToPay == true { overheardRisks.insert(.pay) }
+            } else {
+                ownRisks = joining ? ownRisks.union(named) : named
+                overheardRisks.subtract(named)
+                if wantsToPay == true {
+                    paymentAsked = true
+                    paidAt = []
+                    overheardRisks.remove(.pay)
+                }
+                unanswered = 0
+            }
             if keepsEarlier {
                 allowed.formUnion(grants)
             } else {
@@ -996,37 +1303,114 @@ final class SafetyGate {
             if !joining {
                 approvedHosts = []
                 typed = nil
+                typedOn = nil
                 sent = []
                 lines = [:]
+                ran = [:]
+                commandsRun = []
             }
             // Overheard words never join the user's own: what they name would then count as said by the user.
             if !joining || self.request.hasPrefix(overheardPrefix) {
                 self.request = request
-            } else if !heard {
+            } else if !heard, !self.request.hasSuffix("; " + request) {
+                // An answer begins twice, before a shortcut is tried and again for the model.
                 self.request += "; " + request
             }
             overheard = heard || (joining && overheard)
-            let allowsAgain = grants.contains(.send) || grants.contains(.post)
-            sendForbidden = forbids || (joining && sendForbidden && !allowsAgain)
+            let again = lifts ? named : grants
+            let allowsAgain = !heard && (again.contains(.send) || again.contains(.post))
+            let allowsDeleteAgain = !heard && named.contains(.delete)
+            // The open plan can forbid more than the request the answer belongs to.
+            let kept = answering ? held + forbiddenNow : joining ? forbiddenNow : held
+            sendForbidden = forbidsSend || firm.contains(.send) || kept.contains(.send) && !allowsAgain
+            deleteForbidden = forbidsDelete || firm.contains(.delete) || kept.contains(.delete) && !allowsDeleteAgain
+            if sendForbidden { allowed.subtract([.send, .post]) }
+            if deleteForbidden { allowed.remove(.delete) }
             approval = nil
             halted = false
+            question = nil
+            forbidsItself = forbidsSend || forbidsDelete || joining && forbidsItself
+            if forbidsItself {
+                ban = (forbiddenNow, self.request, now())
+            } else if joining || !held.isEmpty {
+                ban?.risks.removeAll { $0 == .delete ? allowsDeleteAgain : allowsAgain }
+            }
         }
     }
 
-    func end() { lock.withLock { lastAct = nil } }
+    /// What the running task was told not to do. A list and not a set, so that it is saved the same way every time.
+    var forbidden: [Risk] { lock.withLock { forbiddenNow } }
+
+    /// Runs under the lock.
+    private var forbiddenNow: [Risk] { (sendForbidden ? [.send] : []) + (deleteForbidden ? [.delete] : []) }
+
+    /// What still holds for a request that comes soon after: "make it shorter" is about the mail that must not be sent,
+    /// "open Spotify" is not.
+    func forbiddenLately(for text: String) -> [Risk] {
+        let (ban, asked) = lock.withLock { (self.ban, self.question != nil) }
+        guard let ban, now().timeIntervalSince(ban.at) < Self.followUpWithin,
+              PlanWords.followsUp(text, after: ban.request) || asked && !PlanWords.startsAnew(text) else { return [] }
+        return ban.risks
+    }
+
+    /// The task ended with this question to the user.
+    func asked(_ text: String) { lock.withLock { question = (text, now()) } }
+
+    /// Whether `text` answers what Glide just asked. Only for words the user said to Glide or typed themselves.
+    func isAnswer(_ text: String) -> Bool {
+        guard let question = lock.withLock({ question }), now().timeIntervalSince(question.at) < Self.followUpWithin else { return false }
+        return PlanWords.answers(text, to: question.text)
+    }
+
+    /// A new chat has nothing to do with the last request.
+    func newChat() {
+        lock.withLock {
+            ban = nil
+            question = nil
+        }
+    }
+
+    func end() {
+        lock.withLock {
+            lastAct = nil
+            if forbidsItself { ban?.at = now() }
+        }
+    }
 
     func halt() { lock.withLock { halted = true } }
+    /// Stop reaches the gate before it reaches a call that is about to act.
+    var isHalted: Bool { lock.withLock { halted } }
+
+    /// For one step of a request whose rest was dealt with earlier: what the request forbids still holds, and what it
+    /// allowed is asked about again, so nothing is sent, paid or deleted twice on its words.
+    func revokeGrants() {
+        lock.withLock {
+            allowed = []
+            ownRisks = []
+            paymentAsked = false
+        }
+    }
+
+    /// The task is given to the AI again after something may have been paid: another payment is asked about.
+    func forgetPayment() {
+        lock.withLock {
+            paymentAsked = false
+            paidAt = []
+        }
+    }
 
     func asking<T>(_ body: () async -> T) async -> T {
-        lock.withLock { asking = true }
-        defer { lock.withLock { asking = false } }
+        lock.withLock { questionsOpen += 1 }
+        defer { lock.withLock { questionsOpen -= 1 } }
         return await body()
     }
 
     /// `summary`: what the model's approved confirm said. Its words decide which risky step the yes covers.
     func userApproved(_ summary: String = "") {
+        // "Confirm the order for $40" asks for a payment in no order of its own. A word of paying alone does not.
         let words = Self.words(summary)
-        lock.withLock { approval = (now(), actsStarted, words) }
+        let pays = RiskRules.wantsToPay(summary) == true || RiskRules.namesPrice(summary) && !words.isDisjoint(with: Risk.pay.words)
+        lock.withLock { approval = (now(), actsStarted, words, pays) }
     }
 
     private static let approvalLifetime: TimeInterval = 60
@@ -1042,6 +1426,8 @@ final class SafetyGate {
     /// `names`: the label of the control the risky step lands on.
     private func spend(_ risk: Risk, names: [String]) -> Bool {
         let label = names.reduce(into: risk.words) { $0.formUnion(Self.words($1)) }
+        // Asking before sending may have been switched on since the request was given.
+        let mustAsk = (risk == .send || risk == .post) && askBeforeSending()
         return lock.withLock {
             // Paying always asks for itself: a yes about something else must not pay. The model's yes lasts only until the
             // next `act` batch ends or a minute passes, and covers only a step its summary named, by kind or by label.
@@ -1050,21 +1436,42 @@ final class SafetyGate {
                 self.approval = nil
                 if now().timeIntervalSince(approval.at) < Self.approvalLifetime { return true }
             }
-            return allowed.remove(risk) != nil
+            return !mustAsk && allowed.remove(risk) != nil
         }
     }
 
-    var isOverheard: Bool { lock.withLock { overheard } }
-
-    /// Unrestricted mode, unless the request was only overheard or from a terminal agent.
-    var asksNothing: Bool {
-        !blocksCodeApps && unrestricted() && lock.withLock { !overheard }
+    /// Whether files may go to the Trash without asking, by the same rule as a click on Delete. Uses up the request's one delete.
+    func allowsDelete() throws -> Bool {
+        if lock.withLock({ halted }) { throw CancellationError() }
+        return (asksNothing && !lock.withLock { overheardJoined || deleteForbidden }) || spend(.delete, names: [])
     }
 
-    /// A send or post still asks when the user's words held it back.
+    var deletesForbidden: Bool { lock.withLock { deleteForbidden } }
+
+    var isOverheard: Bool { lock.withLock { overheard } }
+
+    /// Unrestricted mode, unless the request was only overheard. Words overheard later do not end it: what they ask for
+    /// is judged on its own.
+    var asksNothing: Bool {
+        unrestricted() && lock.withLock { !startedOverheard }
+    }
+
+    /// Whether the model may run commands, with `run_command` or typed into a terminal: only on the user's own words. A
+    /// terminal agent has a shell of its own.
+    private var runsCommands: Bool { !blocksCodeApps && asksNothing && !lock.withLock { overheardJoined } }
+
+    /// Unrestricted mode, also for a request that began overheard: whether commands are offered at all. The tool list must
+    /// not change between two requests.
+    var offersCommands: Bool { !blocksCodeApps && unrestricted() }
+
+    /// The model's own `confirm` is put to the user only for what Unrestricted still asks about. A yes given this way
+    /// must not go to `userApproved`: nobody gave it.
     func approvesItself(_ summary: String) -> Bool {
-        let sending = Risk.send.words.union(Risk.post.words)
-        return asksNothing && !(lock.withLock({ sendForbidden }) && !Self.words(summary).isDisjoint(with: sending))
+        let words = Self.words(summary), sends = !words.isDisjoint(with: Risk.send.words.union(Risk.post.words))
+        let deletes = !words.isDisjoint(with: Risk.delete.words)
+        let pays = !words.isDisjoint(with: Risk.pay.words) || RiskRules.namesPrice(summary) || RiskRules.wantsToPay(summary) == true
+        guard asksNothing, !Unattended.endsSession(summary) else { return false }
+        return lock.withLock { !overheardJoined && (paymentAsked || !pays) && !(sends && sendForbidden) && !(deletes && deleteForbidden) }
     }
 
     /// `label`: what Glide itself read on the control being clicked (an element list entry or OCR text). It counts
@@ -1073,59 +1480,31 @@ final class SafetyGate {
     @discardableResult
     func check(_ action: Action, label: String? = nil, userAsked: Bool = false, ask: (String) async -> ConfirmAnswer) async throws -> Risk? {
         if lock.withLock({ halted }) { throw CancellationError() }
+        if !TypedRules.goesOnTyping(action) { lock.withLock { typedOn = nil } }
         let said = userAsked && !isOverheard
-        if !said, case .key(let combo, _) = action, TypedRules.endsSession(combo) { throw GlideError(TypedRules.sessionRefusal) }
+        let unattended = asksNothing
+        if !said, case .key(let combo, _) = action, TypedRules.endsSession(combo), !(unattended && TypedRules.logsOut(combo)) {
+            throw GlideError(unattended ? Self.sessionSkip : TypedRules.sessionRefusal)
+        }
         if case let .drag(x, y, toX, toY) = action {
-            return try await checkDrag(action, from: CGPoint(x: x, y: y), to: CGPoint(x: toX, y: toY), ask: ask)
+            return try await checkDrag(action, from: CGPoint(x: x, y: y), to: CGPoint(x: toX, y: toY), label: label, ask: ask)
         }
-        if asksNothing {
-            // Nothing is refused or asked, but the risk is still reported to the plan.
-            switch action {
-            case .click, .key:
-                let found = await probe(action)
-                let named = label.map { ActionTarget(app: found?.app ?? "", role: "AXButton", names: [$0]) }
-                let risk = RiskRules.risk(of: action, on: found) ?? RiskRules.risk(of: action, on: named)
-                // Only a send or post the user held back goes on to the ordinary checks.
-                if risk != .send && risk != .post || !lock.withLock({ sendForbidden }) { return risk }
-            case .type:
-                let risk = RiskRules.risk(of: action, on: await probe(action))
-                if risk != .send && risk != .post || !lock.withLock({ sendForbidden }) { return risk }
-            default:
-                return nil
-            }
-        }
+        if unattended { return try await checkUnattended(action, label: label, said: said, ask: ask) }
         let probed: ActionTarget?
         switch action {
         case .click, .key:
             probed = await probe(action)
-            if blocksCodeApps {
-                if case .click = action {
-                    // With no screen picture yet there is nothing to check the point against.
-                    guard let probed else { throw GlideError("Call look first, then click.") }
-                    if probed.isGlide { throw GlideError("Terminal agents cannot click inside Glide.") }
-                }
-                try await refuseCodeApp(on: probed)
-            }
+            try await refuseOutside(action, on: probed)
             if !said { try refuseHandsOff(action, on: probed) }
             if TypedRules.runsCode(probed?.app ?? "") {
                 try await checkInCodeApp(action, label: label, said: said, probed: probed, ask: ask)
             }
         case let .open(address, app):
             lock.withLock { typed = nil }
-            if blocksCodeApps {
-                if Self.outsideOpensGlide(address, app: app) {
-                    throw GlideError("Terminal agents cannot open Glide.")
-                }
-                if Self.outsideRunsProgram(address) {
-                    throw GlideError("Terminal agents cannot open scripts or executable files.")
-                }
-                if app.map(TypedRules.namedAppRunsCode) == true {
-                    throw GlideError("Terminal agents cannot open items in apps that run code.")
-                }
-            }
+            try await refuseOutside(action, on: nil)
             // A terminal or editor given a file can run it, whatever the file is called.
-            if WebAddress.runsProgram(address) || app.map(TypedRules.namedAppRunsCode) == true {
-                try await confirmed("Open “\(address.prefix(300))”? Opening it can run a program.", action, probed: nil, ask: ask)
+            if WebAddress.runsProgram(action) || app.map(TypedRules.namedAppRunsCode) == true {
+                try await confirmed(Self.openQuestion(address, app), because: AskReason.runsProgram, action, probed: nil, ask: ask)
                 return nil
             }
             try await checkAddress(address, action, probed: nil, ask: ask)
@@ -1133,10 +1512,15 @@ final class SafetyGate {
         case let .type(text):
             let found = await probe(action)
             let app = found?.app ?? ""
-            if blocksCodeApps { try await refuseCodeApp(on: found) }
+            if found?.isPassword == true { ActionLog.shared.typedInPasswordField(text) }
+            try await refuseOutside(action, on: found)
             if !said { try refuseHandsOff(action, on: found) }
             if let risk = RiskRules.risk(of: action, on: found) {
                 throw GlideError("a button that can \(risk.rawValue) has the focus, and typing would press it, so nothing was typed. Click a text field first.")
+            }
+            // A space or a return in the text presses the button that has the focus.
+            if let danger = Unattended.danger(action, on: found, label: label) {
+                try await confirmed(danger, because: AskReason.danger, action, probed: found, about: found?.frame.rect, ask: ask)
             }
             switch TypedRules.verdict(text, on: found) {
             case .allow:
@@ -1146,6 +1530,7 @@ final class SafetyGate {
             case .confirm(var question):
                 // Judged with what is already on that line, or a command could arrive in pieces that each look harmless.
                 let whole = lineSoFar(app) + text
+                try refuseFloor(text, whole, in: app)
                 if whole != text {
                     switch TypedRules.verdict(whole, on: found) {
                     case .confirm(let full): question = full
@@ -1153,10 +1538,10 @@ final class SafetyGate {
                     }
                 }
                 // Both, because joining hides a word that starts this piece: "ls" and "eval x" make "lseval x".
-                let chains = app != TypedRules.chatGPT && (TypedRules.chainsCommands(text) || TypedRules.chainsCommands(whole))
+                let chains = app != TypedRules.chatGPT && (TypedRules.chainsCommands(text) || TypedRules.chainsCommands(whole) || deletesAnyway(whole))
                 // One yes covers plain commands in that app for this request; chained or redirected ones are shown again.
                 if chains || !ultraFree() && !lock.withLock({ typingApproved.contains(app) }) {
-                    try await confirmed(question, action, probed: found, ask: ask)
+                    try await confirmed(question, because: AskReason.typing, action, probed: found, ask: ask)
                     lock.withLock { _ = typingApproved.insert(app) }
                 }
                 add(text, toLineOf: app)
@@ -1165,12 +1550,23 @@ final class SafetyGate {
             return nil
         default: return nil
         }
+        // Backspace may have made another command of the line since it was typed.
+        if case .key(let combo, _) = action, TypedRules.runsLine(combo) { try refuseFloor(lineSoFar(probed?.app ?? ""), in: probed?.app ?? "") }
         // Whatever happens below, the text typed before this step is only still certain if this step sends it.
         let before = lock.withLock { () -> Typed? in
             defer { typed = Self.typed(typed, after: action) }
             return typed
         }
         let app = probed?.app ?? ""
+        if let danger = Unattended.danger(action, on: probed, label: label) {
+            try await confirmed(danger, because: AskReason.danger, action, probed: probed, about: probed?.frame.rect, ask: ask)
+        }
+        // Finder runs a script or an installer that is opened, the same as the open step.
+        if app == "com.apple.finder", Self.opensInFinder(action), let program = probed?.names.first(where: { WebAddress.runsProgram($0) }) {
+            try await confirmed(Self.openQuestion(program, nil), because: AskReason.runsProgram, action, probed: probed, ask: ask)
+            passed(action, in: app, risk: nil)
+            return nil
+        }
         var target = probed
         if let label, RiskRules.risk(of: action, on: probed) == nil {
             target = ActionTarget(app: probed?.app ?? "", role: probed?.role == "AXLink" ? "AXLink" : "AXButton", names: [label])
@@ -1205,20 +1601,47 @@ final class SafetyGate {
         if again { question += " The same text may already have been sent in this task." }
         if RiskRules.dependsOnDialog(target), let dialog = target?.dialog { question += " The box says: “\(dialog.prefix(100))”" }
         if let message { question += " Last typed: “\(message.prefix(Self.maxQuoted))\(message.count > Self.maxQuoted ? "…” (cut)" : "”")" }
-        try await confirmed(question, action, probed: probed, about: target?.frame.rect, ask: ask)
+        let sends = risk == .send || risk == .post
+        let why = again ? AskReason.again : risk == .pay ? AskReason.pay : sends && lock.withLock({ sendForbidden }) ? AskReason.heldBack
+            : sends && askBeforeSending() ? AskReason.careful : AskReason.uncovered(risk)
+        try await confirmed(question, because: why, action, probed: probed, about: target?.frame.rect, ask: ask)
         passed(action, in: app, risk: risk, sent: sending)
         return risk
     }
 
     private static let maxQuoted = 600
 
+    private static func opensInFinder(_ action: Action) -> Bool {
+        switch action {
+        case let .click(_, _, _, count, _): return count > 1
+        case let .key(combo, _):
+            // Parsed, because "command+o" and "cmd + o" press the same keys.
+            guard let (code, flags) = try? Keys.parse(combo), flags.contains(.maskCommand) else { return false }
+            return ["cmd+o", "cmd+down"].contains { (try? Keys.parse($0))?.0 == code }
+        default: return false
+        }
+    }
+
+    private static func openQuestion(_ address: String, _ app: String?) -> String {
+        "Open “\(address.prefix(300))”" + (app.map { " with “\($0.prefix(300))”" } ?? "") + "?"
+    }
+
     /// Called once `action` is let through; a refused Return leaves the line as it was.
     private func passed(_ action: Action, in app: String, risk: Risk?, sent key: [String]? = nil) {
+        if case .key(let combo, _) = action, TypedRules.runsLine(combo) { runs(lineSoFar(app), in: app) }
         lock.withLock {
             if case let .key(combo, times) = action { lines[app] = lines[app].map { TypedRules.line($0, afterKey: combo, times: times) } }
             if risk != nil { typed = nil }
             if let key { sent.insert(key) }
         }
+    }
+
+    /// Told of every line a terminal is about to run, on whatever thread it was checked. Set once, before the first step.
+    var ranInTerminal: (String) -> Void = { _ in }
+
+    private func runs(_ line: String, in app: String) {
+        guard TypedRules.isShell(app), line.contains(where: { !$0.isWhitespace }) else { return }
+        ranInTerminal(line)
     }
 
     /// A click or Tab goes to another field, where typing starts afresh. Any other key may have changed the text.
@@ -1294,6 +1717,25 @@ final class SafetyGate {
         return false
     }
 
+    /// What a terminal agent may not do in any mode.
+    private func refuseOutside(_ action: Action, on target: ActionTarget?) async throws {
+        guard blocksCodeApps else { return }
+        switch action {
+        case .click:
+            // With no screen picture yet there is nothing to check the point against.
+            guard let target else { throw GlideError("Call look first, then click.") }
+            if target.isGlide { throw GlideError("Terminal agents cannot click inside Glide.") }
+            try await refuseCodeApp(on: target)
+        case .key, .type:
+            try await refuseCodeApp(on: target)
+        case let .open(address, app):
+            if Self.outsideOpensGlide(address, app: app) { throw GlideError("Terminal agents cannot open Glide.") }
+            if Self.outsideRunsProgram(address) || app.map(Self.outsideRunsProgram) == true { throw GlideError("Terminal agents cannot open scripts or executable files.") }
+            if app.map(TypedRules.namedAppRunsCode) == true { throw GlideError("Terminal agents cannot open items in apps that run code.") }
+        default: break
+        }
+    }
+
     private func refuseCodeApp(on target: ActionTarget?) async throws {
         let frontRunsCode = await isCodeAppInFront()
         if frontRunsCode || TypedRules.runsCode(target?.app ?? "") {
@@ -1302,7 +1744,8 @@ final class SafetyGate {
     }
 
     /// Pressing and letting go on the same button is a click, however far the pointer moved in between.
-    private func checkDrag(_ action: Action, from: CGPoint, to: CGPoint, ask: (String) async -> ConfirmAnswer) async throws -> Risk? {
+    /// `label`: what Glide itself read there, when it is the same at both ends.
+    private func checkDrag(_ action: Action, from: CGPoint, to: CGPoint, label: String?, ask: (String) async -> ConfirmAnswer) async throws -> Risk? {
         if blocksCodeApps || !asksNothing {
             let drop = await probe(action)
             if blocksCodeApps {
@@ -1331,16 +1774,31 @@ final class SafetyGate {
                 try await refuseCodeApp(on: pressed)
                 try await refuseCodeApp(on: released)
             }
-            if !asksNothing {
+            if blocksCodeApps || !asksNothing {
                 try refuseHandsOff(start, on: pressed)
                 try refuseHandsOff(end, on: released)
+            } else if pressed?.isGlide == true || released?.isGlide == true, !mentionsGlide {
+                throw GlideError(Self.glideWindow)
+            } else if let released, released.app != pressed?.app, TypedRules.isShell(released.app) {
+                // The text of a dragged selection would land in the shell unread.
+                throw GlideError("Glide does not drop anything into a terminal. Type the path or the text there instead.")
             }
-            guard RiskRules.risk(of: start, on: pressed) != nil, released == pressed else { return nil }
+            if released?.subrole == "AXTrashDockItem" { return try await check(end, label: "Move to Trash", ask: ask) }
+            let isRead = label.map { RiskRules.risk(of: start, on: ActionTarget(role: "AXButton", names: [$0])) != nil } == true
+            guard isRead || RiskRules.risk(of: start, on: pressed) != nil && released == pressed else { return nil }
         }
-        return try await check(end, ask: ask)
+        return try await check(end, label: label, ask: ask)
     }
 
     private static let wholeLineRefusal = "Together with what is already typed on that line, this cannot be typed safely. Press return to run the line or ctrl+c to drop it, then type one plain line."
+
+    /// No mode lets a command change Glide's own settings or files, whoever says yes.
+    private func refuseFloor(_ pieces: String..., in app: String) throws {
+        guard app != TypedRules.chatGPT, TypedRules.runsCode(app) else { return }
+        for piece in Set(pieces) where !piece.isEmpty {
+            if let why = CommandFloor.glidesOwn(piece) { throw GlideError(CommandFloor.message(why)) }
+        }
+    }
 
     private func lineSoFar(_ app: String) -> String {
         app == TypedRules.chatGPT ? "" : lock.withLock { lines[app] ?? "" }
@@ -1348,6 +1806,7 @@ final class SafetyGate {
 
     private func add(_ text: String, toLineOf app: String) {
         guard app != TypedRules.chatGPT else { return }
+        if text.contains(where: \.isNewline) { runs(lineSoFar(app) + text, in: app) }
         lock.withLock { lines[app, default: ""] += text }
     }
 
@@ -1356,7 +1815,7 @@ final class SafetyGate {
         let host = WebAddress.host(address)
         let (said, approved) = lock.withLock { (request, host.map { approvedHosts.contains($0) } ?? false) }
         guard !approved, WebAddress.needsConfirmation(address, request: said, ultraFree: ultraFree()) else { return }
-        try await confirmed("Open “\(address.prefix(300))”? You did not say this address.", action, probed: probed, ask: ask)
+        try await confirmed("Open “\(address.prefix(300))”?", because: AskReason.address, action, probed: probed, ask: ask)
         if let host { lock.withLock { _ = approvedHosts.insert(host) } }
     }
 
@@ -1365,47 +1824,351 @@ final class SafetyGate {
     private func checkInCodeApp(_ action: Action, label: String?, said: Bool, probed: ActionTarget?, ask: (String) async -> ConfirmAnswer) async throws {
         switch action {
         case let .key(combo, _):
-            if TypedRules.isPaste(combo: combo) { return try await checkPaste(action, probed: probed, ask: ask) }
+            if TypedRules.isPaste(combo: combo) { return try await checkPaste(action, said: said, probed: probed, ask: ask) }
             if case .deny(let why) = TypedRules.keyVerdict(combo, userAsked: said) { throw GlideError(why) }
         case .click:
             let names = (probed?.names ?? []) + (label.map { [$0] } ?? [])
-            if probed?.pastes == true || TypedRules.isPaste(names) { try await checkPaste(action, probed: probed, ask: ask) }
+            if probed?.pastes == true || TypedRules.isPaste(names) { try await checkPaste(action, said: said, probed: probed, ask: ask) }
         default:
             return
         }
     }
 
-    /// Dangerous or hidden text is refused, text that can chain a second command asks every time, plain text passes,
-    /// and a pasteboard with no readable text asks. Relaxed mode changes none of this.
+    /// Judged like typing: dangerous or hidden text is refused, text that can chain a second command asks every time, and
+    /// plain text asks once per app, except in Relaxed or when the user said to paste. A pasteboard with no readable text asks.
     /// shortcut: the pasteboard is read at the check, so another app writing to it before the paste lands is not seen; upgrade to pasting checked text through Glide's own pasteboard write.
-    private func checkPaste(_ action: Action, probed: ActionTarget?, ask: (String) async -> ConfirmAnswer) async throws {
+    private func checkPaste(_ action: Action, said: Bool, probed: ActionTarget?, ask: (String) async -> ConfirmAnswer) async throws {
         guard let text = await pasteboard(), !text.isEmpty else {
-            return try await confirmed(TypedRules.pasteQuestion, action, probed: probed, ask: ask)
+            return try await confirmed(TypedRules.pasteQuestion, because: AskReason.pasting, action, probed: probed, ask: ask)
         }
         if case .deny(let why) = TypedRules.verdict(text, on: probed) { throw GlideError(why) }
         let app = probed?.app ?? ""
         let whole = lineSoFar(app) + text
         if case .deny = TypedRules.verdict(whole, on: probed) { throw GlideError(Self.wholeLineRefusal) }
-        if TypedRules.chainsCommands(text) || TypedRules.chainsCommands(whole) {
-            try await confirmed(TypedRules.pasteQuestion(text), action, probed: probed, ask: ask)
+        try refuseFloor(text, whole, in: app)
+        let covered = said || ultraFree() || app == TypedRules.chatGPT || lock.withLock { typingApproved.contains(app) }
+        if !covered || TypedRules.chainsCommands(text) || TypedRules.chainsCommands(whole) || app != TypedRules.chatGPT && deletesAnyway(whole) {
+            try await confirmed(TypedRules.pasteQuestion(text), because: AskReason.pasting, action, probed: probed, ask: ask)
             guard await pasteboard() == text else {
                 throw GlideError("What would be pasted changed while waiting for the user's answer, so it was not pasted. Look again.")
             }
+            lock.withLock { _ = typingApproved.insert(app) }
         }
         add(text, toLineOf: app)
     }
 
+    /// The line changes files although the request says not to delete, so an earlier yes does not cover it.
+    private func deletesAnyway(_ line: String) -> Bool { deletesForbidden && CommandFloor.changesFiles(line) }
+
     /// One user answer for a step the user's words did not cover. The model's own approved confirm is spent only by a
     /// click or key risk (`spend`): typing and addresses always get their own question, with the text shown.
-    private func confirmed(_ question: String, _ action: Action, probed: ActionTarget?, about frame: CGRect? = nil, ask: (String) async -> ConfirmAnswer) async throws {
-        let answer = await Self.$askingAbout.withValue(frame) { await asking { await ask(ConfirmText.clean(question)) } }
+    private func confirmed(_ question: String, because why: String, _ action: Action, probed: ActionTarget?, about frame: CGRect? = nil, ask: (String) async -> ConfirmAnswer) async throws {
+        let answer = await AskReason.$current.withValue(AskReason.line(why, overheard: isOverheard, outside: blocksCodeApps)) {
+            await Self.$askingAbout.withValue(frame) { await asking { await ask(ConfirmText.clean(question)) } }
+        }
         try Task.checkCancellation()
         if lock.withLock({ halted }) { throw CancellationError() }
         guard answer == .yes else { throw GlideError(answer.refusal) }
-        guard await probe(action) == probed else {
-            throw GlideError("the screen changed while waiting for the user's answer, so the step did not run. Look again.")
+        guard await probe(action) == probed else { throw GlideError(Self.screenChanged) }
+    }
+
+    private static let screenChanged = "the screen changed while waiting for the user's answer, so the step did not run. Look again."
+
+    // MARK: Unrestricted
+
+    private static let sessionSkip = "That key locks the Mac or force-quits apps, which would stop the work, so it is never pressed. Carry on without it."
+    private static let glideFiles = "Those are Glide's own settings, logs or files, which keep the user safe, so they were not opened. For a saved task use the saved_tasks tool, if you have it. Otherwise carry on without them."
+    private static let glideWindow = "That is Glide's own window. Its settings keep the user safe, and the user did not ask for Glide to be changed. Carry on without it."
+    private static let overheardCommand = "Words Glide only overheard joined this task, so it runs no commands and types nothing into apps that can run them until the user gives a new request. Do this another way on screen, or skip it."
+    private static let glideBundle = "dev.glide.app"
+
+    /// The user's own words name Glide, so a click in its windows can be what they want.
+    private var mentionsGlide: Bool {
+        lock.withLock { request }.range(of: #"\bglide\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// Text and the keys that press or change what has the focus, not the ones that go to another app.
+    private static func presses(_ action: Action) -> Bool {
+        guard case .key(let combo, _) = action else { return true }
+        return FocusProbe.isReturn(action) || TypedRules.typesCharacter(combo)
+    }
+
+    /// Nothing is asked but a payment the user did not ask for, a send they said to hold back, the end of the session, erasing
+    /// the Mac, and what words Glide only overheard may have asked for. The floor under commands holds whoever asked.
+    private func checkUnattended(_ action: Action, label: String?, said: Bool, ask: (String) async -> ConfirmAnswer) async throws -> Risk? {
+        if case let .open(address, app) = action {
+            try await refuseOutside(action, on: nil)
+            if CommandFloor.isGlidesFile(address) { throw GlideError(Self.glideFiles) }
+            // A terminal given a file runs it, whatever the file is called.
+            if WebAddress.runsProgram(action) || app.map(TypedRules.isShell) == true && address.contains("/") && !WebAddress.isFolder(address) {
+                try await askOrSkip(Self.openQuestion(address, app), because: AskReason.runsOtherProgram, ask: ask) { true }
+            }
+            return nil
+        }
+        switch action {
+        case .click, .key, .type: break
+        default: return nil
+        }
+        let probed = await probe(action)
+        try await refuseOutside(action, on: probed)
+        if blocksCodeApps { try refuseHandsOff(action, on: probed) }
+        let app = probed?.app ?? ""
+        if probed?.isGlide == true || app == Self.glideBundle && Self.presses(action), !said, !mentionsGlide { throw GlideError(Self.glideWindow) }
+        if app != TypedRules.chatGPT, app.isEmpty || TypedRules.runsCode(app) {
+            try await checkCommandText(action, label: label, said: said, probed: probed, ask: ask)
+        }
+        if let danger = Unattended.danger(action, on: probed, label: label) {
+            let name = label ?? probed?.names.first { !$0.isEmpty } ?? ""
+            try await askOrSkip(danger + (name.isEmpty ? "" : " (“\(name.prefix(60))”)"), because: AskReason.danger, about: probed?.frame.rect, ask: ask) {
+                await self.probe(action) == probed
+            }
+        }
+        var target = probed
+        if let label, RiskRules.risk(of: action, on: probed) == nil {
+            var read = ActionTarget(app: app, role: "AXButton", names: [label], site: probed?.site ?? "")
+            if read.site.isEmpty, RiskRules.risk(of: action, on: read) == .pay {
+                read.site = await AXProbe.$paysHere.withValue(true) { await probe(action) }?.site ?? ""
+            }
+            target = read
+        }
+        guard let risk = RiskRules.risk(of: action, on: target) else {
+            passed(action, in: app, risk: nil)
+            return nil
+        }
+        if case .key = action, let button = RiskRules.defaultButton(of: target, causing: risk) { target = button }
+        if case let .key(_, times) = action, times > 1 {
+            throw GlideError("a key that can \(risk.rawValue) must be pressed once per step")
+        }
+        // A browser whose page could not be read is every shop at once, so it names no payee.
+        let payee = target?.site.isEmpty == false ? target?.site ?? "" : TabbedApps.isBrowser(app) ? "" : app
+        if let why = needsAnswer(risk, payee: payee, sendsMoney: risk == .pay && RiskRules.sendsMoney(target)) {
+            if case .type = action {
+                throw GlideError("a button that can \(risk.rawValue) has the focus, and typing would press it, so nothing was typed. Click a text field first.")
+            }
+            let button = target?.names.first { !$0.isEmpty }.map { " (“\($0.prefix(60))”)" } ?? ""
+            let place = target?.site.isEmpty == false ? " on \(payee)" : app.isEmpty ? "" : appName(app).map { " in \($0)" } ?? ""
+            try await askOrSkip("\(risk.asked)\(place)\(button)?", because: why, about: target?.frame.rect, ask: ask) { await self.probe(action) == probed }
+            if risk == .pay { lock.withLock { paid(payee) } }
+        }
+        passed(action, in: app, risk: risk)
+        return risk
+    }
+
+    /// Whether a payment step at `payee` belongs to the checkout just paid at: "Continue to payment", then "Pay now", soon
+    /// after one another. Anything later or further is another payment. Runs under the lock.
+    private func isSameCheckout(_ payee: String) -> Bool {
+        guard !payee.isEmpty, paidAt.contains(payee), let checkout, checkout.payee == payee else { return false }
+        return checkout.steps < Self.checkoutSteps && now().timeIntervalSince(checkout.at) < Self.checkoutWithin
+    }
+
+    /// Runs under the lock.
+    private func paid(_ payee: String) {
+        let goesOn = isSameCheckout(payee)
+        paidAt.insert(payee)
+        checkout = (payee, goesOn ? (checkout?.steps ?? 0) + 1 : 1, now())
+    }
+
+    private static let toldNotToSend = "You said not to send it yet."
+    static let toldNotToDelete = "You said not to delete anything."
+
+    /// Why the step needs the user's yes, or nil when their own words, or the yes to a `confirm` that named it just
+    /// before, cover it.
+    private func needsAnswer(_ risk: Risk, payee: String, sendsMoney: Bool) -> String? {
+        lock.withLock {
+            let why: String
+            if sendForbidden, risk == .send || risk == .post || sendsMoney {
+                why = Self.toldNotToSend
+            } else if deleteForbidden, risk == .delete {
+                why = Self.toldNotToDelete
+            } else if risk == .pay {
+                // The request covers one shop. A checkout that ends up somewhere else is asked about again.
+                let covered = isSameCheckout(payee) || paymentAsked && paidAt.isEmpty
+                if covered, !blocksCodeApps, !overheardRisks.contains(.pay) {
+                    paid(payee)
+                    return nil
+                }
+                why = blocksCodeApps ? "Glide cannot see whether you asked for this." : paidAt.isEmpty ? "You did not ask for this." : "This is not where you paid before."
+            } else if overheardJoined, overheardRisks.contains(risk) || !ownRisks.contains(risk) {
+                why = "Glide only overheard this."
+            } else {
+                return nil
+            }
+            // "Send the order status" has a word of paying in it and asks for none.
+            guard let approval, risk == .pay ? approval.pays : !approval.words.isDisjoint(with: risk.words) else { return why }
+            self.approval = nil
+            guard now().timeIntervalSince(approval.at) < Self.approvalLifetime else { return why }
+            if risk == .pay { paid(payee) }
+            return nil
         }
     }
+
+    /// Text on its way into an app that can run it, together with what is already on that line.
+    private func checkCommandText(_ action: Action, label: String?, said: Bool, probed: ActionTarget?, ask: (String) async -> ConfirmAnswer) async throws {
+        let app = probed?.app ?? "", isShell = TypedRules.isShell(app)
+        let paste: Bool
+        switch action {
+        case .type: paste = false
+        case .key(let combo, _): paste = TypedRules.isPaste(combo: combo)
+        case .click: paste = probed?.pastes == true || TypedRules.isPaste((probed?.names ?? []) + (label.map { [$0] } ?? []))
+        default: return
+        }
+        if case .key(let combo, let times) = action, !paste {
+            guard !app.isEmpty else { return }
+            // One by one the letters of a command would pass unread.
+            if case .deny(let why) = TypedRules.keyVerdict(combo, userAsked: said) { throw GlideError(why) }
+            if isShell { try checkShellKey(combo, times: times, app: app) }
+            return
+        }
+        var text = ""
+        if case .type(let typed) = action { text = typed } else if paste {
+            let copied = await pasteboard()
+            if isShell, copied?.isEmpty != false { throw GlideError(Self.unreadPaste) }
+            text = copied ?? ""
+        }
+        guard !text.isEmpty else { return }
+        if !app.isEmpty, !blocksCodeApps, !runsCommands { throw GlideError(Self.overheardCommand) }
+        if isShell, TypedRules.recallsHistory(text) { throw GlideError(Self.recall) }
+        if isShell, CommandFloor.drivesTheScreen(text) { throw GlideError(Self.screenByCommand) }
+        let line = app.isEmpty ? "" : lineSoFar(app)
+        let whole = line + text
+        // Names, aliases and folders set on the lines before still count, and a quote on one of them must hide nothing.
+        let (own, earlier) = app.isEmpty ? ("", "") : lock.withLock { (ran[app] ?? "", ranElsewhere(than: app)) }
+        let before = earlier + own
+        let isInText = isInText(app, after: own, typing: whole)
+        for piece in line.isEmpty ? [text] : [text, whole] {
+            if let why = CommandFloor.refusal(piece, isInText: isInText) { throw GlideError(CommandFloor.message(why)) }
+        }
+        if !before.isEmpty, let why = CommandFloor.refusal(own + whole, after: earlier) { throw GlideError(CommandFloor.message(why)) }
+        var why = doubt(whole)
+        // A file saved by a line before and started by this one, unless that was asked about already.
+        if why == nil, !before.isEmpty, CommandFloor.doubt(before) == nil { why = CommandFloor.doubt(before + whole) }
+        if let why {
+            try await askOrSkip("Type “\(whole.prefix(200))”?", because: why, ask: ask) { await self.probe(action) == probed }
+        }
+        if paste, await pasteboard() != text { throw GlideError("What would be pasted changed while it was checked, so it was not pasted. Look again.") }
+        guard !app.isEmpty else { return lock.withLock { typedOn = nil } }
+        // Only the last line can still be added to.
+        let end = whole.lastIndex(where: \.isNewline)
+        if let end { runs(String(whole[...end]), in: app) }
+        lock.withLock {
+            if typedOn?.app != app { typedOn = (app, "") }
+            lines[app] = end.map { String(whole[whole.index(after: $0)...]) } ?? whole
+            if let end { remember(String(whole[...end]), in: app) }
+        }
+    }
+
+    private static let unreadPaste = "Glide could not read what would be pasted into the terminal, so nothing was pasted. Type the text instead."
+    private static let recall = "Bringing back an earlier command would run text Glide has not read. Type the whole command instead."
+    private static let editedLine = "Glide cannot follow a terminal line that is changed in its middle. Press ctrl+c to drop the line, then type the whole command again."
+    private static let screenByCommand = "Clicks, key presses and page scripts from a command are not seen by Glide's checks, so it was not run. Do them with act instead."
+    private static let mostRemembered = 20_000
+
+    /// Whether what is typed now is a line of a text that `<<` began, typed line by line without a step in between.
+    private func isInText(_ app: String, after own: String, typing line: String) -> Bool {
+        // A full memory has lost its start, and with it a quote or the `<<` itself.
+        guard !own.isEmpty, own.count < Self.mostRemembered, let typed = lock.withLock({ typedOn }), typed.app == app, !typed.lines.isEmpty,
+              // A control character would act as a key, and end the text unseen.
+              !(own + line).unicodeScalars.contains(where: { $0.properties.generalCategory == .control && $0 != "\n" && $0 != "\t" }) else { return false }
+        return CommandFloor.endsInText(own) && CommandFloor.endsInText(typed.lines)
+    }
+
+    /// Lines a terminal has been given in this task, for what they leave behind. Call with the lock held.
+    private func remember(_ line: String, in app: String) {
+        ran[app] = String(((ran[app] ?? "") + line).suffix(Self.mostRemembered))
+        if typedOn?.app == app { typedOn?.lines += line }
+    }
+
+    /// The same for a whole command. Brackets and `set -e` keep its folder and its names out of the next one. Call with the lock held.
+    private func remember(command: String, folder: String) {
+        commandsRun.append("(set -e; cd '\(folder.replacingOccurrences(of: "'", with: #"'\''"#))'\n\(command)\n)\n")
+        while commandsRun.reduce(0, { $0 + $1.utf8.count }) > Self.mostRemembered { commandsRun.removeFirst() }
+    }
+
+    /// What ran in this task outside of `app`, for the files it left. Call with the lock held.
+    private func ranElsewhere(than app: String?) -> String {
+        commandsRun.joined() + ran.filter { $0.key != app }.map { "(\n\($0.value)\n)\n" }.joined()
+    }
+
+    /// Why a command is asked about, or nil.
+    private func doubt(_ text: String, folder: String? = nil) -> String? {
+        if CommandFloor.endsSession(text) { return "It shuts down, restarts or logs out this Mac." }
+        let (noSend, noDelete) = lock.withLock { (sendForbidden, deleteForbidden) }
+        if noSend, CommandFloor.sends(text) { return Self.toldNotToSend }
+        if noDelete, CommandFloor.changesFiles(text) { return Self.toldNotToDelete }
+        return CommandFloor.doubt(text, folder: folder)
+    }
+
+    /// Keys that put text on a terminal's line without typing it, or run what is on it.
+    private func checkShellKey(_ combo: String, times: Int, app: String) throws {
+        if TypedRules.recallsHistory(key: combo) { throw GlideError(Self.recall) }
+        let line = lineSoFar(app)
+        if !line.isEmpty, TypedRules.editsInside(combo) { throw GlideError(Self.editedLine) }
+        if !line.isEmpty, TypedRules.runsLine(combo) {
+            // Backspace may have made another command of it since it was typed.
+            let (before, earlier) = lock.withLock { (ran[app] ?? "", ranElsewhere(than: app)) }
+            if let why = CommandFloor.refusal(line, isInText: isInText(app, after: before, typing: line)) ?? CommandFloor.refusal(before + line, after: earlier) { throw GlideError(CommandFloor.message(why)) }
+        }
+        if TypedRules.completes(combo), line.last?.isWhitespace == false {
+            // Whatever starts like the last word may come out.
+            let completed = line.hasSuffix("*") ? line : line + "*"
+            if let why = CommandFloor.refusal(completed) { throw GlideError(CommandFloor.message(why)) }
+            lock.withLock { lines[app] = completed }
+        } else if !line.isEmpty, TypedRules.line(line, afterKey: combo, times: times).isEmpty, TypedRules.runsLine(combo) {
+            lock.withLock { remember(line + "\n", in: app) }
+        }
+    }
+
+    /// `run_command` may run the text: only on the user's own words in Unrestricted, and never what the floor refuses.
+    func checkCommand(_ command: String, folder: String, ask: (String) async -> ConfirmAnswer) async throws {
+        if lock.withLock({ halted }) { throw CancellationError() }
+        guard runsCommands else {
+            throw GlideError(asksNothing && !blocksCodeApps ? Self.overheardCommand
+                : "Commands run only in Unrestricted, and only for a request the user typed or gave with the talk key. Do this in the apps on screen, or skip it "
+                + "and tell the user the command, so they can run it themselves, and that Glide runs commands itself only in Unrestricted, in Settings > Safety.")
+        }
+        let before = lock.withLock {
+            typedOn = nil
+            return ranElsewhere(than: nil)
+        }
+        if let why = CommandFloor.refusal(command, folder: folder) ?? (before.isEmpty ? nil : CommandFloor.refusal(command, after: before, folder: folder)) {
+            throw GlideError(CommandFloor.message(why))
+        }
+        if CommandFloor.drivesTheScreen(command) { throw GlideError(Self.screenByCommand) }
+        var why = doubt(command, folder: folder)
+        // A file downloaded by a command before and started by this one, unless that was asked about already.
+        if why == nil, !before.isEmpty, CommandFloor.doubt(before, folder: folder) == nil { why = CommandFloor.doubt(before + command, folder: folder) }
+        if let why { try await askOrSkip("Run “\(command.prefix(200))”?", because: why, ask: ask) { true } }
+        lock.withLock { remember(command: command, folder: folder) }
+    }
+
+    /// A question that waits two minutes at most. `holds`: whether what it was about is still there.
+    private func askOrSkip(_ question: String, because why: String, about frame: CGRect? = nil, ask: (String) async -> ConfirmAnswer, holds: () async -> Bool) async throws {
+        // Words overheard later are told apart in `why` itself.
+        let why = AskReason.line(why, overheard: false, outside: blocksCodeApps)
+        guard !gaveUpAsking else {
+            skippedUnasked(ConfirmText.clean(question), why)
+            throw GlideError(Unattended.skippedAtOnce)
+        }
+        let answer = await ConfirmWait.$seconds.withValue(Unattended.answerWithin) {
+            await AskReason.$current.withValue(why) {
+                await Self.$askingAbout.withValue(frame) { await asking { await ask(ConfirmText.clean(question)) } }
+            }
+        }
+        try Task.checkCancellation()
+        if lock.withLock({ halted }) { throw CancellationError() }
+        answered(answer)
+        guard answer == .yes else { throw GlideError(Unattended.refusal(answer)) }
+        guard await holds() else { throw GlideError(Self.screenChanged) }
+    }
+
+    /// Nobody answered the last few questions, so the next one is not put to the user at all.
+    var gaveUpAsking: Bool { lock.withLock { unanswered >= Unattended.mostUnanswered } }
+
+    /// Told of a question that was skipped without a card, with its reason, on whatever thread it was met. Set once,
+    /// before the first step.
+    var skippedUnasked: (_ question: String, _ why: String) -> Void = { _, _ in }
+
+    func answered(_ answer: ConfirmAnswer) { lock.withLock { unanswered = answer == .noAnswer ? unanswered + 1 : 0 } }
 }
 
 /// Which steps need the focused element read, how long to wait for it, and a short memory of the last answer.
@@ -1541,10 +2304,20 @@ enum AXProbe {
         return framed(target, action, element, pressedByReturn)
     }
 
+    /// Set when Glide itself read on the control that it pays, which Accessibility does not say.
+    @TaskLocal static var paysHere = false
+
     /// Adds where the control is that a risky step presses. Other steps are not asked about, so nothing is read for them.
     private static func framed(_ target: ActionTarget, _ action: Action, _ element: AXUIElement?, _ defaultButton: AXUIElement?) -> ActionTarget {
-        guard let risk = RiskRules.risk(of: action, on: target) else { return target }
+        guard let risk = RiskRules.risk(of: action, on: target) else {
+            guard paysHere, TabbedApps.hasTabs(target.app), let element else { return target }
+            var target = target
+            target.site = site(around: element)
+            return target
+        }
         let pressed = RiskRules.defaultButton(of: target, causing: risk) == nil ? element : defaultButton
+        var target = target
+        if risk == .pay, TabbedApps.hasTabs(target.app), let pressed { target.site = site(around: pressed) }
         guard let pressed, let p = value(pressed, kAXPositionAttribute), let s = value(pressed, kAXSizeAttribute),
               CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() else { return target }
         var origin = CGPoint.zero, size = CGSize.zero
@@ -1553,6 +2326,22 @@ enum AXProbe {
         var framed = target
         framed.frame.rect = CGRect(origin: origin, size: size)
         return framed
+    }
+
+    /// The site of the page `element` is on: the outermost one, since a card form is often another site's inside the shop's.
+    /// At most about a second.
+    private static func site(around element: AXUIElement) -> String {
+        let deadline = Date().addingTimeInterval(1)
+        var node: AXUIElement? = element, page: AXUIElement?
+        for _ in 0..<100 {
+            guard Date() < deadline else { return "" }
+            guard let here = node else { break }
+            let role = value(here, kAXRoleAttribute) as? String ?? ""
+            if role == "AXWebArea" { page = here }
+            if role == "AXWindow" { break }
+            node = child(here, kAXParentAttribute)
+        }
+        return page.flatMap { value($0, kAXURLAttribute) as? URL }?.host.map(WebAddress.site) ?? ""
     }
 
     /// The title and text of the sheet or dialog around `button`, in order; empty when it is in none. At most about a second.

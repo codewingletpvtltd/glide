@@ -6,17 +6,18 @@ import Foundation
 enum FriendlyError {
     static let update = "Your Claude Code is too old for Glide. Update it from Chat, or run claude update in Terminal"
     static let signedOut = "Claude isn't signed in. Sign in from Chat, or run claude auth login in Terminal"
+    static let antigravitySignedOut = "Antigravity isn't signed in. Sign in from Settings > AI, or run agy login in Terminal"
     static let keyRefused = "Claude refused your API key. Replace it in Settings > AI"
     static let bedrockRefused = "Amazon Bedrock refused your sign-in. Check it in Settings > AI"
-    static let offline = "No internet connection"
+    static let offline = "No internet connection. Check your Wi-Fi"
     /// A short pause the server asks for, which its text calls "not your usage limit".
     private static let throttlePattern = #"not your usage limit|temporarily limiting requests"#
     /// What the CLI says about any connection that failed: a guess, not a proxy that answered.
     private static let proxyGuess = #"connection and proxy settings|sign in to network or proxy|firewall or proxy may be"#
     static let busy = "Claude is busy right now. Try again in a minute"
     static let noAnswer = "Claude did not answer in time. Try again in a minute, or pick another AI in Settings > AI"
-    static let codexSignedOut = "Codex is not signed in with ChatGPT. Run `codex login` in Terminal."
-    static let codexPaidKey = "Codex is signed in with an API key, which is charged per use. Run `codex login` and choose ChatGPT."
+    static let codexSignedOut = "Codex is not signed in with ChatGPT. Click Sign in in Chat, or sign in from Settings > AI"
+    static let codexPaidKey = "Codex is signed in with an API key, which is charged per use. Click Sign in in Chat, or in Settings > AI, and choose ChatGPT"
     static let codexOutdated = "This model needs a newer Codex. Update Codex, or pick another model in Settings > AI"
     /// How the sentence for a used-up plan starts; the time it resets follows.
     static let usageLimit = "You've hit your Claude usage limit"
@@ -27,7 +28,7 @@ enum FriendlyError {
     static let unsupportedProxy = "Glide couldn't reach the internet. This Mac uses an automatic or SOCKS proxy, which the AI can't use. "
         + "Ask your network administrator for a secure web proxy (HTTPS) and add it in System Settings > Network"
     static let toolsBlocked = "Your organization's Claude settings block Glide's tools. Ask IT to allow them, or pick another AI in Settings > AI"
-    static let toolsFailed = "Claude couldn't connect to Glide's tools, so it can't use your Mac. Quit Glide and open it again"
+    static let toolsFailed = "Claude couldn't connect to Glide's tools, so it can't use your Mac. Reopen Glide"
     static let keychainRefused = "macOS didn't let Glide read your saved key. Try again and choose Always Allow, or paste the key again in Settings > AI"
     static let newTerms = "Claude's terms have changed. Open claude.ai in your browser and accept them, then try again"
 
@@ -46,6 +47,18 @@ enum FriendlyError {
         }
         return .tryAgain
     }
+
+    /// The connection, the sign-in or the account is the reason, so the next task would fail the same way. A usage limit has
+    /// rules of its own (`ContinueLater`).
+    static func stopsEveryTask(_ message: String) -> Bool {
+        [signedOut, keyRefused, bedrockRefused, offline, codexSignedOut, codexPaidKey, noAI, outOfCredit, certificate, proxy,
+         unsupportedProxy, toolsBlocked, toolsFailed, keychainRefused, newTerms, update].contains(message)
+            || ["Claude refused the API key in", "Your custom server refused the key", "Glide can't reach your custom server", "Antigravity isn't signed in"]
+            .contains(where: message.hasPrefix)
+    }
+
+    /// A plan's limit, which lasts for hours. ChatGPT says it in words of its own.
+    static func isUsageLimit(_ message: String) -> Bool { matches(message.lowercased(), "usage limit") }
 
     private static let otherModel = " You can pick another model in Chat"
 
@@ -98,6 +111,9 @@ enum FriendlyError {
 
         if runsClaude, text.contains("unknown option") { return update }
         if has(creditPattern) { return outOfCredit }
+        if has("prompt is too long|request_too_large") {
+            return "That is too long for \(name) to read at once. Send less text or fewer files, or start a new chat"
+        }
         if has(certificatePattern) { return certificate }
         if !has(proxyGuess), has(#"proxy authentication|proxy.{0,40}(refused|failed|error|denied)|(connect|tunnel).{0,40}\bproxy\b|(http|status|error|code)[^0-9a-z]{0,4}407\b"#) {
             return proxy
@@ -129,7 +145,7 @@ enum FriendlyError {
             case .bedrock: return bedrockRefused
             case .custom: return "Your custom server refused the key. Check it in Settings > AI"
             case .codex: return codexSignedOut
-            case .antigravity: return "Antigravity isn't signed in. Sign in from Settings > AI, or run agy login in Terminal"
+            case .antigravity: return antigravitySignedOut
             }
         }
         // What ChatGPT and Antigravity say about their limits and models already names them, with the time it resets.
@@ -183,6 +199,8 @@ enum FriendlyError {
         let text = cliText.lowercased()
         if matches(text, throttlePattern) { return true }
         if matches(text, #"usage limit|limit reached|hit your limit|\b429\b"#) { return false }
+        // A refused request, such as an expired sign-in, is refused again; 408 and 409 are about timing.
+        if matches(text, #"api error:? 4(?!08|09)\d\d"#) { return false }
         if [creditPattern, certificatePattern, regionPattern, termsPattern].contains(where: { matches(text, $0) }) { return false }
         return matches(text, #"overloaded|\b5(00|02|03|04|29)\b|internal server error|api error|econnreset|etimedout|socket hang up|timed? ?out|connection (error|closed|lost)|response stalled|failedtoopensocket|fetch failed"#)
     }
@@ -200,6 +218,9 @@ enum FriendlyError {
         let time = words.joined(separator: " ").trimmingCharacters(in: .whitespaces)
         return time.isEmpty ? nil : time
     }
+
+    /// When the limit the CLI wrote about resets, if it gave a time.
+    static func limitEnds(in cliText: String, now: Date = Date()) -> Date? { resetTime(cliText).flatMap { resetDate($0, now: now) } }
 
     /// The next "3pm (Europe/London)" after `now`. Nil for any other form, such as one with a date.
     static func resetDate(_ time: String, now: Date = Date()) -> Date? {

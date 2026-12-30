@@ -29,6 +29,11 @@ struct ProviderEnvironmentTests {
         #expect(!Providers.passesThrough("SECRET_TOKEN", provider: .claude))
     }
 
+    @Test func onlyPlainHttpOutsideTheLocalNetworkIsExposed() {
+        #expect(Providers.isExposed("http://llm.example.com/v1"))
+        for url in ["https://llm.example.com/v1", "http://localhost:11434", "http://192.168.1.20:8080"] { #expect(!Providers.isExposed(url)) }
+    }
+
     @Test func antigravityGetsOnlyGooglesSettings() {
         for key in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_USE_BEDROCK", "AWS_SECRET_ACCESS_KEY", "AZURE_CLIENT_SECRET"] {
             #expect(!Providers.passesThrough(key, provider: .antigravity))

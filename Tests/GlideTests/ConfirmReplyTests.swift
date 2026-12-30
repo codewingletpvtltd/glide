@@ -12,7 +12,7 @@ struct ConfirmReplyTests {
         #expect(ConfirmReply(text) == .no)
     }
 
-    @Test(arguments: ["yes but change the subject first", "no, send it to Rahul", "what will it cost", ""])
+    @Test(arguments: ["yes but change the subject first", "no, send it to Rahul", "what will it cost", "", "yes 2", "ok 5", "yes 40", "Yes?", "ok？"])
     func anythingMoreThanAnAnswerIsNotOne(_ text: String) {
         #expect(ConfirmReply(text) == nil)
     }

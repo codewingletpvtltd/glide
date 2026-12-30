@@ -55,6 +55,8 @@ final class AudioBackup: @unchecked Sendable {
     private var file: AVAudioFile?
     private var url: URL?
     private var last: URL?
+    /// The utterance the next one closed by beginning. Its own `end(_:)` or `discard(_:)` comes later.
+    private var cutOff:(id: Int, url: URL)?
     private var converter: AVAudioConverter?
 
     init(folder: URL = AudioBackup.defaultFolder, keep: @escaping () -> TimeInterval = { Prefs.audioBackupKeep.seconds },
@@ -78,7 +80,7 @@ final class AudioBackup: @unchecked Sendable {
             return g.next
         }
         queue.async {
-            self.close()
+            if let before = self.accepting, let url = self.close() { self.cutOff = (before, url) }
             self.purgeExpired()
             self.accepting = id
         }
@@ -90,17 +92,24 @@ final class AudioBackup: @unchecked Sendable {
         queue.async { if self.accepting == id { self.write(copy) } }
     }
 
-    /// Closes the utterance, or with an id only that one if it is still open. Nil when no audio came in.
+    /// Closes the utterance, or with an id only that one, also when the next one has closed it. Nil when no audio came in.
     func end(_ id: Int? = nil) -> URL? {
         gate.withLock { if id == nil || $0.open == id { $0.open = nil } }
-        return queue.sync { id == nil || accepting == id ? close() : nil }
+        return queue.sync {
+            if id == nil || accepting == id { return close() }
+            return cutOff?.id == id ? cutOff?.url : nil
+        }
     }
 
-    /// Deletes the open utterance, or the last one if none is open. With an id, only that utterance while it is open.
+    /// Deletes the open utterance, or the last one if none is open. With an id, only that one, while it is open or when
+    /// the next one has closed it.
     func discard(_ id: Int? = nil) {
         gate.withLock { if id == nil || $0.open == id { $0.open = nil } }
         queue.sync {
-            if let id, accepting != id { return }
+            if let id, accepting != id {
+                if let cutOff, cutOff.id == id { remove(cutOff.url) }
+                return
+            }
             accepting = nil
             if let url {
                 file = nil
@@ -121,6 +130,7 @@ final class AudioBackup: @unchecked Sendable {
             guard FileManager.default.fileExists(atPath: url.path) else { return }
             try? FileManager.default.removeItem(at: Self.understoodMarker(url))
             FileManager.default.createFile(atPath: Self.marker(url).path, contents: nil, attributes: [.posixPermissions: 0o600])
+            queue.asyncAfter(deadline: .now() + Self.failedKeepSeconds + 1) { self.purgeExpired() }
         }
     }
 
@@ -128,9 +138,11 @@ final class AudioBackup: @unchecked Sendable {
     func markSucceeded(_ url: URL) {
         queue.sync {
             try? FileManager.default.removeItem(at: Self.marker(url))
-            guard keep() > 0 else { return remove(url) }
+            let limit = keep()
+            guard limit > 0 else { return remove(url) }
             guard FileManager.default.fileExists(atPath: url.path) else { return }
             FileManager.default.createFile(atPath: Self.understoodMarker(url).path, contents: nil, attributes: [.posixPermissions: 0o600])
+            queue.asyncAfter(deadline: .now() + limit + 1) { self.purgeExpired() }
         }
     }
 
@@ -156,6 +168,7 @@ final class AudioBackup: @unchecked Sendable {
             if let url { Self.writing.withLock { _ = $0.remove(url.lastPathComponent) } }
             url = nil
             last = nil
+            cutOff = nil
             try? FileManager.default.removeItem(at: folder)
         }
     }

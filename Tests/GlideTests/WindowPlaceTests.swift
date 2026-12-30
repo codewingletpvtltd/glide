@@ -165,7 +165,7 @@ private final class PlaceSystem: NativeSystem {
     func frontmostBundleID() async -> String? { nil }
     func run(_ tool: String, _ arguments: [String], timeout: Double) async -> String? { nil }
     func press(_ combo: String, layoutAware: Bool) async throws {}
-    func spotlight(_ words: [String], limit: Int, within seconds: Double) async -> [String] { [] }
+    func spotlight(_ words: [String], limit: Int, within seconds: Double) async -> [String]? { [] }
     func fileExists(_ path: String) -> Bool { false }
     func scroll(dy: Double) async throws -> Bool { true }
 

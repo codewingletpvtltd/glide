@@ -116,3 +116,42 @@ struct DictationPress {
 
     mutating func reset() { state = .idle }
 }
+
+/// Two quick taps of one modifier key with nothing else pressed or clicked between. Pure, so the timing rules can be tested.
+struct DoubleTap {
+    static let longestTap: TimeInterval = 0.3
+    static let gap: TimeInterval = 0.4
+
+    private var downAt: TimeInterval?
+    private var tappedAt: TimeInterval?
+
+    /// True on the release that completes the second tap. `alone`: no other modifier is held.
+    mutating func key(down: Bool, alone: Bool, at t: TimeInterval) -> Bool {
+        guard alone else {
+            otherInput()
+            return false
+        }
+        if down {
+            if let tappedAt, t - tappedAt > Self.gap { self.tappedAt = nil }
+            downAt = t
+            return false
+        }
+        guard let downAt, t - downAt <= Self.longestTap else {
+            otherInput()
+            return false
+        }
+        self.downAt = nil
+        guard tappedAt != nil else {
+            tappedAt = t
+            return false
+        }
+        tappedAt = nil
+        return true
+    }
+
+    /// Another key, modifier or mouse button: the key is part of a combination, not a tap.
+    mutating func otherInput() {
+        downAt = nil
+        tappedAt = nil
+    }
+}

@@ -32,6 +32,58 @@ struct AppTests {
         #expect(!Notices.asksAgain(open: 6, idle: 1), "someone is at the Mac")
         #expect(Notices.asksAgain(open: 6, idle: 1, elsewhere: true), "the card is on a display they may not be looking at")
         #expect(!Notices.asksAgain(open: 2, idle: 30))
+        #expect(Notices.someoneIsThere(idle: 2) && !Notices.someoneIsThere(idle: 600))
+    }
+
+    @Test(arguments: [("Which account?", false, "Glide has a question"), ("Saved 25 leads.", false, "Glide is done"),
+                      ("I couldn't open the file.", false, "Glide couldn't finish"), ("Did the network drop?", true, "Glide couldn't finish")])
+    func aNotificationSaysWhatHappened(_ reply: String, _ failed: Bool, _ title: String) {
+        #expect(Notices.title(reply, failed: failed) == title)
+    }
+
+    /// What a click sends must reach the AI, not be taken as a command of its own.
+    @Test(arguments: [AnswerChoices.reply("Safari"), AnswerChoices.reply("Stop"), AnswerChoices.reply("Open Safari"), AnswerChoices.reply("Dark mode"), FileOffer.request])
+    func aClickedAnswerIsNoCommand(_ sent: String) {
+        #expect(!RequestStart.saysStop(sent) && DoNotInterrupt.command(sent) == nil)
+        #expect(Instant.match(sent) == nil && NativeParser.parse(sent) == nil)
+        #expect(ConfirmReply(sent) == nil)
+    }
+
+    @Test func onlyAPauseCausedByBeingAwayEndsByItself() {
+        var locked = AwayPause()
+        locked.paused(first: true, away: true, byUse: false, wasByUse: false)
+        locked.paused(first: false, away: true, byUse: false, wasByUse: false)
+        #expect(locked.endsByItself, "the display slept, then the Mac locked")
+        locked.paused(first: false, away: false, byUse: false, wasByUse: false)
+        #expect(!locked.endsByItself, "the user paused it too")
+
+        var byHand = AwayPause()
+        byHand.paused(first: true, away: false, byUse: false, wasByUse: false)
+        byHand.paused(first: false, away: true, byUse: false, wasByUse: false)
+        #expect(!byHand.endsByItself)
+
+        var touched = AwayPause()
+        touched.paused(first: true, away: false, byUse: true, wasByUse: false)
+        touched.paused(first: false, away: true, byUse: false, wasByUse: true)
+        #expect(touched.endsByItself)
+        touched.paused(first: true, away: false, byUse: true, wasByUse: false)
+        #expect(!touched.endsByItself, "a later pause")
+    }
+
+    @Test func anOldRequestDoesNotStartWhenAnAIIsConnected() {
+        let kept = KeptRequest(text: "book it", attachments: [])
+        #expect(kept.isFresh(now: kept.at + 600))
+        #expect(!kept.isFresh(now: kept.at + 7200))
+    }
+
+    @Test func aServerThatDoesNotStartIsTriedAgain() async throws {
+        var tries = 0
+        try await ServerStart.trying(waits: [0, 0]) {
+            tries += 1
+            if tries < 3 { throw GlideError("busy") }
+        }
+        #expect(tries == 3)
+        await #expect(throws: GlideError.self) { try await ServerStart.trying(waits: [0]) { throw GlideError("busy") } }
     }
 
     @Test func anAIIsAskedForOnlyWhenNoneCanBeThere() {

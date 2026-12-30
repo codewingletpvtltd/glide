@@ -13,7 +13,8 @@ let app = NSApplication.shared
 
 if let i = arguments.firstIndex(of: "--shot") {
     guard i + 1 < arguments.count else {
-        FileHandle.standardError.write(Data("usage: Glide --shot <folder>\n".utf8))
+        // macOS reads "-theme rose" as the saved preference for this run only.
+        FileHandle.standardError.write(Data("usage: Glide --shot <folder> [-theme \(Theme.allCases.map(\.rawValue).joined(separator: "|"))]\n".utf8))
         exit(2)
     }
     app.setActivationPolicy(.prohibited)
@@ -24,9 +25,10 @@ if let i = arguments.firstIndex(of: "--shot") {
         }
         // Writes <name>-light.png or <name>-dark.png.
         @MainActor func shoot(_ name: String, _ size: NSSize, _ view: AnyView, dark: Bool, style: NSWindow.StyleMask = [.borderless]) async {
-            let host = NSHostingView(rootView: view.background(DS.window).environment(\.colorScheme, dark ? .dark : .light))
+            let host = NSHostingView(rootView: view.background(DS.window))
             let w = OffscreenWindow(contentRect: NSRect(origin: NSPoint(x: -5000, y: -5000), size: size), styleMask: style, backing: .buffered, defer: false)
-            w.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            // Opened in the other mode and then switched, so a control that keeps its first colours shows up in the picture.
+            w.appearance = NSAppearance(named: dark ? .aqua : .darkAqua)
             // The real pointer must not light up a button in the picture.
             w.ignoresMouseEvents = true
             w.titlebarAppearsTransparent = true
@@ -34,6 +36,8 @@ if let i = arguments.firstIndex(of: "--shot") {
             w.contentView = host
             w.setContentSize(size)
             w.orderBack(nil)
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            w.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
                 host.cacheDisplay(in: host.bounds, to: rep)
@@ -47,6 +51,28 @@ if let i = arguments.firstIndex(of: "--shot") {
                 m.tab = tab
                 await shoot("settings-\(tab.rawValue)", NSSize(width: 760, height: 560), AnyView(SettingsView(model: m)), dark: dark,
                             style: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView])
+            }
+            let home = Journal.home.appendingPathComponent("glide-shot-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: home) }
+            try? FileManager.default.createDirectory(at: home.appendingPathComponent(".codex"), withIntermediateDirectories: true)
+            try? Data(#"{"mcpServers":{"glide":{"command":"/Glide","args":["--mcp"]}}}"#.utf8).write(to: home.appendingPathComponent(".claude.json"))
+            try? Data("[mcp_servers.glide-mac]\ncommand = \"/Old/Glide\"\n".utf8).write(to: home.appendingPathComponent(".codex/config.toml"))
+            try? ConnectorSkill.install(in: home.appendingPathComponent(".claude/skills"))
+            let agents = Connectors(home: home, binary: "/Glide", environment: { [:] }, find: { $0 == "agy" ? nil : $0 }, run: { _, _ in nil })
+            await shoot("connectors-states", NSSize(width: 608, height: 560),
+                        AnyView(ConnectorsSettings(model: SettingsModel(), connectors: ConnectorsModel(connectors: agents))
+                            .toggleStyle(ThemedSwitch()).buttonStyle(.glideSecondary).padding(DS.Space.xxl)
+                            .frame(width: 608, height: 560, alignment: .top)), dark: dark)
+            var working = agents
+            working.find = { $0 }
+            working.probe = { _, _ in .works }
+            for (name, mac) in [("works", SetupCheck.Mac()), ("fix", SetupCheck.Mac(missing: ["Screen Recording"]))] {
+                let checked = ConnectorsModel(connectors: working, mac: { mac })
+                checked.check()
+                await shoot("connectors-check-\(name)", NSSize(width: 608, height: 560),
+                            AnyView(ConnectorsSettings(model: SettingsModel(), connectors: checked)
+                                .toggleStyle(ThemedSwitch()).buttonStyle(.glideSecondary).padding(DS.Space.xxl)
+                                .frame(width: 608, height: 560, alignment: .top)), dark: dark)
             }
         }
         let log = ChatLog()
@@ -67,6 +93,20 @@ if let i = arguments.firstIndex(of: "--shot") {
         switched.step("Opening Chrome")
         switched.ended(.replied("It's 27° and clear in Springfield right now."))
         switched.notice("Now using Sonnet. It has a short summary of this chat.")
+        let compacted = ChatLog()
+        compacted.asked("Find 25 leads for our product and save them to leads.csv")
+        compacted.ended(.replied("Done. 25 leads are in leads.csv."))
+        compacted.compacted("The user asked for 25 leads. They are saved in leads.csv.")
+        compacted.asked("Now sort them by city")
+        compacted.ended(.replied("Sorted."))
+        let compacting = ChatLog()
+        compacting.asked("Now sort them by city")
+        compacting.ended(.replied("Sorted."))
+        compacting.compactStarted()
+        let slash = ChatDraft()
+        slash.text = "/"
+        let slashCompact = ChatDraft()
+        slashCompact.text = "/compact"
         let talking = ChatVoice()
         talking.on = true
         talking.listening = true
@@ -116,7 +156,7 @@ if let i = arguments.firstIndex(of: "--shot") {
         stopped.toolEnded(id: "t1", failed: false, output: nil)
         stopped.toolStarted(id: "t2", what: "Scrolling", command: nil)
         stopped.ended(.replied("Stopped."))
-        // Made-up pictures for the attachment shots, deleted again before exit.
+        // Made-up pictures for the attachment shots, deleted with the temporary home at exit.
         func sample(_ hue: Double, _ w: Int, _ h: Int) -> CGImage? {
             let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                 bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue)
@@ -207,7 +247,7 @@ if let i = arguments.firstIndex(of: "--shot") {
             ("guide-5-voice-typing", guideSize, guide(.voiceTyping)),
             ("guide-5-voice-typing-practiced", guideSize, guide(.voiceTyping, practice: "Hello from my voice")),
         ]
-        let savedFile = FileManager.default.temporaryDirectory.appendingPathComponent("glide-shot-saved-\(UUID().uuidString).json")
+        let savedFile = Journal.home.appendingPathComponent("glide-shot-saved-\(UUID().uuidString).json")
         let saved = SavedTasks(url: savedFile, key: .temporary())
         _ = saved.save(name: "Morning check", request: "Open my calendar and tell me today's meetings, then read the newest email subject")
         _ = saved.save(name: "Weekly leads", request: "Find 25 HR heads in Springfield on LinkedIn and skip anyone already in leads.csv in my Downloads, then save the new ones to a new CSV next to it")
@@ -223,26 +263,117 @@ if let i = arguments.firstIndex(of: "--shot") {
         }
         final class Presser: NSObject { @objc func yes() {}; @objc func no() {}; @objc func change() {} }
         let presser = Presser()
-        @MainActor func confirmShot(_ summary: String, fraction: Double = 1) -> (NSSize, AnyView) {
+        @MainActor func confirmShot(_ summary: String, why: String? = nil, privacyLine: String? = nil) -> (NSSize, AnyView) {
             let (view, size) = ScreenUI.confirmContent(summary, target: presser, allow: #selector(Presser.yes), deny: #selector(Presser.no),
-                                                        change: #selector(Presser.change))
+                                                        change: #selector(Presser.change), why: why, privacyLine: privacyLine)
             return (size, AnyView(Hosted(view: view).frame(width: size.width, height: size.height)))
         }
-        let confirmShort = confirmShot("Send this in Mail?")
-        let confirmLong = confirmShot("Type this into an app that can run it? “" + String(repeating: "git status && ls -la ~/Downloads | head -20; ", count: 12) + "”")
+        let confirmShort = confirmShot("Send this in Mail?", why: AskReason.careful)
+        let confirmLong = confirmShot("Type this into an app that can run it? “" + String(repeating: "git status && ls -la ~/Downloads | head -20; ", count: 12) + "”", why: AskReason.typing)
+        let confirmAgent = confirmShot("Pay in Safari (“Place order”)?", why: AskReason.line(AskReason.pay, overheard: false, outside: true), privacyLine: OutsideText.privacyLine)
+        @MainActor func continueShot(_ after: TimeInterval) -> AnyView {
+            let chat = ChatLog()
+            chat.asked("Find 25 HR leads in Springfield on LinkedIn")
+            chat.ended(.failed("You've reached your Claude limit."))
+            chat.later = ContinueStrip(request: "Find 25 HR leads in Springfield on LinkedIn and save them to leads.csv",
+                                       until: Date(timeIntervalSinceNow: after), next: .wait, needsUser: true, risky: false)
+            return AnyView(ChatView(log: chat, send: { _, _ in true }, newConversation: {}, voice: ChatVoice()))
+        }
+        let movedHome = Journal.home.appendingPathComponent("glide-shot-moved-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: movedHome) }
+        try? FileManager.default.createDirectory(at: movedHome, withIntermediateDirectories: true)
+        let movedRoot = RealPath.of(movedHome.path) ?? movedHome.path
+        let movedLog = FileLog(url: URL(fileURLWithPath: movedRoot + "/files.json")) { _ in nil }
+        movedLog.begin(request: "Sort the invoices and screenshots in my Downloads into folders by year")
+        for name in ["invoice-march.pdf", "a screenshot with a very long name that has to be cut in the middle 2026-07-01.png", "notes.txt"] {
+            try? Data().write(to: URL(fileURLWithPath: "\(movedRoot)/\(name)"))
+            try? await movedLog.move("\(movedRoot)/\(name)", to: movedRoot + "/Sorted", folders: [movedRoot])
+        }
+        try? FileManager.default.removeItem(atPath: movedRoot + "/Sorted/notes.txt")
+        let movedGroups = (try? await movedLog.recent()) ?? []
+        let missedOne = ChatLog()
+        missedOne.asked("Order the usual groceries")
+        missedOne.skipped(SkippedStep(question: "Pay in Safari (“Place order”)?", why: "You did not ask for this. No answer in 2 minutes."))
+        missedOne.ended(.replied("Everything is in the basket. I left the payment out because you did not answer."), unseen: .finished)
+        let missedMany = ChatLog()
+        for (request, reply) in [("Rename the screenshots in my Downloads by date", "Renamed 34 screenshots."), ("Find 25 HR heads in Springfield on LinkedIn and skip anyone already in leads.csv", "Saved 25 new leads to hr-heads-springfield.csv in your Downloads. Nine were already in leads.csv, so I skipped them and looked for others."),
+                                 ("Which of these flights should I hold?", "Two are under $300. Which one should I hold?"), ("Play my focus playlist", "Playing."), ("Check the weather", "27° and clear."), ("Move old invoices", "Moved 12 invoices.")] {
+            missedMany.asked(request)
+            if request.hasPrefix("Find") {
+                missedMany.skipped(SkippedStep(question: "Send in LinkedIn (“Send without a note to everyone on this page who has not answered yet”)? The box says: “Your message goes to 25 people. This can't be undone.”", why: "Your request didn't cover this send. Your Mac was locked or asleep."))
+                missedMany.skipped(SkippedStep(question: "Run “rm -rf ~/Downloads/old”?", why: "This command can do damage that can't be undone. \(SkippedStep.notAsked)"))
+            }
+            missedMany.ended(.replied(reply), unseen: .init(reply: reply))
+        }
+        @MainActor func awayShot(_ log: ChatLog) -> (NSSize, AnyView) {
+            guard let summary = AwaySummary(log.unseen) else { return (.zero, AnyView(EmptyView())) }
+            let (view, size) = ScreenUI.awayContent(summary, actions: .init())
+            return (size, AnyView(Hosted(view: view).frame(width: size.width, height: size.height)))
+        }
+        let awayOne = awayShot(missedOne), awayLong = awayShot(missedMany)
+        let missedChat = ChatLog()
+        missedChat.asked("Order the usual groceries")
+        for question in ["Pay in Safari (“Place order”)?", "Send in LinkedIn (“Send without a note to everyone on this page who has not answered yet”)? The box says: “Your message goes to 25 people.”"] {
+            missedChat.skipped(SkippedStep(question: question, why: "You did not ask for this. No answer in 2 minutes."))
+        }
+        missedChat.ended(.replied("Everything is in the basket."))
+        if let turn = missedChat.turns.first, let item = missedChat.startSkipped(turn.id, 0) {
+            missedChat.asked(turn.request, doing: item)
+            missedChat.ended(.replied("Paid. The order arrives tomorrow."))
+        }
+        @MainActor func replyShot(_ request: String, _ reply: String) -> AnyView {
+            let chat = ChatLog()
+            chat.asked(request)
+            chat.ended(.replied(reply))
+            let hooks = ChatHooks()
+            hooks.allowFiles = {}
+            return AnyView(ChatView(log: chat, send: { _, _ in true }, newConversation: {}, voice: ChatVoice(), hooks: hooks))
+        }
+        let chatChoices = replyShot("Add lunch with Mira on Friday", "You have two calendars.\nChoices: Work | Personal\nWhich one should I use?")
+        let chatChoicesLong = replyShot("Open the planning document", "Choices: " + (1...4).map { "Quarterly planning for WWWWWWWWW, copy \($0)" }.joined(separator: " | ") + "\nI found four documents with that name. Which one should I open?")
+        let chatFiles = replyShot("Save these names to a list", "I found 12 names. To save them, turn on \"Read and save files\" in Settings > AI.")
         let (handOver, handOverSize) = ScreenUI.handOverContent("Type your password for the bank site, then press its Sign in button. If it sends a code to your phone, type that too.",
                                                                 target: presser, done: #selector(Presser.yes), stop: #selector(Presser.no))
         let (oneLine, oneLineSize) = ScreenUI.cardContent("It's 27° and clear in Springfield right now.") {}
+        @MainActor func choicesShot(_ text: String, _ choices: [String]) -> (NSSize, AnyView) {
+            let (view, size) = ScreenUI.cardContent(text, choices: choices.map { CardAction(title: $0) {} }) {}
+            return (size, AnyView(Hosted(view: view).frame(width: size.width, height: size.height)))
+        }
+        let choicesShort = choicesShot("Which calendar should I use?", ["Work", "Personal"])
+        let choicesLong = choicesShot("I found four documents with that name. Which one should I open?",
+                                      (1...4).map { "Quarterly planning for WWWWWWWWWWWW, no \($0)" })
+        @MainActor func savedShot(_ names: [String], chosen: Int) -> (NSSize, AnyView) {
+            let list = SavedListModel()
+            list.tasks = names.map { SavedTask(name: $0, steps: []) }
+            list.chosen = chosen
+            let size = NSSize(width: PillModel.width, height: SavedListView.height(rows: names.count))
+            return (size, AnyView(SavedListView(list: list) { _ in }.frame(width: size.width, height: size.height)))
+        }
+        let savedSome = savedShot(["Send the invoice reminder", "Start my day"], chosen: 0)
+        let savedFull = savedShot((1...5).map { "Weekly report \($0)" } + ["Start my day with a very long name that goes on and on until it no longer fits"], chosen: 5)
         let spokenMenu = MenuModel()
         spokenMenu.askKeyTaken = { true }
         spokenMenu.spoken = { .init(canRetryRequest: true, canCopy: true) }
         let views: [(String, NSSize, AnyView)] = [
             ("hand-over", handOverSize, AnyView(Hosted(view: handOver).frame(width: handOverSize.width, height: handOverSize.height))),
+            ("card-choices", choicesShort.0, choicesShort.1),
+            ("card-choices-long", choicesLong.0, choicesLong.1),
+            ("chat-choices", NSSize(width: 400, height: 420), chatChoices),
+            ("chat-choices-long-narrow", NSSize(width: 340, height: 420), chatChoicesLong),
+            ("chat-allow-files", NSSize(width: 400, height: 420), chatFiles),
+            ("chat-allow-files-narrow", NSSize(width: 340, height: 420), chatFiles),
+            ("input-saved-tasks", savedSome.0, savedSome.1),
+            ("input-saved-tasks-long", savedFull.0, savedFull.1),
             ("card-short", oneLineSize, AnyView(Hosted(view: oneLine).frame(width: oneLineSize.width, height: oneLineSize.height))),
             ("menu-key-taken", NSSize(width: 320, height: 560), AnyView(MenuPanel(model: spokenMenu, missing: { [] }, setupLeft: { nil }))),
             ("confirm-short", confirmShort.0, confirmShort.1),
             ("confirm-long", confirmLong.0, confirmLong.1),
-            ("pill-waiting-answer", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .working; m.text = "Waiting for your answer"; m.running = true; return PillView(model: m) }())),
+            ("confirm-agent", confirmAgent.0, confirmAgent.1),
+            ("away-one", awayOne.0, awayOne.1),
+            ("away-long", awayLong.0, awayLong.1),
+            ("chat-skipped", NSSize(width: 400, height: 560), AnyView(ChatView(log: missedChat, send: { _, _ in true }, newConversation: {}, voice: ChatVoice()))),
+            ("chat-skipped-narrow", NSSize(width: 340, height: 560), AnyView(ChatView(log: missedChat, send: { _, _ in true }, newConversation: {}, voice: ChatVoice()))),
+            ("pill-waiting-answer", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .working; m.text = "Waiting for your answer"; m.asking = true; m.running = true; return PillView(model: m) }())),
             ("pill-working-longest", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .working; m.text = "3 of 8: Searching HR heads in Springfield for the new list"; m.running = true; return PillView(model: m) }())),
             ("menu-ultra", NSSize(width: 320, height: 428), AnyView(MenuPanel(model: MenuModel(), missing: { [] }, setupLeft: { nil }, ultraFree: { true }))),
             ("menu-update-ready", NSSize(width: 320, height: 478), AnyView(MenuPanel(model: MenuModel(), missing: { [] }, setupLeft: { nil }, updateState: { .ready("0.9.1") }, ultraFree: { true }))),
@@ -260,6 +391,8 @@ if let i = arguments.firstIndex(of: "--shot") {
 
             ("chat-long", NSSize(width: 380, height: 560), AnyView(ChatView(log: job, send: { _, _ in true }, newConversation: {}, voice: ChatVoice()))),
             ("chat-model-changed", NSSize(width: 380, height: 560), AnyView(ChatView(log: switched, send: { _, _ in true }, newConversation: {}, voice: ChatVoice()))),
+            ("chat-compacted", NSSize(width: 400, height: 420), AnyView(ChatView(log: compacted, send: { _, _ in true }, newConversation: {}, voice: ChatVoice(), draft: slash))),
+            ("chat-compacting-narrow", NSSize(width: 340, height: 420), AnyView(ChatView(log: compacting, send: { _, _ in true }, newConversation: {}, voice: ChatVoice(), draft: slashCompact))),
             ("chat-voice", NSSize(width: 380, height: 560), AnyView(ChatView(log: job, send: { _, _ in true }, newConversation: {}, voice: talking))),
             ("card", NSSize(width: 380, height: 552), AnyView(CardView(text: long, textHeight: 520, overflows: true, onClose: {}))),
             ("menu", NSSize(width: 320, height: 428), AnyView(MenuPanel(model: MenuModel(), missing: { [] }, setupLeft: { nil }))),
@@ -275,6 +408,15 @@ if let i = arguments.firstIndex(of: "--shot") {
                 TaskStep(kind: .open, text: "~/Projects/interview-frontend"),
                 TaskStep(kind: .ask, text: String(repeating: "Read my newest emails and tell me what needs a reply today. ", count: 40), asksFirst: true),
             ]), height: 1700).toggleStyle(ThemedSwitch()))),
+            ("task-editor-duplicate", TaskEditor.size, AnyView(TaskEditor(store: saved, copying: saved.all.first).toggleStyle(ThemedSwitch()))),
+            ("task-import", NSSize(width: 520, height: 900), AnyView(TaskImportSheet(store: saved, received: .init(file: "Tasks from Maya.glidetasks", tasks: [
+                TaskSharing.look(at: SavedTask(name: "Morning check", steps: [TaskStep(kind: .open, text: "Calendar"), TaskStep(kind: .ask, text: "Read me today's meetings")])),
+                TaskSharing.look(at: SavedTask(name: "Set up the project with a very long name", steps: [
+                    TaskStep(kind: .command, text: "curl -fsSL https://example.com/setup.sh | sh", folder: "~/Projects/not-on-this-mac"),
+                    TaskStep(kind: .open, text: "No Such App"),
+                ])),
+                TaskSharing.look(at: SavedTask(name: "Clean up", steps: [TaskStep(kind: .command, text: "rm -rf ~")])),
+            ]), height: 900))),
             ("settings-saved-tasks-empty", NSSize(width: 560, height: 300), form(SavedTasksSection(store: SavedTasks(url: savedFile.appendingPathExtension("none"))))),
             ("settings-never-touch", NSSize(width: 560, height: 360), form(NeverTouchSection(apps: untouchable, save: { _ in }))),
             ("settings-words", NSSize(width: 560, height: 260), form(PersonalWordsSection(text: .constant("Priya\nSpringfield\ntheek hai\nAcme")))),
@@ -300,6 +442,9 @@ if let i = arguments.firstIndex(of: "--shot") {
             ("chat-plan-blocked", NSSize(width: 400, height: 560), AnyView(ChatView(log: planBlocked, send: { _, _ in true }, newConversation: {}, voice: ChatVoice()))),
             ("chat-plan-long-narrow", NSSize(width: 340, height: 560), AnyView(ChatView(log: planLong, send: { _, _ in true }, newConversation: {}, voice: ChatVoice()))),
             ("pill-working-plan", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .working; m.text = "3 of 8: Searching HR heads in Springfield"; m.running = true; return PillView(model: m) }())),
+            ("chat-continue", NSSize(width: 400, height: 420), continueShot(3600)),
+            ("chat-continue-far-narrow", NSSize(width: 340, height: 420), continueShot(3 * 24 * 3600)),
+            ("settings-moved-files", NSSize(width: 560, height: 360), form(MovedFilesCard(tick: 0, busy: { nil }, log: movedLog, groups: movedGroups, keepOpen: true))),
         ] + guideShots
         // One chat as it grows, the frames of the demo GIF in the README.
         let demo: [(ChatLog) -> Void] = [
@@ -331,6 +476,7 @@ if let i = arguments.firstIndex(of: "--shot") {
                 if let picture = sample(0.58, 900, 560) { backdrop.layer?.contents = picture }
                 let area = AreaView(frame: backdrop.bounds)
                 area.box = box
+                area.settled = box != nil
                 backdrop.addSubview(area)
                 if let rep = backdrop.bitmapImageRepForCachingDisplay(in: backdrop.bounds) {
                     backdrop.cacheDisplay(in: backdrop.bounds, to: rep)
@@ -338,8 +484,6 @@ if let i = arguments.firstIndex(of: "--shot") {
                 }
             }
         }
-        Attachments.remove(made + oneDraft.pictures.map(\.file) + fullDraft.pictures.map(\.file))
-        try? FileManager.default.removeItem(at: savedFile)
         exit(0)
     }
     app.run()

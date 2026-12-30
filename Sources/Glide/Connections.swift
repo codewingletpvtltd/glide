@@ -281,6 +281,10 @@ final class ConnectionMemory: @unchecked Sendable {
     func models(_ connection: Connection) -> [KeyCheck.Model] { Self.decode(defaults, "models.\(connection.rawValue)") ?? [] }
     func save(models: [KeyCheck.Model], for connection: Connection) { encode(models, "models.\(connection.rawValue)") }
 
+    /// A model name kept with "Save anyway" although the server does not list it.
+    func vouched(_ connection: Connection) -> String? { defaults.object(forKey: "vouchedModel.\(connection.rawValue)") as? String }
+    func vouch(for model: String, on connection: Connection) { defaults.set(model, forKey: "vouchedModel.\(connection.rawValue)") }
+
     /// Changes whenever a session started before would be on another account, key or model. Holds no key.
     var stamp: String {
         let bedrock = bedrock
@@ -323,6 +327,8 @@ final class Connections: ObservableObject {
 
     /// The connection in use. Nil on Automatic before anything was found.
     @Published private(set) var chosen: Connection?
+    /// Claude Code does the work, which has tools of its own besides Glide's. Codex and Antigravity get only Glide's.
+    var usesClaudeCode: Bool { [.claude, .custom].contains(chosen?.provider ?? .claude) }
     /// The user leaves the choice to Glide.
     @Published private(set) var isAutomatic = true
     /// The last check of each connection, with its path, version, reason (`message`) and time (`checkedAt`).
@@ -399,6 +405,15 @@ final class Connections: ObservableObject {
         await check([.claudeCode, .codex, .antigravity])
         // Only now is it known whether claude runs on the user's own shell setup, or could.
         if chosen == .terminalSetup || memory.claudeNow == .terminalSetup || memory.hasTerminalSetup { await checkOne(.terminalSetup) }
+    }
+
+    /// For opening Settings > AI: looks for the programs that did not work last time or were not checked today.
+    func checkIfDue(now: Date = Date()) async {
+        let due = [Connection.claudeCode, .codex, .antigravity].filter { program in
+            guard let found = results[program], found.ready, let checked = found.checkedAt else { return true }
+            return now.timeIntervalSince(checked) > 86_400
+        }
+        if !due.isEmpty { await check(due) }
     }
 
     /// "Check again". On Bedrock with an AWS profile this sends a short message, which may cost a little.
@@ -512,7 +527,10 @@ final class Connections: ObservableObject {
             memory.keyChanged()
             keep(memory)
             // The user vouches for a name the server does not list.
-            if forced, case .noModel = outcome { return (outcome, outside.check(connection, .works([]), cancel)) }
+            if forced, case .noModel(let name) = outcome {
+                memory.vouch(for: name, on: connection)
+                return (outcome, outside.check(connection, .works([]), cancel))
+            }
             return (outcome, outside.check(connection, outcome, cancel))
         }
         guard let result else { return nil }

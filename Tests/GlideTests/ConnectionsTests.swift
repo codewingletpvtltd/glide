@@ -37,6 +37,17 @@ struct ConnectionMemoryTests {
         #expect(Connections.chosen(in: memory) == .codex)
     }
 
+    @Test func theMenuSaysWhenTheAIIsNotReady() {
+        let memory = ConnectionMemory(SharedDefaults())
+        #expect(!MenuPanel.aiReady(in: memory))
+        memory.use(.codex)
+        #expect(MenuPanel.aiReady(in: memory), "not checked yet")
+        memory.save(Detection(provider: .codex, path: "/bin/codex", problem: .signedOut), for: .codex)
+        #expect(!MenuPanel.aiReady(in: memory))
+        memory.save(Detection(provider: .codex, path: "/bin/codex", problem: .noQuota), for: .codex)
+        #expect(MenuPanel.aiReady(in: memory), "a limit resets by itself")
+    }
+
     @Test func automaticFollowsTheLastChecksWithoutRunningAnything() {
         let memory = ConnectionMemory(SharedDefaults())
         #expect(Connections.chosen(in: memory) == nil)
@@ -102,6 +113,16 @@ struct ConnectionEnvironmentTests {
         #expect(Providers.hasOwnSetup(["ANTHROPIC_BASE_URL": "https://gateway.example"]))
         #expect(Providers.hasOwnSetup([:], arguments: ["--settings", "{}"]))
         #expect(!Providers.hasOwnSetup(["CLAUDE_CODE_USE_BEDROCK": "0", "ANTHROPIC_API_KEY": "", "CLAUDE_CODE_USE_POWERSHELL_TOOL": "1", "AWS_PROFILE": "x"]))
+    }
+
+    @Test func onlyTheModelKeptAnywayCountsAsThere() {
+        let memory = ConnectionMemory(SharedDefaults())
+        #expect(Providers.accepting(memory.vouched(.custom), in: .noModel("mine")) == .noModel("mine"))
+        memory.vouch(for: "mine", on: .custom)
+        #expect(Providers.accepting(memory.vouched(.custom), in: .noModel("mine")) == .works([]))
+        #expect(Providers.accepting(memory.vouched(.custom), in: .noModel("other")) == .noModel("other"))
+        #expect(Providers.accepting(memory.vouched(.custom), in: .rejected) == .rejected)
+        #expect(memory.vouched(.bedrock) == nil)
     }
 
     @Test func awsProfilesAreReadWithoutTheirKeys() {
@@ -172,6 +193,20 @@ struct ConnectionsTests {
         #expect(box.checks == 3)
         #expect(model.state(.claudeCode) == .connected)
         #expect(model.busy.isEmpty)
+    }
+
+    @Test func openingTheAIPageChecksOnlyWhatIsNotKnownToWorkToday() async {
+        let box = Box(), model = connections(ConnectionMemory(SharedDefaults()), box)
+        await model.checkIfDue()
+        #expect(box.checks == 3)
+        await model.checkIfDue()
+        #expect(box.checks == 3)
+        await model.checkIfDue(now: Date() + 2 * 86_400)
+        #expect(box.checks == 6)
+        box.ready = false
+        await model.check(.codex)
+        await model.checkIfDue()
+        #expect(box.checks == 8, "one that did not work may have been installed since")
     }
 
     @Test func aKeyThatWorksIsKeptAndUsed() async {
@@ -318,6 +353,7 @@ struct RememberedFailureTests {
         #expect(state(FriendlyError.known("401", for: .bedrock) ?? "") == .keyRejected)
         #expect(state(FriendlyError.known("401", for: .bedrock) ?? "", profile: true) == .signInNeeded)
         #expect(state(FriendlyError.signedOut) == .signInNeeded)
+        #expect(state(FriendlyError.known("401", for: .antigravity) ?? "") == .signInNeeded)
         #expect(state(FriendlyError.update) == .updateNeeded)
         #expect(state(FriendlyError.offline) == nil)
     }

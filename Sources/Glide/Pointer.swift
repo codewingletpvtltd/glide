@@ -93,6 +93,7 @@ final class GlidePointer {
         label.contentsScale = window?.screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
         label.string = NSAttributedString(string: short, attributes: [.font: font, .foregroundColor: NSColor.white])
         placeChip(width: width, windowAt: window?.frame.origin ?? .zero)
+        chip.isHidden = false
         label.frame = CGRect(x: 10, y: 4, width: width - 20, height: 15)
         CATransaction.commit()
     }
@@ -126,6 +127,11 @@ final class GlidePointer {
             visible = true
             generation += 1
             w.setFrameOrigin(origin)
+            // What it said last time is over; `say` shows the chip again.
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            chip.isHidden = true
+            CATransaction.commit()
             // The theme may have changed since the last show.
             Self.recolor(arrow: arrow, chip: chip)
             w.alphaValue = 0
@@ -179,7 +185,8 @@ final class GlidePointer {
         let outline = CAShapeLayer()
         outline.path = path
         outline.fillColor = nil
-        outline.strokeColor = NSColor.white.cgColor
+        // The tip is the lightest part of every theme, so on a white page a white outline would hide where it points.
+        outline.strokeColor = NSColor(white: 0.15, alpha: 1).cgColor
         outline.lineWidth = 1.4
         outline.lineJoin = .round
         arrow.addSublayer(fill)
@@ -201,8 +208,6 @@ final class GlidePointer {
     /// Theme colours for the arrow and the chip.
     static func recolor(arrow: CALayer, chip: CALayer) {
         (arrow.sublayers?.first as? CAGradientLayer)?.colors = [light.cgColor, deep.cgColor]
-        // Graphite's tip is almost white, so on a white page a white outline would hide where it points.
-        (arrow.sublayers?.last as? CAShapeLayer)?.strokeColor = (Theme.current.accent == nil ? NSColor(white: 0.15, alpha: 1) : .white).cgColor
         arrow.shadowColor = deep.cgColor
         chip.backgroundColor = (deep.blended(withFraction: 0.3, of: .black) ?? deep).withAlphaComponent(0.94).cgColor
     }
@@ -223,10 +228,13 @@ final class ClickWatch {
     private var target = CGRect.null
     private let apps: NotificationCenter
     private let system: NotificationCenter
+    private let screens: NotificationCenter
 
-    init(apps: NotificationCenter = NSWorkspace.shared.notificationCenter, system: NotificationCenter = DistributedNotificationCenter.default()) {
+    init(apps: NotificationCenter = NSWorkspace.shared.notificationCenter, system: NotificationCenter = DistributedNotificationCenter.default(),
+         screens: NotificationCenter = .default) {
         self.apps = apps
         self.system = system
+        self.screens = screens
     }
 
     var isWatching: Bool { done != nil || monitor != nil || timer != nil || !observers.isEmpty }
@@ -253,6 +261,8 @@ final class ClickWatch {
         observe(apps, NSWorkspace.didActivateApplicationNotification, after: 0.3)
         observe(apps, NSWorkspace.sessionDidResignActiveNotification, after: 0)
         observe(system, Notification.Name("com.apple.screenIsLocked"), after: 0)
+        // The marked spot is somewhere else once the displays change.
+        observe(screens, NSApplication.didChangeScreenParametersNotification, after: 0)
         timer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.finish(.timedOut) }
         }

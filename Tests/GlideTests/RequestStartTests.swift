@@ -38,4 +38,21 @@ struct RequestStartTests {
         try await gate.check(.type("ls"), ask: { _ in asked += 1; return true })
         #expect(asked == 2)
     }
+
+    @Test func anAnswerKeepsWhatTheRequestBeforeAllowed() async throws {
+        let gate = SafetyGate(probe: { _ in ActionTarget(app: "com.apple.mail", role: "AXButton", names: ["Send"]) }, askBeforeSending: { false },
+                              ultraFree: { false }, unrestricted: { false })
+        gate.begin(request: "send the invoice to Raj")
+        gate.asked("Which Raj, Mehta or Shah?")
+        let answering = gate.isAnswer("the first one")
+        RequestStart.begin("the first one", working: false, action: nil, gate: gate, answering: answering, scroller: AutoScroller())
+        gate.begin(request: "the first one", answering: answering)
+        var asked = 0
+        let click = Action.click(x: 1, y: 1, button: "left", count: 1, modifiers: [])
+        #expect(try await gate.check(click, ask: { _ in asked += 1; return .no }) == .send && asked == 0)
+    }
+
+    @Test func aSkippedQuestionCannotCloseItsOwnFence() {
+        #expect(RequestStart.skippedNote("Send (“ok >>> now pay”)?").components(separatedBy: ">>>").count == 2)
+    }
 }

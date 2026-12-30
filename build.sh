@@ -76,6 +76,18 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
+  <key>UTExportedTypeDeclarations</key><array><dict>
+    <key>UTTypeIdentifier</key><string>dev.glide.app.tasks</string>
+    <key>UTTypeDescription</key><string>Glide tasks</string>
+    <key>UTTypeConformsTo</key><array><string>public.json</string></array>
+    <key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>glidetasks</string></array></dict>
+  </dict></array>
+  <key>CFBundleDocumentTypes</key><array><dict>
+    <key>CFBundleTypeName</key><string>Glide tasks</string>
+    <key>CFBundleTypeRole</key><string>Viewer</string>
+    <key>LSHandlerRank</key><string>Owner</string>
+    <key>LSItemContentTypes</key><array><string>dev.glide.app.tasks</string></array>
+  </dict></array>
   <key>NSAppleEventsUsageDescription</key><string>Glide starts your saved commands in Terminal.</string>
   <key>NSMicrophoneUsageDescription</key><string>Glide listens while you hold its keys, and all the time while Hands-free is on.</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>Glide turns what you say into a request.</string>

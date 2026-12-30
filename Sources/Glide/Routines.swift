@@ -119,11 +119,35 @@ final class Routines {
     func steps(for request: String) -> [Step]? {
         guard let key = Self.key(for: request) else { return nil }
         return lock.withLock {
-            // The file can be written by other programs, and the steps run without the safety gate.
+            // The file can be written by other programs.
             guard let entry = load()?[key], entry.seen >= 2, entry.steps.count <= 4, entry.steps.allSatisfy({ Step($0.action) == $0 }),
                   Self.named(entry.steps, in: key) else { return nil }
             return entry.steps
         }
+    }
+
+    /// Each step passes the gate like one of the model's. False when the user answered a question with anything but yes.
+    static func replay(_ steps: [Step], on desktop: Desktop, gate: SafetyGate, ask: (String) async -> ConfirmAnswer) async throws -> Bool {
+        for step in steps {
+            let action = step.action
+            var isDeclined = false
+            do {
+                try await gate.acting {
+                    if action.usesKeyboard { try await desktop.takeKeyboardFromGlide() }
+                    try await gate.check(action) { question in
+                        let answer = await ask(question)
+                        isDeclined = answer != .yes
+                        return answer
+                    }
+                    try await ActionOption.$programApproved.withValue(WebAddress.runsProgram(action)) { try await desktop.perform(action) }
+                }
+            } catch {
+                if isDeclined { return false }
+                throw error
+            }
+            await desktop.settle()
+        }
+        return true
     }
 
     /// True when the request names everything the steps open, by app name or site, so "open it" in any

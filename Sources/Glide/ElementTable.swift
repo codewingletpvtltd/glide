@@ -29,9 +29,13 @@ struct ElementTable: Equatable, Sendable {
     var focus: Int?
     /// The text the user has selected. Never read from a password field.
     var selection: String?
+    /// A web page is in the window. Pages are slower to show things than apps.
+    var isWebPage = false
 }
 
 extension UIElement {
+    static let gone = "it is gone"
+    static let moved = "it moved"
     static let passiveRoles: Set<String> = ["text", "image", "heading"]
     /// Pixels an element may shift from rounding or a scroll of a point before it counts as moved.
     static let frameTolerance: CGFloat = 2
@@ -39,10 +43,11 @@ extension UIElement {
     var isActionable: Bool { !Self.passiveRoles.contains(role) }
     var center: CGPoint { CGPoint(x: rect.midX, y: rect.midY) }
 
+    var shownName: String { ElementTable.clean(name, limit: 60) }
+
     /// `#12 button "Search" = "cats" @512,140`, with `off` when disabled and the layer it sits in.
     var line: String {
         var s = "#\(id) \(role)"
-        let shownName = ElementTable.clean(name, limit: 60)
         if !shownName.isEmpty { s += " \"\(shownName)\"" }
         if let value {
             let shownValue = ElementTable.clean(value, limit: 40)
@@ -57,11 +62,12 @@ extension UIElement {
     /// nil while `now` is still the element that was listed; otherwise why not.
     /// The value is left out on purpose: typing into a field does not make it stale.
     func staleReason(now: UIElement?) -> String? {
-        guard let now else { return "it is gone" }
+        guard let now else { return Self.gone }
         if now.role != role { return "it is now a \(now.role)" }
         if now.name != name { return "its label changed" }
-        if now.enabled != enabled { return now.enabled ? "it became enabled" : "it became disabled" }
-        if !rect.isClose(to: now.rect) { return "it moved" }
+        // A Send that woke up once there was text is the one that was meant.
+        if enabled, !now.enabled { return "it became disabled" }
+        if !rect.isClose(to: now.rect) { return Self.moved }
         return nil
     }
 }
@@ -76,6 +82,7 @@ private extension CGRect {
 
 extension ElementTable {
     static let cap = 60
+    private static let textRoles: Set<String> = ["text field", "text area", "search field", "combo box", "password field"]
     /// Fewer named controls than this and the screenshot has to carry the step.
     static let thinBelow = 8
     /// Share of elements that changed above which the whole table is worth sending again.
@@ -121,7 +128,15 @@ extension ElementTable {
     /// The part the model is shown. Names and expectations are looked up in the whole table.
     var listed: ElementTable {
         guard elements.count > Self.cap else { return self }
-        let shown = Array(elements.prefix(Self.cap))
+        // What takes text sits at the bottom of a busy chat window, and is often what the task is about.
+        let fields = elements.filter { $0.id != focus && Self.textRoles.contains($0.role) }.prefix(Self.cap / 4)
+        let kept = Set(fields.map(\.id) + [focus].compactMap { $0 }).intersection(elements.map(\.id))
+        var room = Self.cap - kept.count
+        let shown = elements.filter { e in
+            if kept.contains(e.id) { return true }
+            room -= 1
+            return room >= 0
+        }
         return ElementTable(app: app, elements: shown, truncated: true, focus: shown.contains { $0.id == focus } ? focus : nil, selection: selection)
     }
 
@@ -147,14 +162,15 @@ extension ElementTable {
 
     func element(id: Int) -> UIElement? { elements.first { $0.id == id } }
 
-    /// Exact name first, then a case-insensitive part of it. More than one result means the
-    /// words were ambiguous; the caller asks or shows them all.
+    /// Exact name first, then a case-insensitive part of it, then the name as `line` shows it: cleaned and cut.
+    /// More than one result means the words were ambiguous; the caller asks or shows them all.
     func find(role: String? = nil, name: String? = nil) -> [UIElement] {
         let byRole = elements.filter { e in role.map { e.role.caseInsensitiveCompare($0) == .orderedSame } ?? true }
         guard let name, !name.isEmpty else { return byRole }
         let exact = byRole.filter { $0.name == name }
         if !exact.isEmpty { return exact }
-        return byRole.filter { $0.name.localizedCaseInsensitiveContains(name) }
+        let part = byRole.filter { $0.name.localizedCaseInsensitiveContains(name) }
+        return part.isEmpty ? byRole.filter { $0.shownName == name } : part
     }
 
     /// `new` with ids carried over from this table for elements that are still there (same role and

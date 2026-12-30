@@ -14,6 +14,8 @@ final class ElementReader: @unchecked Sendable {
     static let maxNodes = 4000
     static let budget: TimeInterval = 0.15
     static let messagingTimeout: Float = 0.25
+    /// For finding open menus and dialogs, before the walk's own `budget`. Reached only by an app slow to answer.
+    static let overlayBudget: TimeInterval = 1
 
     private let lock = NSLock()
     private var last: ElementTable?
@@ -34,7 +36,7 @@ final class ElementReader: @unchecked Sendable {
         let woke = enableAccessibility(pid: pid)
         let name = NSRunningApplication(processIdentifier: pid)?.localizedName ?? "app"
         guard var walk = Walk(pid: pid, bounds: bounds, scale: scale) else {
-            return ElementDiff(table: ElementTable(app: name, elements: []), added: [], removed: [], changed: [], before: 0)
+            return ElementDiff(table: ElementTable(app: name, elements: [], truncated: true), added: [], removed: [], changed: [], before: 0)
         }
         walk.run()
         if woke, !Thread.isMainThread {
@@ -49,8 +51,12 @@ final class ElementReader: @unchecked Sendable {
                 reads.append((walk.found.count, walk.sawWebArea))
             }
         }
+        // An app that answered nothing at all: the ids given out before stay as they are.
+        if walk.found.isEmpty, walk.truncated, lock.withLock({ self.pid == pid && self.bounds == bounds && self.scale == scale }) {
+            return ElementDiff(table: ElementTable(app: name, elements: [], truncated: true), added: [], removed: [], changed: [], before: 0)
+        }
         let ordered = ElementTable.ordered(walk.found.map(\.element), cap: .max).elements
-        let fresh = ElementTable(app: name, elements: ordered, truncated: walk.truncated)
+        let fresh = ElementTable(app: name, elements: ordered, truncated: walk.truncated, isWebPage: walk.sawWebArea)
         let selection = walk.focused.flatMap { Node($0).selectedText }
 
         return lock.withLock {
@@ -215,6 +221,8 @@ final class ElementReader: @unchecked Sendable {
 /// The attributes the walk needs from one element, fetched in a single Accessibility call.
 private struct Node {
     let ref: AXUIElement
+    /// False when the app was too slow, so what is missing here says nothing about what is on screen.
+    let answered: Bool
     private let values: [CFTypeRef?]
 
     static let attributes = [
@@ -228,8 +236,9 @@ private struct Node {
         // The timeout belongs to each element object, not to its app; without it a hung app stalls each read for seconds.
         AXUIElementSetMessagingTimeout(ref, ElementReader.messagingTimeout)
         var out: CFArray?
-        guard AXUIElementCopyMultipleAttributeValues(ref, Self.attributes as CFArray, [], &out) == .success,
-              let array = out as? [CFTypeRef], array.count == Self.attributes.count
+        let result = AXUIElementCopyMultipleAttributeValues(ref, Self.attributes as CFArray, [], &out)
+        answered = result != .cannotComplete
+        guard result == .success, let array = out as? [CFTypeRef], array.count == Self.attributes.count
         else {
             values = Array(repeating: nil, count: Self.attributes.count)
             return
@@ -296,13 +305,14 @@ private struct Node {
         return out as? [AXUIElement] ?? []
     }
 
-    static func single(_ ref: AXUIElement, _ attribute: String) -> AXUIElement? {
+    static func single(_ ref: AXUIElement, _ attribute: String) -> AXUIElement? { read(ref, attribute).element }
+
+    static func read(_ ref: AXUIElement, _ attribute: String) -> (element: AXUIElement?, answered: Bool) {
         AXUIElementSetMessagingTimeout(ref, ElementReader.messagingTimeout)
         var out: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(ref, attribute as CFString, &out) == .success, let v = out,
-              CFGetTypeID(v) == AXUIElementGetTypeID()
-        else { return nil }
-        return (v as! AXUIElement)
+        let result = AXUIElementCopyAttributeValue(ref, attribute as CFString, &out)
+        guard result == .success, let v = out, CFGetTypeID(v) == AXUIElementGetTypeID() else { return (nil, result != .cannotComplete) }
+        return ((v as! AXUIElement), true)
     }
 }
 
@@ -438,8 +448,21 @@ private final class Walk {
         var inWeb = false
     }
 
+    /// Reads one element, and marks the list as incomplete when the app does not answer.
+    private func node(_ ref: AXUIElement) -> Node {
+        let n = Node(ref)
+        if !n.answered { truncated = true }
+        return n
+    }
+
+    private func element(_ ref: AXUIElement, _ attribute: String) -> AXUIElement? {
+        let (found, answered) = Node.read(ref, attribute)
+        if !answered { truncated = true }
+        return found
+    }
+
     func run() {
-        let window = Node.single(root, kAXFocusedWindowAttribute) ?? Node.single(root, kAXMainWindowAttribute)
+        let window = element(root, kAXFocusedWindowAttribute) ?? element(root, kAXMainWindowAttribute)
         let overlays = openOverlays(window: window)
         let roots = overlays.map { Item(ref: $0.ref, clip: bounds, layer: $0.layer) } + (window.map { [Item(ref: $0, clip: bounds, layer: nil)] } ?? [])
         let deadline = Date().addingTimeInterval(ElementReader.budget)
@@ -449,12 +472,12 @@ private final class Walk {
             if isOverlayRoot && item.layer == nil { return ([], false) }  // walked from its own entry
             return visit(item)
         }
-        truncated = !finished
+        if !finished { truncated = true }
         dropDoubledGroups()
     }
 
     private func visit(_ item: Item) -> (children: [Item], offscreen: Bool) {
-        let n = Node(item.ref)
+        let n = node(item.ref)
         let layer = Self.layer(role: n.role, subrole: n.subrole) ?? item.layer
         if n.role == "AXWebArea" { sawWebArea = true }
         let inWeb = item.inWeb || n.role == "AXWebArea"
@@ -519,23 +542,30 @@ private final class Walk {
     /// menu, and the container the focus sits in. Closed menus have no frame and are skipped.
     private func openOverlays(window: AXUIElement?) -> [(ref: AXUIElement, layer: String)] {
         var out: [(ref: AXUIElement, layer: String)] = []
+        let limit = Date().addingTimeInterval(ElementReader.overlayBudget)
+        func outOfTime() -> Bool {
+            guard Date() >= limit else { return false }
+            truncated = true
+            return true
+        }
         func add(_ ref: AXUIElement) {
-            let n = Node(ref)
+            guard !outOfTime() else { return }
+            let n = node(ref)
             guard let layer = Self.layer(role: n.role, subrole: n.subrole), let f = n.frame, f.width > 1, f.height > 1,
                   !out.contains(where: { CFEqual($0.ref, ref) })
             else { return }
             out.append((ref, layer))
         }
-        Node(root).children.forEach(add)
-        if let window { Node(window).children.forEach(add) }
-        if let bar = Node.single(root, kAXMenuBarAttribute) {
-            for item in Node(bar).children where Self.isSelected(item) { Node(item).children.forEach(add) }
+        node(root).children.forEach(add)
+        if let window { node(window).children.forEach(add) }
+        if let bar = element(root, kAXMenuBarAttribute) {
+            for item in node(bar).children where !outOfTime() && Self.isSelected(item) { node(item).children.forEach(add) }
         }
-        focused = Node.single(root, kAXFocusedUIElementAttribute)
+        focused = element(root, kAXFocusedUIElementAttribute)
         var p = focused
         for _ in 0..<16 {
-            guard let ref = p else { break }
-            let n = Node(ref)
+            guard let ref = p, !outOfTime() else { break }
+            let n = node(ref)
             if Self.layer(role: n.role, subrole: n.subrole) != nil {
                 add(ref)
                 break

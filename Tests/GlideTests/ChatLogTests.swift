@@ -32,6 +32,121 @@ struct ChatLogTests {
         let back = try JSONDecoder().decode([ChatLog.Turn].self, from: Data(old.utf8))
         #expect(back.count == 1)
         #expect(back[0].notice == nil)
+        #expect(back[0].skipped == nil && back[0].unseen == nil && back[0].doing == nil && back[0].choices == nil)
+    }
+
+    @Test func aQuestionKeepsItsAnswersAndNotTheirLine() throws {
+        let question = "I found two calendars.\nChoices: Work | Personal\nWhich one should I use?"
+        let log = ChatLog()
+        log.asked("add lunch on Friday")
+        log.streamed(thinking: "", text: "I found two calendars.\nChoi")
+        #expect(log.live.text == "I found two calendars.")
+        log.streamed(thinking: "", text: "ces: Work | Pers")
+        #expect(log.live.text == "I found two calendars.")
+        log.step(question, said: true)
+        log.ended(.replied(question))
+        let back = try JSONDecoder().decode([ChatLog.Turn].self, from: JSONEncoder().encode(log.turns))
+        #expect(back[0].outcome == .replied("I found two calendars.\nWhich one should I use?"))
+        #expect(back[0].choices == ["Work", "Personal"])
+        #expect(back[0].steps.isEmpty, "the reply is not shown twice")
+    }
+
+    @Test(arguments: ["Yes | No", "Send it | Wait", "Buy now | Later"])
+    func anAnswerThatCouldPermitSomethingIsNoButton(_ answers: String) {
+        let log = ChatLog()
+        log.asked("write to Raj")
+        log.ended(.replied("Choices: \(answers)\nWhat now?"))
+        #expect(log.turns[0].choices == nil && log.turns[0].outcome == .replied("What now?"))
+    }
+
+    @Test func aStoppedReplyDoesNotShowTheLineOfAnswers() {
+        let log = ChatLog()
+        log.asked("add lunch on Friday")
+        log.streamed(thinking: "", text: "Two calendars.\nChoices: Wo")
+        log.ended(.replied("Stopped."))
+        #expect(log.turns[0].steps.map(\.text) == ["Two calendars."])
+    }
+
+    @Test func anAnswerIsSentOnceAndOnlyForTheNewestQuestion() {
+        let log = ChatLog()
+        var sent: [String] = []
+        let chat = ChatView(log: log, send: { text, _ in
+            sent.append(text)
+            log.asked(text)
+            return true
+        }, newConversation: {}, voice: ChatVoice())
+        log.asked("add lunch on Friday")
+        log.ended(.replied("Choices: Work | Personal\nWhich calendar?"))
+        log.notice("Now using Opus.")
+        let question = log.turns[0]
+        chat.answer(question, "Work")
+        chat.answer(question, "Personal")
+        log.ended(.replied("Added."))
+        chat.answer(question, "Personal")
+        #expect(sent == ["My choice: Work"])
+    }
+
+    @Test func aSkippedStepIsSavedWithoutWhatWasTyped() throws {
+        let log = ChatLog()
+        log.asked("do the work")
+        log.skipped(SkippedStep(question: "Send in Mail? Last typed: “my private words”", why: "Why."))
+        for question in ["Run “deploy --as hunter2”?", "Type “hunter2”?", "Type this into an app that can run it? “hunter2”", TypedRules.pasteQuestion("hunter2")] {
+            log.skipped(SkippedStep(question: question, why: "Why."))
+        }
+        let ownStep = "“Start”, step 3. Run this?↵deploy"
+        log.skipped(SkippedStep(question: ownStep, why: "Why.", step: 2, overheard: true))
+        log.ended(.replied("Done"), unseen: .finished)
+        let data = try JSONEncoder().encode(log.turns)
+        #expect(!String(decoding: data, as: UTF8.self).contains("private words") && !String(decoding: data, as: UTF8.self).contains("hunter2"))
+        let back = try JSONDecoder().decode([ChatLog.Turn].self, from: data)
+        #expect(back[0].skipped?.first?.what == "Send in Mail?" && back[0].skipped?[1].what == "Run a command?")
+        #expect(back[0].skipped?.last == log.turns[0].skipped?.last && back[0].skipped?.last?.overheard == true)
+        #expect(back[0].unseen == .finished)
+        #expect(log.turns[0].skipped?[1].what.contains("deploy") == true, "whole until Glide closes")
+    }
+
+    @Test func aSkippedStepIsKeptOnceAndStartedOnce() {
+        let log = ChatLog()
+        let step = SkippedStep(question: "Pay in Safari?", why: "Why.")
+        log.skipped(step)
+        #expect(log.turns.isEmpty, "nothing was running")
+        log.asked("buy it")
+        for _ in 0..<2 { log.skipped(step) }
+        for n in 0..<30 { log.skipped(SkippedStep(question: "Question \(n)?", why: "Why.")) }
+        #expect(log.openHasSkips && log.turns[0].skipped?.count == 20)
+        log.ended(.replied("Done"))
+        #expect(!log.openHasSkips)
+        let id = log.turns[0].id
+        #expect(log.startSkipped(id, 0) == step)
+        #expect(log.startSkipped(id, 0) == nil && log.startSkipped(id, 20) == nil && log.startSkipped(UUID(), 1) == nil)
+    }
+
+    @Test func aStepTheUserDecidedOnAfterAllIsNotLeftToDo() {
+        let log = ChatLog()
+        log.asked("buy it")
+        for question in ["Pay in Safari?", "Send in Mail? Last typed: “hi”"] { log.skipped(SkippedStep(question: question, why: "Why.")) }
+        log.answered("Send in Mail? Last typed: “hi there”")
+        #expect(log.turns[0].skipped?.map(\.what) == ["Pay in Safari?"])
+        log.ended(.replied("Shall I pay?"))
+        log.answered("Pay in Safari?")
+        #expect(log.turns[0].skipped?.count == 1, "nothing is running")
+        log.asked("yes")
+        log.answered("Pay in Safari?")
+        #expect(log.turns[0].skipped == nil && !log.openHasSkips)
+    }
+
+    @Test func whatWasMissedStaysUntilItIsSeen() {
+        let log = ChatLog()
+        log.asked("buy it")
+        log.skipped(SkippedStep(question: "Pay in Safari?", why: "Why."))
+        log.asked("and the socks")
+        log.ended(.replied("Done"), unseen: .finished)
+        #expect(log.unseen.count == 2, "the follow-up closed the first one with it")
+        log.awaySeen(keepingSteps: true)
+        #expect(log.unseen.map(\.request) == ["buy it"])
+        _ = log.startSkipped(log.turns[0].id, 0)
+        log.awaySeen(keepingSteps: true)
+        #expect(log.unseen.isEmpty)
     }
 
     @Test func aNoticeIsNotATaskSoTheNextStepGoesToTheRequest() {
@@ -73,7 +188,7 @@ struct ChatLogTests {
         // The second start finds no chat at all, and must still know the pictures belong to one.
         for _ in 0..<2 {
             let log = ChatLog(file: file)
-            #expect(log.turns.isEmpty)
+            #expect(log.turns.map(\.notice) == [true], "said once, that messages may be missing")
             log.flush()
         }
         let copy = try #require(DamagedFile.copies(of: file).first)
@@ -91,9 +206,9 @@ struct ChatLogTests {
         let file = dir.appendingPathComponent("chat.json")
         func turn(_ request: String) -> String { #"{"request":"\#(request)","spoken":false,"steps":[],"outcome":{"replied":{"_0":"Done"}}}"# }
         try Data("[\(turn("one")),{\"request\":7},\(turn("three"))]".utf8).write(to: file)
-        #expect(ChatLog(file: file).turns.map(\.request) == ["one", "three"])
+        #expect(ChatLog(file: file).turns.filter { $0.notice != true }.map(\.request) == ["one", "three"])
         // Kept on disk at once, not only after the next message.
-        #expect(ChatLog(file: file).turns.map(\.request) == ["one", "three"])
+        #expect(ChatLog(file: file).turns.filter { $0.notice != true }.map(\.request) == ["one", "three"])
         #expect(DamagedFile.copies(of: file).count == 1)
     }
 
@@ -252,6 +367,9 @@ struct ChatInputTests {
     @Test func editingAnOldMessageKeepsItsFilesForBoth() async throws {
         let picture = try #require(CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                              bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue)?.makeImage())
+        // The chat deletes files no message names once, as it starts. That must be over before this one is stored.
+        _ = ChatLog.shared
+        ChatLog.disk.sync {}
         let old = try Attachments.store(.image(picture), in: Attachments.folder)
         defer { Attachments.remove([old]) }
         let draft = ChatDraft()
@@ -352,6 +470,22 @@ struct PastChatsTests {
         #expect(!FileManager.default.fileExists(atPath: picture.url.path))
     }
 
+    @Test func aLongChatLetsGoOfTheFilesOfTheMessagesItDrops() throws {
+        let home = TestSetup.workdir()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let log = ChatLog(file: home.appendingPathComponent("chat.json"))
+        log.flush()
+        let alone = try picture(in: home), sentAgain = try picture(in: home)
+        log.asked("what is this", attachments: [alone, sentAgain].map { Attachment(file: $0.name) })
+        for n in 1..<200 { log.asked("message \(n)") }
+        log.flush()
+        #expect(FileManager.default.fileExists(atPath: alone.url.path))
+        log.asked("and this", attachments: [Attachment(file: sentAgain.name)])
+        log.flush()
+        #expect(!FileManager.default.fileExists(atPath: alone.url.path))
+        #expect(FileManager.default.fileExists(atPath: sentAgain.url.path))
+    }
+
     /// Moving the open chat to a full list makes room by deleting the oldest one, with its files.
     @Test func openingTheOldestOfAFullListKeepsItsPictures() async throws {
         let home = TestSetup.workdir()
@@ -372,6 +506,22 @@ struct PastChatsTests {
         #expect(FileManager.default.fileExists(atPath: picture.url.path))
         let past = await log.pastChats()
         #expect(past.count == PastChats.keep && past.first?.title == "open mail")
+    }
+
+    @Test func aChatThatCannotMoveToPastChatsIsSetAside() throws {
+        let home = TestSetup.workdir()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let file = home.appendingPathComponent("chat.json")
+        // A file where the folder belongs, so nothing can be saved in it.
+        try Data().write(to: home.appendingPathComponent("chats"))
+        let log = ChatLog(file: file)
+        log.asked("open mail")
+        log.clear()
+        log.flush()
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+        let copy = try #require(DamagedFile.copies(of: file).first)
+        let kept = try JSONDecoder().decode([ChatLog.Turn].self, from: Data(contentsOf: copy))
+        #expect(kept.map(\.request) == ["open mail"])
     }
 
     @Test func aPastChatIsNeverOpenedOverAnother() async {
@@ -475,10 +625,105 @@ struct ChatModelTests {
         #expect(ChatModel.choose("haiku", provider: "auto", lastChoice: .antigravity) == ("claude", "haiku"))
         #expect(ChatModel.choose("custom", provider: "auto", lastChoice: .claude) == ("custom", nil))
     }
+
+    @Test func bedrockOffersOnlyTheModelsSetForIt() throws {
+        let memory = ConnectionMemory(TestSetup.defaults())
+        memory.bedrock = BedrockSetup(model: "my-model")
+        #expect(ChatModel.bedrock(in: memory) == nil, "Bedrock is not in use")
+        memory.use(.bedrock)
+        let one = try #require(ChatModel.bedrock(in: memory))
+        #expect(one.map(\.id) == ["sonnet"])
+        #expect(ChatModel.onBedrock("opus", one) == "sonnet")
+        memory.bedrock = BedrockSetup(model: "my-model", fastModel: "small")
+        #expect(ChatModel.bedrock(in: memory)?.map(\.id) == ["sonnet", "haiku"])
+        memory.bedrock = BedrockSetup()
+        #expect(ChatModel.bedrock(in: memory) == nil)
+    }
+}
+
+@MainActor
+struct CompactedChatTests {
+    @Test func compactingKeepsEveryMessageAndSurvivesARestart() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("glide-compact-\(UUID().uuidString)/chat.json")
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let log = ChatLog(file: file)
+        #expect(log.cannotCompact == "There is nothing to compact yet")
+        log.asked("find leads")
+        #expect(log.cannotCompact == "You can compact the chat once Glide has finished")
+        log.ended(.replied("Done"))
+        #expect(log.cannotCompact == nil)
+        log.compactStarted()
+        #expect(log.cannotCompact == "Glide is summarising this chat")
+        log.compacted("Leads are in leads.csv.")
+        #expect(log.turns.map(\.request) == ["find leads", "Earlier messages summarised"])
+        #expect(log.cannotCompact == "There is nothing to compact yet")
+        log.flush()
+        var recap = Recap()
+        recap.seed(ChatLog(file: file).turns)
+        #expect(recap.preface?.contains("Leads are in leads.csv.") == true)
+    }
+
+    @Test func aRunningTaskGoesOnBelowTheDivider() {
+        let log = ChatLog()
+        log.asked("find 200 leads")
+        log.compacted("20 found")
+        #expect(log.shown.map(\.request) == ["find 200 leads"], "nothing is above it yet")
+        log.compacted("80 found")
+        #expect(log.turns.count == 2)
+        #expect(log.isWorking)
+        log.ended(.replied("Done"))
+        log.asked("now sort them")
+        log.compacted("200 found")
+        #expect(log.shown.map(\.request) == ["find 200 leads", "Earlier messages summarised", "now sort them"])
+        #expect(ChatSummary.transcript(log.turns) == "- They asked: now sort them\n  You answered: (not finished)")
+    }
+
+    @Test func aSummaryThatFailedIsSaidOnlyWhenItWasAskedFor() {
+        let log = ChatLog()
+        log.asked("open notes")
+        log.ended(.replied("Done"))
+        log.compacted(nil)
+        #expect(log.turns.count == 1)
+        log.compactStarted()
+        log.compacted(nil)
+        #expect(log.turns.last?.request.hasPrefix("This chat could not be compacted.") == true)
+        #expect(log.cannotCompact == nil)
+    }
+
+    @Test func theCompactCommandSharesTheSlashListWithSavedTasks() {
+        let tasks = ["Compact photos", "Morning check"].map { SavedTask(name: $0, steps: []) }
+        #expect(SlashTasks.rows("/", in: tasks) == [.task(tasks[0]), .task(tasks[1]), .compact])
+        #expect(SlashTasks.rows("/comp", in: tasks) == [.task(tasks[0]), .compact])
+        #expect(SlashTasks.rows("/compact", in: tasks) == [.compact, .task(tasks[0])])
+        #expect(SlashTasks.rows("/morning", in: tasks) == [.task(tasks[1])])
+        #expect(SlashTasks.rows("compact", in: tasks).isEmpty)
+    }
+
+    @Test func overheardWordsKeepTheirMark() {
+        let log = ChatLog()
+        log.asked("(heard hands-free) pay the invoice")
+        log.ended(.replied("Paid"))
+        #expect(ChatSummary.transcript(log.turns).contains("(heard hands-free) pay the invoice"))
+        var recap = Recap()
+        recap.seed(log.turns)
+        #expect(recap.preface?.contains("They asked: (heard hands-free) pay the invoice") == true)
+    }
 }
 
 @MainActor
 struct RecapTests {
+    @Test func aSummaryIsWantedOnlyOnceSomethingWouldBeLost() {
+        var recap = Recap()
+        for n in 1...4 { recap.add(asked: "request \(n)", answered: "answer \(n)") }
+        #expect(!recap.losesSomething)
+        recap.add(asked: "request 5", answered: String(repeating: "a", count: 300))
+        #expect(recap.losesSomething, "the first exchange is gone")
+        recap.compact("Everything so far.")
+        #expect(!recap.losesSomething)
+        recap.add(asked: "request 6", answered: "short")
+        #expect(recap.losesSomething, "the long answer was cut")
+    }
+
     @Test func aSavedChatGivesTheNextSessionItsLastMessages() throws {
         let log = ChatLog()
         for n in 1...5 {

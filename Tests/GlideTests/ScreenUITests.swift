@@ -27,6 +27,15 @@ struct InputBoxTests {
         #expect(draft(ui) == "book a table")
     }
 
+    @Test func tryAgainFillsTheBoxButNeverReplacesWordsBeingTyped() {
+        let ui = open()
+        ui.showInput(with: "open the mail")
+        #expect(ui.field.stringValue == "book a table")
+        ui.closeInput()
+        ui.showInput(with: "open the mail")
+        #expect(ui.field.stringValue == "open the mail")
+    }
+
     @Test func theShortcutClosesTheBoxDuringATaskAndTheTaskBarComesBack() {
         let ui = open()
         ui.showWorking("Opening Mail")
@@ -36,6 +45,19 @@ struct InputBoxTests {
         #expect(ui.model.mode == .working)
         #expect(ui.model.text == "Opening Mail")
         #expect(draft(ui) == "book a table")
+    }
+
+    @Test func onlyWindowsThatStayClickThroughAreLogged() async {
+        func logged() -> Int { (VoiceLog.saved ?? "").components(separatedBy: "clicks:").count - 1 }
+        let ui = ScreenUI(desktop: MacDesktop(), headless: true)
+        ui.stuckAfter = 0.1
+        let before = logged()
+        ui.setPassThrough(true)
+        ui.setPassThrough(false)
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        #expect(logged() == before)
+        ui.setPassThrough(true)
+        #expect(await TestSetup.until(3) { logged() == before + 1 })
     }
 
     @Test func closingTheBoxDuringAPauseShowsThePausedBarAgain() {
@@ -94,6 +116,128 @@ struct InputBoxTests {
     }
 }
 
+@MainActor
+struct SavedListTests {
+    private let tasks = ["Send the invoice", "Start my day", "Invite the team"].map { SavedTask(name: $0, steps: []) }
+
+    private func open(_ typed: String) -> ScreenUI {
+        let ui = ScreenUI(desktop: MacDesktop(), headless: true)
+        ui.savedTasks = { tasks }
+        ui.showInput()
+        type(typed, in: ui)
+        return ui
+    }
+
+    private func type(_ text: String, in ui: ScreenUI) {
+        ui.field.stringValue = text
+        ui.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+    }
+
+    @discardableResult
+    private func press(_ selector: Selector, in ui: ScreenUI) -> Bool { ui.control(ui.field, textView: NSTextView(), doCommandBy: selector) }
+
+    private let up = #selector(NSResponder.moveUp(_:)), down = #selector(NSResponder.moveDown(_:))
+    private let enter = #selector(NSResponder.insertNewline(_:)), esc = #selector(NSResponder.cancelOperation(_:))
+
+    @Test func aSlashOffersTheSavedTasksThatMatch() {
+        let ui = open("/")
+        #expect(ui.savedList.tasks == tasks)
+        #expect(ui.savedPanelShown)
+        type("/inv", in: ui)
+        #expect(ui.savedList.tasks.map(\.name) == ["Send the invoice", "Invite the team"])
+        type("/nothing like it", in: ui)
+        #expect(!ui.savedPanelShown)
+        type("invoice", in: ui)
+        #expect(!ui.savedPanelShown)
+    }
+
+    @Test func compactTypedInFullIsSentAndRunsNoTask() {
+        let ui = ScreenUI(desktop: MacDesktop(), headless: true)
+        ui.savedTasks = { [SavedTask(name: "Compact my photos", steps: [])] }
+        var ran = 0, sent: [String] = []
+        ui.onRunSaved = { _ in ran += 1 }
+        ui.onSubmit = { sent.append($0) }
+        ui.showInput()
+        type("/compac", in: ui)
+        #expect(ui.savedPanelShown)
+        type("/compact", in: ui)
+        press(enter, in: ui)
+        #expect(ran == 0 && sent == ["/compact"])
+    }
+
+    @Test func theArrowsMoveInTheListAndReturnRunsTheTaskOnce() {
+        let ui = open("/")
+        ui.earlierRequests = { ["an earlier request"] }
+        var ran: [String] = [], sent: [String] = []
+        ui.onRunSaved = { ran.append($0.name) }
+        ui.onSubmit = { sent.append($0) }
+        press(up, in: ui)
+        #expect(ui.savedList.chosen == 0)
+        for _ in 0..<5 { press(down, in: ui) }
+        #expect(ui.savedList.chosen == 2)
+        press(up, in: ui)
+        #expect(ui.field.stringValue == "/", "earlier requests wait while the list is open")
+        press(enter, in: ui)
+        ui.runSaved(tasks[0])
+        #expect(ran == ["Start my day"])
+        #expect(sent.isEmpty)
+        #expect(!ui.typingInField && !ui.savedPanelShown)
+        ui.showInput()
+        #expect(ui.field.stringValue == "", "what ran is not a draft")
+    }
+
+    @Test func escClosesOnlyTheListUntilTheNextSlash() {
+        let ui = open("/inv")
+        press(esc, in: ui)
+        #expect(!ui.savedPanelShown)
+        #expect(ui.typingInField && ui.field.stringValue == "/inv")
+        type("/invo", in: ui)
+        #expect(!ui.savedPanelShown)
+        type("", in: ui)
+        type("/", in: ui)
+        #expect(ui.savedPanelShown)
+        press(esc, in: ui)
+        press(esc, in: ui)
+        #expect(!ui.typingInField)
+    }
+
+    @Test func theListGoesWithTheBox() {
+        let closings: [(ScreenUI) -> Void] = [
+            { $0.closeInput() }, { $0.toggleInput(working: false) }, { $0.showListening("") }, { $0.dropOffCapsule() },
+            { $0.inputLostKey(now: Date().addingTimeInterval(ScreenUI.openingGrace + 0.1)) },
+        ]
+        for close in closings {
+            let ui = open("/")
+            close(ui)
+            #expect(!ui.typingInField && !ui.savedPanelShown)
+        }
+    }
+
+    @Test func theChangeBoxNeverOffersSavedTasks() async {
+        let ui = ScreenUI(desktop: MacDesktop(), headless: true)
+        ui.savedTasks = { tasks }
+        async let answer = ui.confirm("Send this?")
+        #expect(await TestSetup.until(3) { ui.confirming })
+        ui.changePressed()
+        #expect(ui.changing)
+        type("/", in: ui)
+        #expect(!ui.savedPanelShown)
+        ui.cancelConfirm()
+        _ = await answer
+    }
+
+    @Test func theListStaysOnTheScreen() {
+        let screen = NSRect(x: 0, y: 0, width: 1000, height: 700), height = SavedListView.height(rows: 6)
+        func y(_ barY: CGFloat, atBottom: Bool = false) -> CGFloat {
+            ScreenUI.savedListFrame(rows: 6, bar: NSRect(x: 250, y: barY, width: 500, height: 52), atBottom: atBottom, in: screen).minY
+        }
+        #expect(y(640) == 640 - DS.Space.xs - height)
+        #expect(y(14, atBottom: true) == 14 + 52 + DS.Space.xs)
+        #expect(y(20) == 20 + 52 + DS.Space.xs, "the bar was dragged down")
+        #expect(y(640, atBottom: true) == 640 - DS.Space.xs - height, "the bar was dragged up")
+    }
+}
+
 /// The confirm card, headless: no key is watched and nothing shows.
 @MainActor
 struct ConfirmCardTests {
@@ -102,7 +246,8 @@ struct ConfirmCardTests {
     private func asking(_ summary: String = "Send this?", canChange: Bool = true) async -> (ui: ScreenUI, answer: Task<ConfirmAnswer, Never>) {
         let ui = ScreenUI(desktop: MacDesktop(), headless: true)
         ui.showWorking("Opening Mail")
-        let answer = Task { await ui.confirm(summary, canChange: canChange) }
+        ui.needsHardwareAnswer = { false }
+        let answer = Task { await AskReason.$current.withValue(AskReason.pay) { await ui.confirm(summary, canChange: canChange) } }
         for _ in 0..<200 where !ui.confirming { try? await Task.sleep(nanoseconds: 5_000_000) }
         return (ui, answer)
     }
@@ -116,12 +261,89 @@ struct ConfirmCardTests {
         #expect(ScreenUI.mayApprove(shownAt: 100, pressedAt: 100.5, fullyShown: true))
     }
 
+    /// Esc answers the open question, so the bar must not say that it pauses or stops.
+    @Test func theBarDoesNotClaimEscWhileAQuestionIsOpen() async {
+        let (ui, answer) = await asking("Send this?")
+        for mode in [PillMode.working, .paused] {
+            ui.model.mode = mode
+            #expect(ui.model.pauseKey.isEmpty && ui.model.stopKey.isEmpty)
+            #expect(!ui.model.stopHelp.contains("Esc"))
+        }
+        ui.answer(.no)
+        _ = await answer.value
+        ui.model.mode = .working
+        #expect(ui.model.pauseKey == "esc" && ui.model.stopKey == "esc esc")
+        #expect(ui.model.stopHelp.contains("Esc twice"))
+    }
+
+    /// It names what would be undone, which may stand at the end.
+    @Test func aSkippedStepIsShownToItsEnd() {
+        func height(_ words: Int) -> CGFloat {
+            let log = ChatLog()
+            log.asked("tidy up")
+            log.skipped(SkippedStep(question: String(repeating: "word ", count: words), why: "No answer"))
+            log.ended(.replied("Done."), unseen: .finished)
+            return AwaySummary(log.unseen).map { ScreenUI.awayContent($0, actions: .init()).1.height } ?? 0
+        }
+        #expect(height(40) > height(28))
+        #expect(height(60) > height(40))
+    }
+
     @Test func theWholeQuestionIsSaid() async {
         let (ui, answer) = await asking(String(repeating: "word ", count: 45) + "to Priya")
         #expect(ui.reading.seenEnd, "short enough to fit the card")
-        #expect(ui.announcer.last?.contains("to Priya") == true)
+        #expect(ui.announcer.last?.contains("to Priya Why: \(AskReason.pay)") == true)
         ui.answer(.no)
         _ = await answer.value
+    }
+
+    @Test func aQuestionInUnrestrictedWaitsOnlyAsLongAsItWasGiven() async {
+        let ui = ScreenUI(desktop: MacDesktop(), headless: true)
+        var missed: [String] = []
+        ui.onUnanswered = { missed += [$0, $1] }
+        let began = Date()
+        let answer = Task { await ConfirmWait.$seconds.withValue(0.3) { await AskReason.$current.withValue(AskReason.pay) { await ui.confirm("Pay this?") } } }
+        #expect(await answer.value == .noAnswer)
+        #expect(Date().timeIntervalSince(began) < 30, "the ordinary wait is minutes")
+        #expect(!ui.confirming)
+        #expect(missed == ["Pay this?", "\(AskReason.pay) No answer in 1 minute."])
+    }
+
+    @Test func onlyAQuestionNobodyCouldAnswerCountsAsMissed() async {
+        for (end, reported) in [({ $0.answer(.no) }, false), ({ $0.cancelConfirm() }, false), ({ $0.giveUpWhileAway() }, true)] as [((ScreenUI) -> Void, Bool)] {
+            let (ui, answer) = await asking()
+            var missed = 0, decided = 0
+            ui.onUnanswered = { _, _ in missed += 1 }
+            ui.onAnswered = { _, _ in decided += 1 }
+            end(ui)
+            let value = await answer.value
+            ui.giveUpWhileAway()
+            #expect(missed == (reported ? 1 : 0) && decided == (value == .no ? 1 : 0))
+        }
+    }
+
+    @Test func theReasonMakesRoomForItself() {
+        final class Target: NSObject { @objc func press() {} }
+        let press = #selector(Target.press)
+        let heights = [nil, AskReason.pay, String(repeating: AskReason.pay + " ", count: 5)].map {
+            ScreenUI.confirmContent("Pay this?", target: Target(), allow: press, deny: press, why: $0).1.height
+        }
+        #expect(heights[0] < heights[1] && heights[1] < heights[2])
+    }
+
+    @Test func theSummaryStaysOnlyUntilAnotherCardOrTask() throws {
+        let log = ChatLog()
+        log.asked("open mail")
+        log.ended(.replied("Opened."), unseen: .finished)
+        let summary = try #require(AwaySummary(log.unseen))
+        let ui = ScreenUI(desktop: MacDesktop(), headless: true)
+        ui.showAway(summary, actions: .init())
+        #expect(ui.awayShown)
+        ui.showCard("Something else")
+        #expect(!ui.awayShown)
+        ui.showAway(summary, actions: .init())
+        ui.beginTask()
+        #expect(!ui.awayShown)
     }
 
     @Test func aYesBegunBeforeTheCardDoesNotApproveIt() async {
@@ -253,6 +475,42 @@ struct ConfirmCardTests {
         #expect(await handOverTask.value == .done)
     }
 
+    @Test func aCommandCannotPressYesButARemoteUserCanWhenNoneRuns() async {
+        let (ui, answer) = await asking()
+        var mayBeACommand = true
+        ui.needsHardwareAnswer = { mayBeACommand }
+        await settle()
+        #expect(ui.confirmKeys.decide(code: 36, pid: 4242), "kept from the app in front, as an answer is")
+        ui.allowPressed(nil)
+        #expect(!ui.answerYes(since: ProcessInfo.processInfo.systemUptime, bySoftware: true))
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(ui.confirming)
+        mayBeACommand = false
+        #expect(ui.confirmKeys.decide(code: 36, pid: 4242))
+        #expect(await answer.value == .yes)
+
+        for (code, expected) in [(36, ConfirmAnswer.yes), (53, .no)] as [(UInt16, ConfirmAnswer)] {
+            let (ui, answer) = await asking()
+            ui.needsHardwareAnswer = { true }
+            await settle()
+            #expect(ui.confirmKeys.decide(code: code, pid: expected == .yes ? 0 : 4242), "a real Yes, and any No")
+            #expect(await answer.value == expected)
+        }
+    }
+
+    @Test func aQuestionWaitsLongerForVoiceOver() async {
+        for (voiceOver, expected) in [(false, ConfirmAnswer.noAnswer), (true, .yes)] {
+            let ui = ScreenUI(desktop: MacDesktop(), headless: true)
+            ui.voiceOver = { voiceOver }
+            let answer = Task { await ConfirmWait.$seconds.withValue(0.3) { await ui.confirm("Pay this?") } }
+            _ = await TestSetup.until(3) { ui.confirming }
+            try? await Task.sleep(for: .seconds(2))
+            #expect(ui.confirming == voiceOver)
+            ui.answer(.yes)
+            #expect(await answer.value == expected)
+        }
+    }
+
     @Test func aLongQuestionCannotBeApprovedBeforeItsEndWasSeen() async {
         let (ui, answer) = await asking(Self.long)
         await settle()
@@ -324,6 +582,34 @@ struct ConfirmCardTests {
         let plain = ScreenUI.cardContent("Turned off.") {}.1.height
         let action = CardAction(title: "Open Settings") {}
         #expect(ScreenUI.cardContent("Turned off.", action: action) {}.1.height == plain + CardView.actionGap + DS.Size.control)
+        let two = ScreenUI.cardContent("Turned off.", choices: [action, action]) {}.1.height
+        #expect(two == plain + CardView.actionGap + 2 * DS.Size.control + CardView.choiceGap)
+    }
+
+    /// What the card draws must fit in the size the panel gets, also with labels too long for it.
+    @Test func longAnswersAreCutInsteadOfWideningTheCard() {
+        let long = CardAction(title: String(repeating: "W", count: 40)) {}
+        let (view, size) = ScreenUI.cardContent("Which one?", choices: [long, long, long, long]) {}
+        #expect(view.fittingSize.width <= size.width)
+        #expect(view.fittingSize.height <= size.height)
+    }
+
+    @Test func anAnswerIsSentOnceAndClosesTheCard() {
+        let ui = ScreenUI(desktop: MacDesktop(), headless: true)
+        var sent: [String] = []
+        ui.onChoice = { sent.append($0) }
+        ui.finishTask("Which calendar?", choices: ["Work", "Personal"])
+        #expect(ui.choicesShown == ["Work", "Personal"])
+        ui.choose("Work")
+        ui.choose("Personal")
+        #expect(sent == ["Work"])
+        #expect(ui.choicesShown.isEmpty)
+        ui.finishTask("Which calendar?", choices: ["Work", "Personal"])
+        ui.showCard("Something else")
+        ui.choose("Work")
+        #expect(sent == ["Work"], "the card that asked is gone")
+        ui.finishTask("I used Work.", choices: ["Work", "Personal"])
+        #expect(ui.choicesShown.isEmpty, "only a question has answers")
     }
 
     @Test func theButtonIsOffUntilALongQuestionIsRead() {
@@ -459,6 +745,33 @@ struct TaskBarTests {
         ui.showWorking("Opening Mail")
         if paused { ui.showPaused("Paused") }
         return ui
+    }
+
+    @Test func aBarThatStaysTheSameSaysTheTaskIsStillGoing() {
+        let ui = working()
+        ui.noteProgress()
+        #expect(ui.model.text == "Opening Mail")
+        ui.noteProgress(now: Date().addingTimeInterval(41))
+        #expect(ui.model.text.hasPrefix("Still on it (41 seconds): Opening Mail") || ui.model.text.hasPrefix("Still on it (40 seconds): Opening Mail"))
+        ui.flash("Hello", seconds: 60)
+        ui.messageEnded()
+        #expect(ui.model.text == "Opening Mail", "the step itself is kept")
+    }
+
+    @Test func noNoteOverAPauseOrAQuestion() async {
+        let ui = working(paused: true)
+        ui.noteProgress(now: Date().addingTimeInterval(300))
+        #expect(ui.model.text == "Paused")
+        ui.resumeWorking("Opening Mail")
+        let answer = Task { await ui.confirm("Send it?") }
+        #expect(await TestSetup.until(3) { ui.confirming })
+        let asking = ui.model.text
+        ui.noteProgress(now: Date().addingTimeInterval(300))
+        #expect(ui.model.text == asking)
+        ui.answer(.no)
+        _ = await answer.value
+        ui.noteProgress(now: Date().addingTimeInterval(310))
+        #expect(!ui.model.text.hasPrefix("Still on it"), "waiting for the user is not the step's time")
     }
 
     @Test(arguments: [false, true])

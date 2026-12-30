@@ -99,8 +99,8 @@ final class LiveSystem: NativeSystem {
     }
 
     func raise(_ window: PlacedWindow) async throws {
-        guard AXIsProcessTrusted() else { throw GlideError("Glide can't switch windows because Accessibility is off. The user can turn it on in Glide's Settings > Permissions.") }
-        guard !NeverTouch.blocks(pid: window.pid) else { throw GlideError("that app is on the list Glide never touches") }
+        guard AXAccess.hasControl else { throw GlideError(ControlPage.current.refusal("switch windows")) }
+        guard !NeverTouch.blocks(pid: window.pid) else { throw GlideError("that app is on the list of apps Glide must never touch") }
         let target = try MacWindow(pid: window.pid, at: window.frame)
         await target.focus()
         // Raising is a request; the app decides.
@@ -151,6 +151,7 @@ final class LiveSystem: NativeSystem {
 
     func clickChecked(_ element: UIElement) async throws {
         guard let gate, let ask else { throw GlideError("clicking needs the safety check, which is not connected here") }
+        let shown = desktop.frameBounds()
         if let why = await desktop.blocker(of: element.id, listed: element) { throw GlideError("not clicked because \(why)") }
         let click = Action.click(x: element.center.x, y: element.center.y, button: "left", count: 1, modifiers: [])
         try await gate.acting {
@@ -159,6 +160,8 @@ final class LiveSystem: NativeSystem {
             // A field's name is its placeholder ("Send a message"), not something a click on it does.
             let isField = ["text field", "text area", "search field", "combo box", "password field"].contains(element.role)
             try await gate.check(click, label: isField ? nil : element.name, ask: ask)
+            // Holding the Ask key while the question was open can have moved the frames to another display.
+            guard desktop.frameBounds() == shown else { throw GlideError("the display changed, so nothing was clicked") }
             try await desktop.perform(click)
         }
     }
@@ -170,7 +173,11 @@ final class LiveSystem: NativeSystem {
 
     func openURL(_ url: URL) async -> Bool {
         guard !NeverTouch.blocks(appAt: NSWorkspace.shared.urlForApplication(toOpen: url)) else { return false }
-        return await MainActor.run { NSWorkspace.shared.open(url) }
+        // The plain `open` waits on the main thread until the app has started.
+        return await SavedSpeech.firstAnswer(within: 10) { finish in
+            NSWorkspace.shared.open(url, configuration: NSWorkspace.OpenConfiguration()) { _, error in finish(error == nil) }
+            return {}
+        } ?? false
     }
 
     func frontmostBundleID() async -> String? {
@@ -201,7 +208,10 @@ final class LiveSystem: NativeSystem {
 
     func press(_ combo: String, layoutAware: Bool) async throws {
         if let why = NeverTouch.screenshotRefusal(combo) { throw GlideError(why) }
+        if AXAccess.controlGrant() == .someApps { throw GlideError(ControlPage.current.refusal("press keys", .someApps)) }
         let (code, flags) = try Keys.parse(combo, layout: layoutAware ? KeyboardLayout.current : nil)
+        // The checks before this can take a while in a slow app, and Stop must still win.
+        try Task.checkCancellation()
         await post(code, flags)
     }
 
@@ -215,19 +225,33 @@ final class LiveSystem: NativeSystem {
         }
     }
 
-    func spotlight(_ words: [String], limit: Int, within seconds: Double) async -> [String] {
-        await withCheckedContinuation { (done: CheckedContinuation<[String], Never>) in
+    /// Files whose name has every one of the words. Nil without words. NSMetadataQuery raises an exception, which ends
+    /// the app, for an "and" of fewer than two parts (crash of 29 Dec 2026).
+    static func filePredicate(_ words: [String]) -> NSPredicate? {
+        let parts = words.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.map {
+            NSPredicate(format: "%K CONTAINS[cd] %@ OR %K CONTAINS[cd] %@", NSMetadataItemDisplayNameKey, $0, NSMetadataItemFSNameKey, $0)
+        }
+        return parts.count > 1 ? NSCompoundPredicate(andPredicateWithSubpredicates: parts) : parts.first
+    }
+
+    func spotlight(_ words: [String], limit: Int, within seconds: Double) async -> [String]? {
+        await withCheckedContinuation { (done: CheckedContinuation<[String]?, Never>) in
             // NSMetadataQuery delivers on the run loop it started on.
             DispatchQueue.main.async {
+                guard let predicate = Self.filePredicate(words) else {
+                    done.resume(returning: [])
+                    return
+                }
                 let query = NSMetadataQuery()
                 query.searchScopes = [NSMetadataQueryUserHomeScope]
-                query.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: words.map {
-                    NSPredicate(format: "%K CONTAINS[cd] %@ OR %K CONTAINS[cd] %@", NSMetadataItemDisplayNameKey, $0, NSMetadataItemFSNameKey, $0)
-                })
+                do { try catching { query.predicate = predicate } } catch {
+                    done.resume(returning: nil)
+                    return
+                }
                 query.sortDescriptors = [NSSortDescriptor(key: "kMDItemLastUsedDate", ascending: false)]
                 var observer: NSObjectProtocol?
                 var finished = false
-                let finish = {
+                let finish = { (complete: Bool) in
                     guard !finished else { return }
                     finished = true
                     query.disableUpdates()
@@ -240,12 +264,12 @@ final class LiveSystem: NativeSystem {
                         else { continue }
                         paths.append(path)
                     }
-                    done.resume(returning: paths)
+                    done.resume(returning: complete || !paths.isEmpty ? paths : nil)
                 }
-                observer = NotificationCenter.default.addObserver(forName: .NSMetadataQueryDidFinishGathering, object: query, queue: .main) { _ in finish() }
+                observer = NotificationCenter.default.addObserver(forName: .NSMetadataQueryDidFinishGathering, object: query, queue: .main) { _ in finish(true) }
                 // Whatever has been gathered by then is the answer.
-                DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { finish() }
-                if !query.start() { finish() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { finish(false) }
+                if !query.start() { finish(false) }
             }
         }
     }

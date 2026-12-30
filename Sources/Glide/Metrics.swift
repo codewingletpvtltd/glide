@@ -18,6 +18,10 @@ struct TaskMetrics: Codable, Equatable {
     var output: Int
     /// Prompt size (fresh + cached input) of each model turn in order, to see context grow. Capped.
     var inputPerTurn: [Int]
+    var app: String? = glideVersion
+    /// Nil when no model was asked. The model is the one set for the request; nil also when the provider picks its own.
+    var provider: String?
+    var model: String?
 }
 
 /// Collects one task's numbers. Every time comes in as an argument so tests need no real clock.
@@ -26,6 +30,8 @@ struct MetricsBuilder {
 
     let began: Date
     let lane: String
+    var provider: String?
+    var model: String?
     private var firstAction: Date?
     private var acts = 0
     private var turnIDs: [String] = []
@@ -55,7 +61,8 @@ struct MetricsBuilder {
             firstActionSeconds: firstAction.map { max(0, $0.timeIntervalSince(began)) },
             doneSeconds: max(0, now.timeIntervalSince(began)), turns: turnIDs.count, acts: acts,
             input: tokens.input, cacheRead: tokens.cacheRead, cacheWrite: tokens.cacheWrite, output: tokens.output,
-            inputPerTurn: turnIDs.prefix(Self.maxTurnsKept).compactMap { turnInput[$0] })
+            inputPerTurn: turnIDs.prefix(Self.maxTurnsKept).compactMap { turnInput[$0] },
+            provider: provider, model: model)
     }
 
     /// A request answered without a model: no turns, no tokens.

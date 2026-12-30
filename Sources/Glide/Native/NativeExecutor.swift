@@ -11,7 +11,8 @@ protocol NativeSystem: AnyObject {
     /// A key combo posted to the system, not to an app. Layout-aware combos are matched by character.
     func press(_ combo: String, layoutAware: Bool) async throws
     /// Paths of files in the user's home whose names contain every word, most recently used first.
-    func spotlight(_ words: [String], limit: Int, within seconds: Double) async -> [String]
+    /// Nil when the search did not finish and had found nothing yet.
+    func spotlight(_ words: [String], limit: Int, within seconds: Double) async -> [String]?
     func fileExists(_ path: String) -> Bool
     /// Scrolls the pointer's display; positive is down. False when nothing on it moved.
     func scroll(dy: Double) async throws -> Bool
@@ -177,7 +178,10 @@ struct NativeExecutor {
         case .findFiles(let query):
             let words = query.split(whereSeparator: \.isWhitespace).map(String.init)
             guard !words.isEmpty else { return .failed("Say what the file is called.") }
-            return Self.found(query, paths: await system.spotlight(words, limit: 8, within: 2), home: NSHomeDirectory())
+            guard let paths = await system.spotlight(words, limit: 8, within: 2) else {
+                return .failed("The search did not finish in time, so the file may still be there.")
+            }
+            return Self.found(query, paths: paths, home: NSHomeDirectory())
         case .setVolume(let percent):
             let value = Self.clamp(percent)
             return await script("set volume output volume \(value)", failed: Self.noVolume) { _ in "Volume \(value)%" }
@@ -260,9 +264,12 @@ struct NativeExecutor {
             return .failed("There is no Settings page called \(pane). Known pages: \(SettingsPanes.names.joined(separator: ", ")).")
         }
         for id in ids {
+            // A stop must not open another page.
+            guard !Task.isCancelled else { return Self.failure(CancellationError()) }
             guard let url = URL(string: "x-apple.systempreferences:\(id)"), await system.openURL(url) else { continue }
             if await cameToFront(SettingsPanes.bundleID) { return NativeResult(ok: true, message: "Opened \(pane) settings") }
         }
+        guard !Task.isCancelled else { return Self.failure(CancellationError()) }
         return .failed("Could not open the \(pane) page of System Settings.")
     }
 
@@ -270,7 +277,8 @@ struct NativeExecutor {
         let end = Date().addingTimeInterval(settleTimeout)
         while true {
             if await system.frontmostBundleID() == bundle { return true }
-            if Date() >= end { return false }
+            // A cancelled sleep returns at once, so without this check the loop would spin.
+            if Date() >= end || Task.isCancelled { return false }
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
     }

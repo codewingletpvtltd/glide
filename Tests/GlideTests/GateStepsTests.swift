@@ -36,6 +36,41 @@ struct GateStepsTests {
         } catch { return (error as? GlideError)?.message ?? "\(error)" }
     }
 
+    // MARK: Why it asks
+
+    @Test(arguments: [
+        ("Pay now", "look around", false, false, AskReason.pay),
+        ("Send", "look around", false, false, "Your request didn't cover this send."),
+        ("Send", "look around", true, false, AskReason.careful),
+        ("Send", "write to Sam but don't send it", false, false, AskReason.heldBack),
+        ("Delete", "(heard hands-free) look around", false, false, AskReason.overheard),
+        ("Pay now", "(heard hands-free) look around", false, false, "This was heard hands-free. \(AskReason.pay)"),
+        ("Send", "look around", true, true, "A terminal agent asked for this, so Glide checks with you first."),
+        ("Pay now", "look around", true, true, "A terminal agent asked for this. \(AskReason.pay)"),
+    ])
+    func aQuestionComesWithItsReason(name: String, request: String, careful: Bool, outside: Bool, why: String) async throws {
+        let target = ActionTarget(app: "com.example.docs", role: "AXButton", names: [name])
+        let gate = SafetyGate(probe: { _ in target }, askBeforeSending: { careful }, blocksCodeApps: outside)
+        gate.begin(request: request)
+        var whys: [String?] = []
+        try await gate.check(click(), ask: { _ in whys.append(AskReason.current); return .yes })
+        #expect(whys == [why])
+        #expect(AskReason.current == nil)
+    }
+
+    /// "Do it now" for one step sends the whole request again.
+    @Test func aRequestDealtWithEarlierAllowsNothingButStillForbids() async {
+        let screen = Screen(ActionTarget(app: "com.example.docs", role: "AXButton", names: ["Send"]))
+        let asking = gate(screen, request: "send it to Neha")
+        #expect(await refused(asking, click(), screen) == nil && screen.asked.isEmpty)
+        let again = gate(screen, request: "send it to Neha")
+        again.revokeGrants()
+        #expect(await refused(again, click(), screen) == nil && screen.asked.count == 1)
+        let forbidden = gate(screen, unrestricted: true, request: "write to Neha but don't send it")
+        forbidden.revokeGrants()
+        #expect(await refused(forbidden, click(), screen) == nil && screen.asked.count == 2)
+    }
+
     // MARK: Dialogs
 
     private func button(_ name: String, in dialog: String) -> ActionTarget {
@@ -97,8 +132,26 @@ struct GateStepsTests {
     func lockLogOutAndForceQuitAreLeftToTheUser(combo: String) async throws {
         let screen = Screen(ActionTarget(app: "com.apple.Notes", role: "AXTextArea"))
         #expect(await refused(gate(screen), key(combo), screen) == TypedRules.sessionRefusal)
-        #expect(await refused(gate(screen, unrestricted: true), key(combo), screen) == TypedRules.sessionRefusal)
         #expect(screen.asked.isEmpty)
+        // Unrestricted asks before the log-out keys, and tells the model to go on without the others.
+        let logsOut = combo.contains("shift")
+        screen.answer = .no
+        let why = await refused(gate(screen, unrestricted: true), key(combo), screen)
+        #expect(logsOut ? why == Unattended.refusal(.no) : why?.contains("Carry on") == true)
+        #expect(screen.asked.count == (logsOut ? 1 : 0))
+    }
+
+    /// The words of the request were enough when it was given; the choice made since is stricter.
+    @Test func switchingToCarefulStopsASendTheRequestAllowed() async throws {
+        let screen = Screen(send)
+        var careful = false
+        let gate = SafetyGate(probe: { _ in screen.target }, askBeforeSending: { careful }, ultraFree: { false }, unrestricted: { false })
+        gate.begin(request: "send it to Sam")
+        careful = true
+        screen.answer = .no
+        #expect(await refused(gate, click(), screen) != nil && screen.asked.count == 1)
+        gate.userApproved("Send this to Sam")
+        #expect(await refused(gate, click(), screen) == nil && screen.asked.count == 1, "a yes on a card still counts")
     }
 
     @Test(arguments: ["cmd+q", "cmd+w", "escape", "cmd+option+q", "ctrl+q"])
@@ -310,6 +363,35 @@ struct GateStepsTests {
         screen.target = ActionTarget(app: "com.example.chat", role: "AXWindow", names: ["Send"])
         try await gate(screen).check(.drag(x: 10, y: 10, toX: 14, toY: 13), ask: screen.ask)
         #expect(screen.asked.count == 2)
+    }
+
+    @Test func droppingOnTheTrashAsksLikeADelete() async throws {
+        let file = ActionTarget(app: "com.apple.finder", role: "AXImage", names: ["thesis.docx"])
+        let trash = ActionTarget(app: "com.apple.dock", role: "AXDockItem", subrole: "AXTrashDockItem", names: ["Bin"])
+        for (request, asked) in [("tidy up", 1), ("delete the old thesis", 0)] {
+            let gate = SafetyGate(probe: { if case .click(let x, _, _, _, _) = $0, x < 50 { file } else { trash } }, askBeforeSending: { false })
+            gate.begin(request: request)
+            var count = 0
+            try await gate.check(.drag(x: 10, y: 10, toX: 300, toY: 10), ask: { _ in count += 1; return .yes })
+            #expect(count == asked, "\(request)")
+        }
+    }
+
+    @Test func openingAScriptInFinderAsksLikeTheOpenStep() async throws {
+        let screen = Screen(ActionTarget(app: "com.apple.finder", role: "AXImage", names: ["setup.command"]))
+        let open = Action.click(x: 1, y: 1, button: "left", count: 2, modifiers: [])
+        try await gate(screen).check(click(), ask: screen.ask)
+        #expect(screen.asked.isEmpty)
+        try await gate(screen).check(open, ask: screen.ask)
+        #expect(screen.asked == ["Open “setup.command”?"])
+        for keys in ["cmd+o", "command+o", "meta+down", "cmd + o"] {
+            screen.asked = []
+            try await gate(screen).check(.key(keys, times: 1), ask: screen.ask)
+            #expect(screen.asked.count == 1, "\(keys)")
+        }
+        screen.target?.names = ["notes.pdf"]
+        try await gate(screen).check(open, ask: screen.ask)
+        #expect(screen.asked.count == 1)
     }
 
     @Test func aDragFromAButtonToSomewhereElseDoesNotAsk() async throws {

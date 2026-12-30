@@ -86,6 +86,18 @@ struct TextInsertTests {
         #expect(b.string(forType: .string) == "what I had copied")
     }
 
+    @Test func aPastedPasswordIsMarkedForClipboardManagers() async {
+        for secret in [true, false] {
+            let b = board()
+            var marked = false
+            await TextInsert.insert("dictated", plan: .paste, secret: secret, pasteboard: b) {
+                marked = b.types?.contains(Clipboard.concealed) == true
+                return true
+            }
+            #expect(marked == secret)
+        }
+    }
+
     @Test func twoPastesInARowStillGiveTheUsersClipboardBack() async throws {
         let b = board()
         await TextInsert.insert("first", plan: .paste, pasteboard: b) { true }
@@ -173,6 +185,7 @@ struct DictateTests {
         let ui = ScreenUI(desktop: MacDesktop(), headless: true)
         let typing: Dictate
         var inserted: [TextInsert.Plan] = []
+        var secrets: [Bool] = []
         var ended = 0
         var front: pid_t = 100
         /// Set to hold the words back until it is cleared.
@@ -184,6 +197,8 @@ struct DictateTests {
             typing.opensBluetooth = { false }
             typing.modelNotice = { nil }
             typing.keyIsDown = { true }
+            // The Mac the tests run on may be locked.
+            typing.sessionUsable = { true }
             typing.focus = { nil }
             typing.onEnd = { [unowned self] in self.ended += 1 }
             typing.frontApp = { [unowned self] in self.front }
@@ -191,8 +206,9 @@ struct DictateTests {
                 await self.wait { !self.slow }
                 return "hello there"
             }
-            typing.insert = { [unowned self] _, plan in
+            typing.insert = { [unowned self] _, plan, secret in
                 self.inserted.append(plan)
+                self.secrets.append(secret)
                 return plan
             }
         }
@@ -256,9 +272,41 @@ struct DictateTests {
     @Test func aClickRightAfterTheKeyIsAShortcutNotSpeech() {
         let s = Session()
         s.hold()
-        s.typing.mouseDown()
+        s.typing.otherInput()
         #expect(!s.typing.busy)
         #expect(s.inserted.isEmpty)
+    }
+
+    @Test func aStrayKeyInALongDictationKeepsItButEscDoesNot() async {
+        let s = Session()
+        s.hold()
+        try? await Task.sleep(nanoseconds: 550_000_000)
+        s.typing.otherInput()
+        #expect(s.typing.busy)
+        s.typing.otherInput(escape: true)
+        #expect(!s.typing.busy)
+        #expect(s.inserted.isEmpty)
+    }
+
+    @Test func holdingTheKeyWhileTheLastWordsAreWorkedOutIsAnswered() async {
+        let s = Session()
+        var beeps = 0
+        s.typing.beep = { beeps += 1 }
+        s.slow = true
+        s.hold()
+        s.letGo()
+        s.typing.keyIsDown = { false }
+        s.hold()
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        #expect(beeps == 0, "a character typed with the key")
+        s.typing.keyIsDown = { true }
+        s.hold()
+        await s.wait { beeps > 0 }
+        #expect(beeps == 1)
+        #expect(s.typing.busy, "the last words still arrive")
+        s.slow = false
+        await s.wait { !s.inserted.isEmpty }
+        #expect(s.inserted.count == 1)
     }
 
     @Test func escWhileTheWordsAreWorkedOutDropsThem() async {
@@ -285,6 +333,23 @@ struct DictateTests {
         s.slow = false
         await s.wait { !s.inserted.isEmpty }
         #expect(s.inserted == [.copy])
+    }
+
+    @Test func aPassphraseNeverReachesTheCleanUp() async {
+        for secure in [true, false] {
+            let s = Session()
+            var cleaned = 0
+            s.typing.focus = { TextInsert.Focus(role: "AXTextField", secure: secure) }
+            s.typing.cleanUp = { text, _, _ in
+                cleaned += 1
+                return (text, .notNeeded)
+            }
+            s.hold()
+            s.letGo()
+            await s.wait { !s.inserted.isEmpty }
+            #expect(cleaned == (secure ? 0 : 1))
+            #expect(s.secrets == [secure])
+        }
     }
 
     /// The field is read off the main thread, so all of this can change while the app takes its time to answer.
@@ -333,7 +398,7 @@ struct DictateTests {
         s.typing.opensBluetooth = { true }
         s.typing.openMicrophone = { opened += 1 }
         s.hold()
-        s.typing.mouseDown()
+        s.typing.otherInput()
         s.typing.keyChanged(down: false, at: ProcessInfo.processInfo.systemUptime)
         try? await Task.sleep(nanoseconds: 500_000_000)
         #expect(opened == 0)
@@ -407,6 +472,17 @@ struct DictateTests {
         await s.wait { !s.inserted.isEmpty }
         #expect(s.inserted == [.copy])
         #expect(s.typing.lastText == "found it")
+    }
+
+    @Test func aDictationLogsHowLongEachPartTook() async {
+        let s = Session()
+        // Its own lines: the log on disk is shared with every other test, and drops its oldest lines.
+        var logged: [String] = []
+        s.typing.log = { logged.append($0) }
+        s.lock()
+        s.typing.finishNow()
+        await s.wait { !logged.isEmpty }
+        #expect(logged.count == 1 && logged.allSatisfy { $0.hasPrefix("timing: dictation transcribed") && !$0.contains("hello there") })
     }
 
     @Test func textWithALineBreakIsNotPastedIntoATerminal() async {
@@ -507,6 +583,21 @@ struct DictationCleanUpTests {
         #expect(resting.text == said && resting.cleanUp == .failed)
         let off = await Dictate.finalText(said, warm: nil, cleanup: false, resting: false, words: "")
         #expect(off.cleanUp == .notNeeded)
+    }
+
+    @Test func aShortDictationWaitsLessForTheAI() async {
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let slow = TextPolish(cleanup: true) {
+            _ = release.wait(timeout: .now() + 30)
+            throw GlideError("none")
+        }
+        let said = "um please send it to the team"
+        let start = Date()
+        let done = await Dictate.finalText(said, warm: slow, cleanup: true, resting: false, words: "")
+        #expect(done.text == said && done.cleanUp == .failed)
+        #expect(Date().timeIntervalSince(start) < 6)
+        #expect(TextPolish.wait(for: String(repeating: "a", count: 5_000)) == TextPolish.longestWait)
     }
 
     @Test func hindiIsStillReadableWithoutTheAI() async {
@@ -636,5 +727,53 @@ struct DictateMicrophoneTests {
         typing.begin()
         #expect(calls == ["hands-free stopped", "microphone opened"] + (fails ? ["hands-free resumed"] : []))
         typing.makeWay()
+    }
+}
+
+struct DoubleTapTests {
+    @Test func twoQuickTapsFireOnce() {
+        var t = DoubleTap()
+        #expect(t.key(down: true, alone: true, at: 0) == false)
+        #expect(t.key(down: false, alone: true, at: 0.1) == false)
+        #expect(t.key(down: true, alone: true, at: 0.3) == false)
+        #expect(t.key(down: false, alone: true, at: 0.4) == true)
+        #expect(t.key(down: true, alone: true, at: 0.5) == false)
+        #expect(t.key(down: false, alone: true, at: 0.6) == false)
+    }
+
+    @Test func aSlowSecondTapOrALongHoldDoesNotFire() {
+        var slow = DoubleTap()
+        _ = slow.key(down: true, alone: true, at: 0)
+        _ = slow.key(down: false, alone: true, at: 0.1)
+        _ = slow.key(down: true, alone: true, at: 0.6)
+        #expect(slow.key(down: false, alone: true, at: 0.7) == false)
+
+        var held = DoubleTap()
+        _ = held.key(down: true, alone: true, at: 0)
+        _ = held.key(down: false, alone: true, at: 0.1)
+        _ = held.key(down: true, alone: true, at: 0.2)
+        #expect(held.key(down: false, alone: true, at: 0.9) == false)
+    }
+
+    @Test func anotherKeyModifierOrClickBetweenStartsOver() {
+        var shortcut = DoubleTap()
+        _ = shortcut.key(down: true, alone: true, at: 0)
+        shortcut.otherInput()
+        _ = shortcut.key(down: false, alone: true, at: 0.1)
+        _ = shortcut.key(down: true, alone: true, at: 0.2)
+        #expect(shortcut.key(down: false, alone: true, at: 0.3) == false)
+
+        var between = DoubleTap()
+        _ = between.key(down: true, alone: true, at: 0)
+        _ = between.key(down: false, alone: true, at: 0.1)
+        between.otherInput()
+        _ = between.key(down: true, alone: true, at: 0.2)
+        #expect(between.key(down: false, alone: true, at: 0.3) == false)
+
+        var withShift = DoubleTap()
+        _ = withShift.key(down: true, alone: true, at: 0)
+        _ = withShift.key(down: false, alone: true, at: 0.1)
+        _ = withShift.key(down: true, alone: false, at: 0.2)
+        #expect(withShift.key(down: false, alone: true, at: 0.3) == false)
     }
 }

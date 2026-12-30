@@ -76,6 +76,13 @@ extension NativeAction {
             let value = (args[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return value.isEmpty ? nil : value
         }
+        // Some models send "false" and "40" as text. Read as missing, "false" would mute.
+        func flag(_ key: String) throws -> Bool? {
+            guard let given = args[key], !(given is NSNull), !(given is String && text(key) == nil) else { return nil }
+            if let value = given as? Bool ?? text(key).flatMap({ Bool($0.lowercased()) }) { return value }
+            throw GlideError("'\(key)' must be true or false")
+        }
+        func number(_ key: String) -> Int? { (args[key] as? NSNumber)?.intValue ?? text(key).flatMap { Int($0) } }
         switch args["do"] as? String ?? "" {
         case "open":
             guard let target = text("target") else { throw GlideError("'open' needs a target") }
@@ -87,11 +94,11 @@ extension NativeAction {
             guard let query = text("query") ?? text("target") else { throw GlideError("'find' needs a query") }
             return .findFiles(query: query)
         case "volume":
-            if let value = args["value"] as? NSNumber { return .setVolume(percent: value.intValue) }
-            if let change = args["change"] as? NSNumber { return .changeVolume(delta: change.intValue) }
+            if let value = number("value") { return .setVolume(percent: value) }
+            if let change = number("change") { return .changeVolume(delta: change) }
             throw GlideError("'volume' needs a value (0-100) or a change (like -10)")
-        case "mute": return .mute(args["value"] as? Bool ?? true)
-        case "dark_mode": return .darkMode(args["value"] as? Bool)
+        case "mute": return .mute(try flag("value") ?? true)
+        case "dark_mode": return .darkMode(try flag("value"))
         case "lock": return .lockScreen
         case "sleep_display": return .sleepDisplay
         case "screenshot": return .screenshot(selection: args["selection"] as? Bool ?? false)

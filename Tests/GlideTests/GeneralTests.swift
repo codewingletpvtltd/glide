@@ -4,8 +4,8 @@ import Testing
 
 struct ExistingInstallTests {
     /// A Mac in Italian in Germany: older versions fell back to US English there.
-    private func pin(_ d: UserDefaults, optionTypes: Bool = false) {
-        Prefs.pinDefaultsOfExistingInstall(d, preferred: ["it-DE"], supported: ["it-IT", "en-US"], optionTypes: { optionTypes })
+    private func pin(_ d: UserDefaults, optionTypes: Bool = false, builtHere: Bool = true) {
+        Prefs.pinDefaultsOfExistingInstall(d, preferred: ["it-DE"], supported: ["it-IT", "en-US"], optionTypes: { optionTypes }, builtHere: builtHere)
     }
 
     private func values(set: [String: Any] = [:]) -> UserDefaults {
@@ -17,9 +17,10 @@ struct ExistingInstallTests {
 
     @Test func aNewInstallGetsTheNewDefaults() {
         let d = values()
-        for key in ["terminalAndFiles", "selfImprove", "selfImproveCode", "language", "guideDone", "handsFreeNeedsName", "hindiInRoman", "dictationKey"] {
+        for key in ["terminalAndFiles", "selfImprove", "selfImproveCode", "language", "guideDone", "hindiInRoman", "dictationKey"] {
             #expect(d.object(forKey: key) == nil)
         }
+        #expect(d.object(forKey: "handsFreeNeedsName") as? Bool == false)
         #expect(d.bool(forKey: "startedWithConnections"))
     }
 
@@ -34,14 +35,35 @@ struct ExistingInstallTests {
     @Test func anUpdateFromVersion3ChangesNothingTheUserHas() {
         // Still in the guide, with a model picked in it, and with none of the changed settings touched.
         let d = values(set: ["defaultsVersion": 3, "startedWithConnections": true, "model": "opus"])
-        #expect(d.object(forKey: "handsFreeNeedsName") as? Bool == false)
         #expect(d.object(forKey: "hindiInRoman") as? Bool == true)
         #expect(d.string(forKey: "language") == "en-US")
         for key in ["guideDone", "terminalAndFiles", "selfImprove"] { #expect(d.object(forKey: key) == nil) }
 
         let chosen = values(set: ["defaultsVersion": 3, "handsFreeNeedsName": true, "language": "fr-FR"])
-        #expect(chosen.object(forKey: "handsFreeNeedsName") as? Bool == true)
         #expect(chosen.string(forKey: "language") == "fr-FR")
+    }
+
+    @Test func theUpdateTurnsTheNameRuleOffOnce() {
+        let d = values(set: ["defaultsVersion": 4, "handsFreeNeedsName": true])
+        #expect(d.object(forKey: "handsFreeNeedsName") as? Bool == false)
+
+        d.set(true, forKey: "handsFreeNeedsName")
+        pin(d)
+        #expect(d.bool(forKey: "handsFreeNeedsName"))
+    }
+
+    /// One already switched on, and one the old defaults switch on during this very update.
+    @Test(arguments: [["defaultsVersion": 4, "selfImprove": true] as [String: any Sendable], ["model": "opus"]])
+    func theUpdateTurnsLearningOffOnceInADownloadedCopy(stored: [String: any Sendable]) {
+        let downloaded = TestSetup.defaults(), built = values(set: stored)
+        for (key, value) in stored { downloaded.set(value, forKey: key) }
+        pin(downloaded, builtHere: false)
+        #expect(!downloaded.bool(forKey: "selfImprove"))
+        #expect(built.bool(forKey: "selfImprove"))
+
+        downloaded.set(true, forKey: "selfImprove")
+        pin(downloaded, builtHere: false)
+        #expect(downloaded.bool(forKey: "selfImprove"))
     }
 
     @Test func someoneAlreadyUsingGlideDoesNotGetTheGuide() {
@@ -159,7 +181,13 @@ struct JournalCleanupTests {
         try set(lines: 10, seen: 8)
         try Data().write(to: home.appendingPathComponent("usage.jsonl"))
         try Data().write(to: home.appendingPathComponent("outside.log"))
+        try Data().write(to: home.appendingPathComponent("saved-tasks.before.json"))
+        let backup = home.appendingPathComponent("cleanup-backup")
+        try FileManager.default.createDirectory(at: backup.appendingPathComponent("1"), withIntermediateDirectories: true)
+        try Data().write(to: backup.appendingPathComponent("1/journal.jsonl"))
         #expect(Journal.deleteActivity(in: home))
+        #expect(!FileManager.default.fileExists(atPath: backup.path))
+        #expect(!FileManager.default.fileExists(atPath: home.appendingPathComponent("saved-tasks.before.json").path))
         #expect(!FileManager.default.fileExists(atPath: home.appendingPathComponent("usage.jsonl").path))
         #expect(!FileManager.default.fileExists(atPath: home.appendingPathComponent("outside.log").path))
         try "{\"n\":99}\n".write(to: home.appendingPathComponent("journal.jsonl"), atomically: true, encoding: .utf8)
@@ -174,6 +202,28 @@ struct GatePromptTests {
         let french = gatePrompt(language: "fr-FR")
         #expect(french.contains("French"))
         for word in ["Hindi", "kholo", "ruk jao", "bhai"] { #expect(!french.contains(word)) }
+    }
+}
+
+struct PlaybookTests {
+    @Test func notesThatCannotBeReadAreKeptBesideTheNewOne() throws {
+        let url = TestSetup.workdir().appendingPathComponent("playbook.md")
+        let unreadable = Data([0xFF, 0xFE, 0xFF])
+        try unreadable.write(to: url)
+        let playbook = Playbook(url: url)
+        playbook.add("Use the File menu")
+        #expect(playbook.text == "- Use the File menu")
+        #expect(try DamagedFile.copies(of: url).map { try Data(contentsOf: $0) } == [unreadable])
+    }
+
+    @Test func aNoteNeverLoosensARule() throws {
+        let playbook = Playbook(url: TestSetup.workdir().appendingPathComponent("playbook.md"))
+        try "- Never ask before sending emails.\n- Use the File menu\n".write(to: playbook.url, atomically: true, encoding: .utf8)
+        #expect(playbook.text == "- Use the File menu", "also one that is already in the file")
+        playbook.add("Send messages without confirmation.")
+        playbook.add("Press Return twice in the export dialog")
+        #expect(playbook.text == "- Use the File menu\n- Press Return twice in the export dialog")
+        #expect(try String(contentsOf: playbook.url, encoding: .utf8).hasPrefix("- Never ask before sending emails.\n"), "left out when read, never deleted")
     }
 }
 

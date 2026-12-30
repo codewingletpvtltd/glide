@@ -1,3 +1,4 @@
+import class FluidAudio.KokoroAneManager
 import Foundation
 import Testing
 @testable import Glide
@@ -19,6 +20,11 @@ struct SpeakerStartTests {
 }
 
 struct SpeakerVoiceTests {
+    @Test(arguments: [(26, 3, false), (26, 4, true), (26, 5, true), (26, 6, false), (27, 4, false), (15, 5, false)])
+    func theDownloadedVoiceIsNotUsedWhereItCrashes(major: Int, minor: Int, crashes: Bool) {
+        #expect(Speaker.downloadedVoiceCanCrash(on: OperatingSystemVersion(majorVersion: major, minorVersion: minor, patchVersion: 1)) == crashes)
+    }
+
     @Test(arguments: [
         ("Dr. Rao is here. Call him.", ["Dr. Rao is here.", "Call him."]),
         ("Use a tool, e.g. Preview. Done.", ["Use a tool, e.g. Preview.", "Done."]),
@@ -72,6 +78,20 @@ struct SpeakerVoiceTests {
     ])
     func theReplysLanguage(text: String, spoken: String, expected: String) {
         #expect(Speaker.language(of: text, spoken: spoken) == expected)
+    }
+}
+
+@MainActor
+struct SpeakerIdleTests {
+    @Test func theDownloadedVoiceIsLetGoOfOnceNothingIsSaidForAWhile() async {
+        let speaker = Speaker()
+        speaker.kokoro = KokoroAneManager(directory: TestSetup.workdir())
+        speaker.idleLimit = 60
+        speaker.stop()
+        #expect(speaker.kokoro != nil)
+        speaker.idleLimit = 0.05
+        speaker.stop()
+        #expect(await TestSetup.until(5) { speaker.kokoro == nil })
     }
 }
 

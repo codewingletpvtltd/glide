@@ -110,7 +110,7 @@ private final class FakeSystem: NativeSystem {
     /// The settings page id after which System Settings comes to the front.
     var frontAfter: String?
     var output: String? = ""
-    var found: [String] = []
+    var found: [String]? = []
 
     var openError: Error?
 
@@ -130,7 +130,7 @@ private final class FakeSystem: NativeSystem {
         return output
     }
     func press(_ combo: String, layoutAware: Bool) async throws { keys.append(combo) }
-    func spotlight(_ words: [String], limit: Int, within seconds: Double) async -> [String] { found }
+    func spotlight(_ words: [String], limit: Int, within seconds: Double) async -> [String]? { found }
     func fileExists(_ path: String) -> Bool { false }
 }
 
@@ -158,6 +158,22 @@ struct NativeExecutorTests {
         #expect(await executor(system).run(.settingsPane("sound")).ok == false)
         #expect(system.urls.count == 2)
         #expect(await executor(system).run(.settingsPane("not a page")).ok == false)
+    }
+
+    @Test func aFileSearchThatRanOutOfTimeIsNotAnEmptyAnswer() async {
+        let system = FakeSystem()
+        system.found = nil
+        let result = await executor(system).run(.findFiles(query: "budget"))
+        #expect(!result.ok && result.message.contains("did not finish"))
+    }
+
+    @Test func aStopOpensNoSecondSettingsPage() async {
+        let system = FakeSystem()
+        let opening = Task { await NativeExecutor(system: system, settleTimeout: 5).run(.settingsPane("sound")) }
+        #expect(await TestSetup.until(5) { !system.urls.isEmpty })
+        opening.cancel()
+        #expect(await opening.value.message == "Stopped")
+        #expect(system.urls.count == 1)
     }
 
     @Test(arguments: [(150, 100), (-5, 0), (40, 40)])
@@ -213,12 +229,32 @@ struct NativeExecutorTests {
         #expect(NativeExecutor.found("x", paths: [], home: "/Users/a").detail.isEmpty)
     }
 
+    /// Spotlight raises an exception for a question it does not accept, which would end the app.
+    @Test(arguments: [["budget"], ["budget", "2026"], ["a", "b", "c"], ["\"budget\""], ["it's"], ["100%"], ["%@"], ["*"], ["\\"], ["(x)", "||"],
+                      ["ગુજરાતી"], ["日本", "語"], [" ", "budget"]])
+    func spotlightAcceptsAnyWords(_ words: [String]) throws {
+        let predicate = try #require(LiveSystem.filePredicate(words))
+        let query = NSMetadataQuery()
+        // Only with a place to search is the question checked at once.
+        query.searchScopes = [NSMetadataQueryUserHomeScope]
+        try catching { query.predicate = predicate }
+    }
+
+    @Test func aFileSearchWithoutWordsAsksNothing() {
+        #expect(LiveSystem.filePredicate([]) == nil && LiveSystem.filePredicate(["", " \n"]) == nil)
+    }
+
     @Test func toolInputBecomesActions() throws {
         #expect(try NativeAction.fromTool(["do": "open", "target": "Orbit"]) == .open(target: "Orbit"))
         #expect(try NativeAction.fromTool(["do": "settings", "target": "Wi-Fi"]) == .settingsPane("wifi"))
         #expect(try NativeAction.fromTool(["do": "settings"]) == .open(target: "System Settings"))
         #expect(try NativeAction.fromTool(["do": "volume", "change": -10]) == .changeVolume(delta: -10))
         #expect(try NativeAction.fromTool(["do": "dark_mode"]) == .darkMode(nil))
+        #expect(try NativeAction.fromTool(["do": "mute", "value": "false"]) == .mute(false))
+        #expect(try NativeAction.fromTool(["do": "dark_mode", "value": "True"]) == .darkMode(true))
+        #expect(try NativeAction.fromTool(["do": "dark_mode", "value": ""]) == .darkMode(nil))
+        #expect(try NativeAction.fromTool(["do": "volume", "value": "40"]) == .setVolume(percent: 40))
+        #expect(throws: GlideError.self) { try NativeAction.fromTool(["do": "mute", "value": "quiet"]) }
         #expect(try NativeAction.fromTool(["do": "media", "value": "next"]) == .media(.next))
         #expect(throws: GlideError.self) { try NativeAction.fromTool(["do": "media", "value": "play"]) }
         #expect(throws: GlideError.self) { try NativeAction.fromTool(["do": "empty_trash"]) }

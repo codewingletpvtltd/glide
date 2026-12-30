@@ -91,7 +91,12 @@ final class Speaker: NSObject, AVAudioPlayerDelegate, AVSpeechSynthesizerDelegat
     private var audio = DispatchQueue(label: "glide.speaker")
     private static let startLimit: TimeInterval = 3
     private var job: Task<Void, Never>?
-    private var kokoro: KokoroAneManager?
+    /// Its word list and models take tens of megabytes, so it is let go of after `idleLimit` seconds without speech.
+    var kokoro: KokoroAneManager?
+    /// Tells a voice still loading that it was given up or deleted meanwhile.
+    private var timesForgotten = 0
+    var idleLimit: TimeInterval = 600
+    private var idle: Task<Void, Never>?
 
     /// What to say for a finished request, or nil to stay quiet: Glide only talks back to someone who talked
     /// to it, and only when there is an answer or a question. "Done" after an action is noise.
@@ -220,7 +225,16 @@ final class Speaker: NSObject, AVAudioPlayerDelegate, AVSpeechSynthesizerDelegat
         }
     }
 
+    /// Making speech with the downloaded voice can crash inside Apple's code there, and take the whole app with it.
+    /// FluidAudio knows this (`KokoroAneManager.isBnnsCrashProneOS`) but only logs a warning.
+    nonisolated static func downloadedVoiceCanCrash(on system: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) -> Bool {
+        system.majorVersion == 26 && (4...5).contains(system.minorVersion)
+    }
+
     static func download(into folder: URL) async throws {
+        guard !downloadedVoiceCanCrash() else {
+            throw GlideError("This voice can crash Glide on this version of macOS. Update macOS to 26.6 or later, then try again.")
+        }
         let manager = KokoroAneManager(directory: folder)
         try await manager.initialize()
         _ = try await manager.synthesize(text: "Ready.")
@@ -228,6 +242,7 @@ final class Speaker: NSObject, AVAudioPlayerDelegate, AVSpeechSynthesizerDelegat
 
     func forget() {
         kokoro = nil
+        timesForgotten += 1
         ahead.drop()
         // The rest of a reply being read would download the deleted voice again.
         useKokoro = false
@@ -238,11 +253,13 @@ final class Speaker: NSObject, AVAudioPlayerDelegate, AVSpeechSynthesizerDelegat
         halt()
         queue = Self.sentences(in: text)
         guard !queue.isEmpty else { return stop() }
+        idle?.cancel()
         if Date().timeIntervalSince(lastSpokeAt) >= 8 { spoken = "" }
         // The downloaded voice reads English; anything in another script goes to macOS.
-        let english = text.unicodeScalars.allSatisfy { $0.value < 0x250 || (0x2000...0x206F).contains($0.value) }
+        // Only letters tell: an emoji or a currency sign is no other script.
+        let english = text.unicodeScalars.allSatisfy { $0.value < 0x250 || !$0.properties.isAlphabetic }
         replyLanguage = Self.language(of: text, spoken: Prefs.language)
-        useKokoro = SpeechModelStore.shared.selectedVoice == .kokoro && english && replyLanguage == "en"
+        useKokoro = SpeechModelStore.shared.selectedVoice == .kokoro && english && replyLanguage == "en" && !Self.downloadedVoiceCanCrash()
         speaking = true
         playNext()
     }
@@ -269,6 +286,11 @@ final class Speaker: NSObject, AVAudioPlayerDelegate, AVSpeechSynthesizerDelegat
         halt()
         ahead.drop()
         speaking = false
+        idle?.cancel()
+        idle = Task { [weak self, idleLimit] in
+            guard (try? await Task.sleep(for: .seconds(idleLimit))) != nil, let self, !self.speaking else { return }
+            self.kokoro = nil
+        }
     }
 
     private func halt() {
@@ -299,8 +321,14 @@ final class Speaker: NSObject, AVAudioPlayerDelegate, AVSpeechSynthesizerDelegat
 
     private func synthesize(_ sentence: String) async throws -> Data {
         if let kokoro { return try await kokoro.synthesize(text: sentence) }
-        let manager = KokoroAneManager(directory: SpeechModelStore.shared.folder(.kokoro))
+        let store = SpeechModelStore.shared, folder = store.folder(.kokoro), before = timesForgotten
+        let manager = KokoroAneManager(directory: folder)
         try await manager.initialize()
+        guard before == timesForgotten else {
+            // Loading downloads what is missing, so a voice deleted meanwhile is back on disk.
+            if store.state(.kokoro) == .notInstalled { try? FileManager.default.removeItem(at: folder) }
+            throw GlideError("another voice was picked")
+        }
         kokoro = manager
         return try await manager.synthesize(text: sentence)
     }

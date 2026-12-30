@@ -71,8 +71,12 @@ enum Codex {
         guard let rows = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [[String: Any]] else { return nil }
         var found: [String: Bool] = [:]
         for row in rows {
-            guard let name = row["name"] as? String, !name.isEmpty, name.unicodeScalars.allSatisfy(plain.contains) else { return nil }
-            found[name] = row["enabled"] as? Bool ?? true
+            let on = row["enabled"] as? Bool ?? true
+            guard let name = row["name"] as? String, !name.isEmpty, name.unicodeScalars.allSatisfy(plain.contains) else {
+                guard on else { continue }
+                return nil
+            }
+            found[name] = on
         }
         return found
     }
@@ -652,6 +656,7 @@ final class CodexLink {
             guard failure == nil else { return [.fail(failure ?? "")] }
             return [.send(["method": "initialized", "params": [String: Any]()]), ask("account/read", ["refreshToken": false], .account)]
         case .account:
+            if let failure { return [.fail(failure)] }
             // An API key would be charged per request, which is not the plan that was chosen.
             guard (result?["account"] as? [String: Any])?["type"] as? String == "chatgpt" else {
                 return [.fail(FriendlyError.codexSignedOut)]

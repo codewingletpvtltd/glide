@@ -9,6 +9,19 @@ final class ActionLog {
     private var entries: [[String: Any]] = []
     /// Pictures and element-list lines handed to the model, to compare tasks with and without element control.
     private var sent = (frames: 0, tableLines: 0)
+    /// Hashes only: the journal takes such text out of its lines, and the password itself is not kept here.
+    private var typedInPasswordFields: Set<Int> = []
+
+    func typedInPasswordField(_ text: String) {
+        lock.withLock {
+            if typedInPasswordFields.count >= 500 { typedInPasswordFields.removeAll() }
+            typedInPasswordFields.insert(text.hashValue)
+        }
+    }
+
+    func wasTypedInPasswordField(_ text: String) -> Bool {
+        lock.withLock { typedInPasswordFields.contains(text.hashValue) }
+    }
 
     func sent(frames: Int, tableLines: Int) {
         lock.withLock {
@@ -26,7 +39,7 @@ final class ActionLog {
 
     func add(_ action: String, ok: Bool, since start: Date, note: String?) {
         var entry: [String: Any] = ["action": action, "ok": ok, "ms": Int(Date().timeIntervalSince(start) * 1000)]
-        if let note { entry["note"] = String(note.prefix(300)) }
+        if let note { entry["note"] = String(Redact.clean(note).prefix(300)) }
         lock.withLock {
             if entries.count < 300 { entries.append(entry) }
         }
@@ -304,7 +317,7 @@ final class CarefulDesktop: Desktop {
     private let base: Desktop
     private let lock = NSLock()
     /// The shortcut that was expected to open or focus something and visibly did nothing.
-    private var deadShortcut: String?
+    private var deadShortcut: (combo: String, at: Date)?
     /// Whether anything has been done since the agent last saw the screen.
     private var actedSinceFrame = false
     /// The last action that failed, and how many times in a row it has.
@@ -335,6 +348,8 @@ final class CarefulDesktop: Desktop {
     func captureGeneration() -> Int { base.captureGeneration() }
     func refusal(for action: Action) async -> String? { await base.refusal(for: action) }
     func focusLanded(x: Double, y: Double) async -> Bool { await base.focusLanded(x: x, y: y) }
+    func takeKeyboardFromGlide() async throws { try await base.takeKeyboardFromGlide() }
+    func addressBarHasKeyboard() async -> Bool? { await base.addressBarHasKeyboard() }
     func fieldValue(of id: Int) async -> String? { await base.fieldValue(of: id) }
     func select(_ range: NSRange, in id: Int) async throws {
         try await logged("select text") { try await base.select(range, in: id) }
@@ -366,9 +381,11 @@ final class CarefulDesktop: Desktop {
         let start = Date()
         let name = Self.describe(action)
         let exact = String(describing: action)
+        var wasTried = true
         do {
             // Only for a while: the same step in a later task deserves a fresh try.
             if let f = lock.withLock({ failing }), f.action == exact, f.times >= 2, Date().timeIntervalSince(f.at) < 60 {
+                wasTried = false
                 throw GlideError("This exact step has already failed twice in a row, so it was not tried again. Get there a different way, or tell the user what is blocking you.")
             }
             let skipRepeats: Bool
@@ -391,7 +408,7 @@ final class CarefulDesktop: Desktop {
             ActionLog.shared.add(name, ok: true, since: start, note: note)
         } catch {
             Routines.shared.performed(action, ok: false)
-            if !(error is CancellationError) {
+            if wasTried, !(error is CancellationError) {
                 lock.withLock { failing = (exact, failing?.action == exact ? (failing?.times ?? 0) + 1 : 1, Date()) }
             }
             ActionLog.shared.add(name, ok: false, since: start, note: error is CancellationError ? "stopped" : error.localizedDescription)
@@ -465,8 +482,8 @@ final class CarefulDesktop: Desktop {
             let before = try? await snapshot()
             try await base.perform(action)
             guard let before else { return nil }
-            let changed = await changes(since: before, within: 0.9)
-            lock.withLock { deadShortcut = changed ? nil : combo }
+            let changed = try await opened(by: action, combo, since: before)
+            lock.withLock { deadShortcut = changed ? nil : (combo, Date()) }
             return changed ? nil : "nothing changed on screen"
         case let .key(combo, _) where Self.entersText(combo):
             try refuseIfNothingOpened()
@@ -481,6 +498,28 @@ final class CarefulDesktop: Desktop {
             try await base.perform(action)
         }
         return nil
+    }
+
+    /// Whether a shortcut did what it is for. An address bar that already had the keyboard hardly changes the picture,
+    /// so a browser is also asked where the keyboard is.
+    private func opened(by action: Action, _ combo: String, since before: Raster) async throws -> Bool {
+        if await changes(since: before, within: 0.9) { return true }
+        switch combo.lowercased() {
+        case "cmd+l":
+            guard let isInBar = await base.addressBarHasKeyboard() else { return false }
+            if isInBar { return true }
+            // Only moves the keyboard, so a second press does no harm. ⌘T is never pressed twice: a slow one would open two tabs.
+            guard let checkAgain = ActionOption.checkAgain else { return false }
+            try await checkAgain.pass()
+            try await base.perform(action)
+            if await changes(since: before, within: 0.9) { return true }
+            return await base.addressBarHasKeyboard() == true
+        case "cmd+t":
+            guard await base.addressBarHasKeyboard() != nil else { return false }
+            return await changes(since: before, within: 2)
+        default:
+            return false
+        }
     }
 
     /// The requested time is a ceiling. After an action, this returns as soon as the screen has been still for a
@@ -517,15 +556,20 @@ final class CarefulDesktop: Desktop {
             defer { deadShortcut = nil }
             return deadShortcut
         }
-        guard let combo = dead else { return }
-        throw GlideError("Nothing changed on screen after \(combo), so whatever it was meant to open did not open. Nothing was typed, because it would have gone somewhere else. Look at the screen, then click the field you want or get there another way.")
+        // An older one belongs to an earlier task.
+        guard let dead, Date().timeIntervalSince(dead.at) < 60 else { return }
+        throw GlideError("Nothing changed on screen after \(dead.combo), so whatever it was meant to open did not open. Nothing was typed, because it would have gone somewhere else. Look at the screen, then click the field you want or get there another way.")
     }
 
-    /// Shortcuts normally followed by typing into whatever they bring up. Editing and saving shortcuts are not.
+    /// Shortcuts normally followed by typing into whatever they bring up. Editing, saving, formatting and moving the
+    /// cursor are not: they often change nothing that can be seen.
     static func shouldOpenSomething(_ combo: String) -> Bool {
         let parts = combo.lowercased().split(separator: "+").map(String.init)
         guard parts.contains(where: { ["cmd", "command", "meta", "ctrl", "control"].contains($0) }), let key = parts.last else { return false }
-        return !["a", "c", "v", "x", "z", "s", "return", "enter", "delete", "backspace", "left", "right", "up", "down"].contains(key)
+        // The line editing keys of text fields and terminals.
+        if !parts.contains(where: { ["cmd", "command", "meta"].contains($0) }), ["e", "k", "d", "h", "w", "y"].contains(key) { return false }
+        return !["a", "c", "v", "x", "z", "s", "b", "i", "u", "return", "enter", "delete", "backspace", "left", "right", "up", "down",
+                 "arrowleft", "arrowright", "arrowup", "arrowdown", "home", "end", "pageup", "pagedown", "pgup", "pgdn"].contains(key)
     }
 
     /// Keys without cmd or ctrl put text in, or submit it.
@@ -608,7 +652,7 @@ final class CarefulDesktop: Desktop {
         case let .scroll(_, _, _, dy): return "scroll \(dy < 0 ? "up" : "down")"
         case let .type(text): return "type \(text.count) characters"
         case let .key(combo, times): return times > 1 ? "press \(combo) ×\(times)" : "press \(combo)"
-        case let .open(target, _): return "open \(String(target.prefix(80)))"
+        case let .open(target, _): return "open \(String(Redact.clean(target).prefix(80)))"
         case let .wait(seconds): return "wait \(seconds)s"
         case let .window(goal, _): return "window → \(goal.rawValue)"
         case let .moveWindow(display, _): return "window → display \(display)"

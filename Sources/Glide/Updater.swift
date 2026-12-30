@@ -16,9 +16,14 @@ enum UpdateRejection: Error, Equatable {
 
 /// Why a check or an install ended without a new version, in the words the user reads.
 enum UpdateFailure: Equatable {
-    case noAnswer, notChecked, noRoom, notReplaced
+    case noAnswer, refused, notChecked, noRoom, notReplaced
 
     init(_ error: Error) {
+        // GitHub answered, only not with the file.
+        if let code = (error as? URLError)?.code, code == .badServerResponse || code == .fileDoesNotExist {
+            self = .refused
+            return
+        }
         let ns = error as NSError
         let causes = [ns] + ns.underlyingErrors.map { $0 as NSError }
         let full = causes.contains {
@@ -31,6 +36,7 @@ enum UpdateFailure: Equatable {
     var message: String {
         switch self {
         case .noAnswer: return "Couldn't reach GitHub, where new versions come from. Check your internet connection, then try again."
+        case .refused: return "GitHub answered, but didn't give Glide the new version. Try again later."
         case .notChecked: return "The new version didn't pass Glide's safety check, so it was not installed. Try again tomorrow."
         case .noRoom: return "There isn't enough free space on this Mac for the new version. Free up 1 GB, then try again."
         case .notReplaced: return "Couldn't put the new version in place, so Glide stays on this one. Check that this Mac has free space, then try again."
@@ -419,7 +425,7 @@ enum UpdateFiles {
 
 /// ~/Library/Logs/Glide/update.log: what each check and install did, never a token. Trimmed to 1 MB.
 enum UpdateLog {
-    static let file = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Logs/Glide/update.log")
+    static let file = Journal.logs.appendingPathComponent("update.log")
     static let limit = 1 << 20
     private static let queue = DispatchQueue(label: "glide.update-log", qos: .utility)
 
@@ -635,6 +641,8 @@ final class Updater: ObservableObject {
 
     enum State: Equatable {
         case waiting, checking, downloading(String, Int), upToDate, ready(String), installing(String), confirm(String), failed
+        /// The newest version did not start properly before, so only a click tries it again.
+        case skipped(String)
     }
 
     @Published private(set) var state = State.waiting
@@ -727,6 +735,12 @@ final class Updater: ObservableObject {
     func check() { check(manual: true) }
 
     private func checkIfDue() {
+        // macOS clears the temporary folder after three days, and an update can wait longer than that.
+        if !busy, !prepared, !swapped, let staged, !FileManager.default.fileExists(atPath: staged.app.path) {
+            self.staged = nil
+            state = .waiting
+            defaults.removeObject(forKey: "updateLastAutomaticCheck")
+        }
         let last = defaults.object(forKey: "updateLastAutomaticCheck") as? Date
         guard Prefs.autoUpdate, policy.autoUpdate, !busy, !watching, !swapped, staged == nil,
               UpdateCheck.isDue(last: last, now: Date(), jitter: jitter)
@@ -783,7 +797,7 @@ final class Updater: ObservableObject {
     }
 
     enum Outcome: Equatable {
-        case upToDate, ready(app: URL, folder: URL, version: String, notes: String?), failed(UpdateFailure)
+        case upToDate, skipped(String), ready(app: URL, folder: URL, version: String, notes: String?), failed(UpdateFailure)
     }
 
     private func finish(_ outcome: Outcome, manual: Bool) {
@@ -794,6 +808,9 @@ final class Updater: ObservableObject {
         case .upToDate:
             state = .upToDate
             UpdateLog.write("Checked: \(running) is the newest version.")
+        case let .skipped(version):
+            state = .skipped(version)
+            UpdateLog.write("Checked: version \(version) is skipped, because this Mac went back from it.")
         case let .failed(why):
             let cutOff = if case .downloading = state { true } else { false }
             defaults.set(Self.stampAfterFailure(why, downloading: cutOff, now: Date()), forKey: "updateLastAutomaticCheck")
@@ -818,7 +835,7 @@ final class Updater: ObservableObject {
     /// Glide opening at login, before the network is up, must not cost the whole 6 hours. Any other failure,
     /// a download cut off part way included, waits the usual time, so the release is not downloaded again and again.
     nonisolated static func stampAfterFailure(_ why: UpdateFailure, downloading: Bool, now: Date) -> Date {
-        why == .noAnswer && !downloading ? stampAfterNoAnswer(now) : now
+        [.noAnswer, .refused].contains(why) && !downloading ? stampAfterNoAnswer(now) : now
     }
 
     /// The new copy counts as started once it has run 60 seconds, or quit normally before that.
@@ -892,7 +909,8 @@ final class Updater: ObservableObject {
             notes = text
         case .limited: link = ReleaseFeed.download
         case .noRelease: return .upToDate
-        case .denied, .failed: return .failed(.noAnswer)
+        case .denied, .failed: return .failed(.refused)
+        case .unreachable: return .failed(.noAnswer)
         }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("glide-update-\(UUID().uuidString)")
         do {
@@ -900,7 +918,11 @@ final class Updater: ObservableObject {
             let sums = try await receive(link(ReleaseFeed.sums), session, limit: smallLimit)
             let signature = try await receive(link(ReleaseFeed.signature), session, limit: smallLimit)
             let release = try UpdateCheck.release(sums: sums, signature: signature, key: key, installedVersion: installed.version)
-            guard policy.allows(release.version), release.version != skip else { throw UpdateRejection.notNewer }
+            guard policy.allows(release.version) else { throw UpdateRejection.notNewer }
+            guard release.version != skip else {
+                try? FileManager.default.removeItem(at: folder)
+                return .skipped(release.version)
+            }
             let zip = folder.appendingPathComponent(release.zip)
             progress(release.version, 0)
             _ = try await receive(link(release.zip), session, limit: zipLimit, to: zip) { progress(release.version, $0) }
@@ -927,7 +949,7 @@ final class Updater: ObservableObject {
     }
 
     enum Latest: Equatable {
-        case found([String: URL], notes: String?), noRelease, denied, limited, failed
+        case found([String: URL], notes: String?), noRelease, denied, limited, failed, unreachable
     }
 
     /// Anonymous first, then each token. Rate limited on every try means the fixed download links, not a failure.
@@ -938,7 +960,7 @@ final class Updater: ObservableObject {
         for token in tokens() {
             switch await latestAssets(token, session) {
             case .limited: limited = true
-            case .denied, .failed: continue
+            case .denied, .failed, .unreachable: continue
             case let answer: return answer
             }
         }
@@ -950,7 +972,7 @@ final class Updater: ObservableObject {
         guard let latest = ReleaseFeed.latest, let releases = ReleaseFeed.releases,
               let request = ReleaseFeed.request(latest, token: token, accept: "application/vnd.github+json"),
               case let (data, response)? = try? await CappedRead.run(request, configuration: session, limit: apiLimit)
-        else { return .failed }
+        else { return .unreachable }
         switch ReleaseFeed.access(response) {
         case .ok:
             guard let assets = ReleaseFeed.assets(in: data) else { return .failed }
@@ -961,7 +983,7 @@ final class Updater: ObservableObject {
             guard (response as? HTTPURLResponse)?.statusCode == 404 else { return .denied }
             guard let probe = ReleaseFeed.request(releases, token: token, accept: "application/vnd.github+json"),
                   case let (_, repoResponse)? = try? await CappedRead.run(probe, configuration: session, limit: apiLimit)
-            else { return .failed }
+            else { return .unreachable }
             switch ReleaseFeed.access(repoResponse) {
             case .ok: return .noRelease
             case .denied: return .denied
@@ -1073,13 +1095,19 @@ final class Updater: ObservableObject {
         try? fm.removeItem(at: parent.appendingPathComponent("Glide.app.old"))
         guard UpdatePolicy.read().permits(version, manual: manual), let installed = InstalledGlide.current(),
               UpdateCheck.run("/usr/bin/ditto", [app.path, new.path], within: 300),
-              (try? UpdateCheck.check(app: new, version: version, installed: installed)) != nil,
+              stillFits(new, version: version, manual: manual),
               UpdateFiles.writePending(PendingUpdate(from: installed.version, to: version, launches: 0))
         else {
             try? fm.removeItem(at: new)
             return false
         }
         return true
+    }
+
+    /// Whether the copy beside the app is still whole and allowed. It can wait there for days while the policy changes.
+    nonisolated private static func stillFits(_ new: URL, version: String, manual: Bool) -> Bool {
+        guard UpdatePolicy.read().permits(version, manual: manual), let installed = InstalledGlide.current() else { return false }
+        return (try? UpdateCheck.check(app: new, version: version, installed: installed)) != nil
     }
 
     /// Exchanges `new` and `location` in one step, so an app is at `location` at every moment; the replaced copy
@@ -1102,10 +1130,13 @@ final class Updater: ObservableObject {
     private func swap() {
         busy = true
         let location = location, running = running
+        // Nothing is staged when going back to the version before, which no policy or newer-version check fits.
+        let update = staged.map { (version: $0.version, manual: $0.manual) }
         let parent = location.deletingLastPathComponent()
         let new = parent.appendingPathComponent("Glide.app.new"), old = parent.appendingPathComponent("Glide.app.old")
         Task.detached(priority: .userInitiated) {
-            let ok = Self.exchange(new, into: location, keeping: old)
+            let fits = update.map { Self.stillFits(new, version: $0.version, manual: $0.manual) } ?? true
+            let ok = fits && Self.exchange(new, into: location, keeping: old)
             UpdateLog.write(ok ? "Replaced \(running) with the new copy; reopening." : "Could not replace \(running); staying on it.")
             await MainActor.run {
                 self.busy = false

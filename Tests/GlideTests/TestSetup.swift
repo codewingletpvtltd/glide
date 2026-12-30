@@ -1,4 +1,5 @@
 import Foundation
+@testable import Glide
 
 /// The app ignores SIGPIPE in main.swift; tests that write into a fake child that quit need the same, set once.
 enum TestSetup {
@@ -11,7 +12,8 @@ enum TestSetup {
         await until(seconds) { semaphore.wait(timeout: .now()) == .success }
     }
 
-    static func until(_ seconds: Double, _ done: () -> Bool) async -> Bool {
+    /// `isolation`: `done` runs on the caller's actor, whose state it reads.
+    static func until(_ seconds: Double, isolation: isolated (any Actor)? = #isolation, _ done: () -> Bool) async -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
         while !done() {
             guard Date() < deadline else { return false }
@@ -31,8 +33,9 @@ enum TestSetup {
     static func defaults() -> UserDefaults { MemoryDefaults() }
 
     /// A private folder for an Agent's files, so tests never write the installed app's `~/.glide`.
+    /// Deleted with the run's home folder when the run ends, or by the next run.
     static func workdir() -> URL {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glide-test-\(UUID().uuidString)")
+        let dir = Journal.home.appendingPathComponent("glide-test-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
