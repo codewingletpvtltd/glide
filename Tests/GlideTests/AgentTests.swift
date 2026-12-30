@@ -165,6 +165,27 @@ struct CompactionTests {
         }
     }
 
+    /// The whole request would send again what an earlier step has sent.
+    @Test(arguments: [(1, "Carry on with step 2: Save a copy"), (2, "No step of the plan is left")])
+    func withoutASummaryAPlanGoesOnWithTheStepItIsAt(done: Int, expected: String) async throws {
+        let fake = try FakeClaude(first: Self.longTask.replacingOccurrences(of: "called b", with: "sleep 1; called b"),
+                                  summary: "echo_back; fail 'no summary'", interrupt: "interrupted")
+        defer { fake.remove() }
+        fake.agent.send("first-request")
+        #expect(await fake.read("first-request"))
+        _ = try fake.planner.set(goal: "Report", steps: ["Send the report to Raj", "Save a copy"])
+        fake.planner.riskTaken()
+        for _ in 0..<done { _ = try fake.planner.done(evidence: "it is there") }
+        #expect(await fake.read("Reply with the summary only"))
+        func again() -> Substring? {
+            let sent = fake.sent.split(separator: "\n")
+            return sent.lastIndex { $0.contains("Reply with the summary only") }.flatMap { sent[($0 + 1)...].first { $0.contains("first-request") } }
+        }
+        #expect(await TestSetup.until(10) { again() != nil })
+        #expect(again()?.contains(expected) == true)
+        #expect(again()?.contains(#"first-request\n\n(From Glide"#) == false)
+    }
+
     /// Codex and agy report a session's size, and end a paused turn, each in their own words.
     @Test func aLongTaskIsAlsoCarriedOnWithTheOtherProviders() async throws {
         func size(_ tokens: Int) -> String {
@@ -447,14 +468,32 @@ struct AgentTests {
     }
 
     @Test func aProcessThatDiesAfterASendSaysSoAndDoesNotSendTheTaskAgain() async throws {
-        let fake = try FakeClaude(first: "echo_back; sleep 1; exit 1")
+        for unattended in [false, true] {
+            let fake = try FakeClaude(first: "echo_back; sleep 1; exit 1")
+            defer { fake.remove() }
+            fake.planner.isUnattended = { unattended }
+            fake.agent.send("first-request")
+            #expect(await fake.read("first-request"))
+            fake.planner.riskTaken()
+            #expect(await TestSetup.until(10) { !fake.events.failed.isEmpty })
+            #expect(fake.events.failed.first?.hasPrefix("Claude stopped unexpectedly.") == true)
+            #expect(fake.pids.count == 1, "unattended \(unattended)")
+        }
+    }
+
+    /// The whole request would send again what an earlier step has sent.
+    @Test func aDroppedConnectionGoesOnWithTheStepThePlanIsAt() async throws {
+        let fake = try FakeClaude(first: "echo_back; sleep 1; fail 'API Error: Connection error.'")
         defer { fake.remove() }
+        fake.planner.isUnattended = { true }
         fake.agent.send("first-request")
         #expect(await fake.read("first-request"))
+        _ = try fake.planner.set(goal: "Report", steps: ["Send the report to Raj", "Save a copy"])
         fake.planner.riskTaken()
-        #expect(await TestSetup.until(10) { !fake.events.failed.isEmpty })
-        #expect(fake.events.failed.first?.hasPrefix("Claude stopped unexpectedly.") == true)
-        #expect(fake.pids.count == 1)
+        _ = try fake.planner.done(evidence: "it is in Sent")
+        #expect(await TestSetup.until(20) { !fake.events.failed.isEmpty })
+        let again = fake.sent.split(separator: "\n").dropFirst()
+        #expect(!again.isEmpty && again.allSatisfy { $0.contains("Carry on with step 2: Save a copy") })
     }
 
     @Test func aSignedOutClaudeGetsThePlainSentence() async throws {

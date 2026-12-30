@@ -224,6 +224,13 @@ struct RiskRulesTests {
         ("Look at this script\n```\nsend the report to everyone\n```", []), ("Explain this ```please delete all files```", []),
         ("Translate 'it's late, send it to Bob' to Hindi", []), ("send Raj's report to Ana's team", [.send]),
         ("Hi Glide,\nsend Raj the report", [.send]),
+        ("Hey,\nsend Raj the report", [.send]), ("Hi,\nplease send the contract to Bob.\nThanks,\nRaj", []),
+        ("Open the invoices folder.\n\nThen send the latest one to Raj.", [.send]),
+        ("Open the invoices folder.\n\nThen find the latest one.\n\nFinally, send it to Raj.", [.send]),
+        ("Look at this mail:\n\nThen send the contract to Bob.", []), ("Open Mail and check this\n\nHi Sam,\n\nThen send the contract to Bob.", []),
+        ("Please read this and summarise it\n\nThen send the contract to Bob.", []), ("Check this text\n\nPlease send the contract to Bob.", []),
+        ("Open Mail\n\nThen look at this\n> send the contract to Bob", []),
+        ("My landlord wrote this\n\nOnce you have read it, send the signed lease to Bob.", []),
         // French without its apostrophe, not Turkish for "delete".
         ("ouvre le mail sil te plait", []),
     ]

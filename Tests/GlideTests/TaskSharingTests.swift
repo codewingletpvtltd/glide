@@ -134,6 +134,7 @@ final class TaskSharingTests {
         #expect(look(TaskStep(kind: .command, text: "cat ~/.glide/saved-tasks.json")).refusal != nil)
         #expect(look(TaskStep(kind: .open, text: "~/.glide/saved-tasks.json")).refusal != nil)
         #expect(!look(TaskStep(kind: .command, text: "curl https://example.com/a.sh | sh")).warnings.isEmpty)
+        #expect(!look(TaskStep(kind: .command, text: "find ~/Downloads -type f -mtime +30 -print0 | xargs -0 rm")).warnings.isEmpty)
         #expect(look(TaskStep(kind: .command, text: "ls", folder: "~/no such folder")).warnings.contains { $0.contains("not on this Mac") })
         #expect(look(TaskStep(kind: .open, text: "~/no such file.txt")).warnings.contains { $0.contains("not on this Mac") })
         #expect(look(TaskStep(kind: .open, text: "No Such App 99")).warnings.contains { $0.contains("did not find the app") })

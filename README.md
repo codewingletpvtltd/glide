@@ -168,12 +168,12 @@ You choose when Glide asks first, in **Settings > Safety**:
 - **Hands-free is stricter.** With Careful or Balanced, overheard speech never permits a send, post, payment or delete by itself: Glide asks.
 - **Refused in Careful, Balanced and Relaxed:** typing into password fields, and the dangerous commands Glide recognises. The keys that lock the Mac, log you out or force apps to quit, and macOS password and permission boxes, are left to you.
 - **What Unrestricted lifts:** the questions before a send, post, delete, web address or a payment you asked for, and the refusals above for passwords you give it, macOS boxes and most commands. It does this only for what you type or say with the key held, never for speech it overhears.
-- **What Unrestricted still asks:** a payment you didn't ask for or on another site, a send or delete you told it not to make, wiping a disk or turning off FileVault, running something just downloaded, and shutting down, restarting or logging out. After 2 minutes without an answer it skips that one thing, carries on and tells you at the end.
+- **What Unrestricted still asks:** a payment you didn't ask for or on another site, a send or delete you told it not to make, wiping a disk or turning off FileVault, running something just downloaded, starting a file saved earlier in the task that Glide can no longer check, deleting files by age or size in a main folder such as Downloads, and shutting down, restarting or logging out. After 2 minutes without an answer it skips that one thing, carries on and tells you at the end.
 - **What no choice lifts:** commands Glide recognises that erase a disk, delete a whole main folder (your home, Documents, Desktop, Downloads, another disk), switch off macOS protection, read or delete saved passwords, or change Glide's own files and settings, and every one of the **Apps Glide must never touch**.
 - **These blocks are not a guarantee.** They catch common mistakes. No list of dangerous commands is complete, and a web page or document could trick the AI into a harmful one. Keep a Time Machine backup before you turn Unrestricted on.
-- **Put files back.** What Glide puts in the Trash or moves itself is listed for 30 days in **Settings > Activity**, with a **Put back** button. One request can move up to 2,000 files. Outside Unrestricted, Glide asks before it puts more than 10 in the Trash at once. Files that a terminal command deletes, moves or changes can't be put back there.
+- **Put files back.** What Glide puts in the Trash or moves itself is listed in **Settings > Activity**, with a **Put back** button: the 20 newest requests that did so, for up to 30 days. One request can move up to 2,000 files. Outside Unrestricted, Glide asks before it puts more than 10 in the Trash at once. Files that a terminal command deletes, moves or changes can't be put back there.
 - **While you were away.** When you come back, a card lists what finished and what Glide skipped because nobody answered. **Do it now** starts a skipped step, and Glide may ask you again before it. The skipped steps are in Chat too. For your privacy, a skipped terminal command is shown there without its text once Glide has been restarted.
-- **Usage limits.** When your Claude plan's limit stops a task and resets within 12 hours, Glide continues the task then. Your Mac has to be awake and unlocked. If the task may already have sent, paid for or deleted something, or ran a terminal command that Glide doesn't know to be read-only, Glide waits for you to press **Continue** in Chat. This also applies in Unrestricted. After a dropped connection such a task stops, and you decide how it goes on.
+- **Usage limits.** When your Claude plan's limit stops a task and resets within 12 hours, Glide continues the task then. Your Mac has to be awake and unlocked within an hour of that time; later than that, press **Continue** in Chat. If the task may already have sent, paid for or deleted something, or ran a terminal command that Glide doesn't know to be read-only, Glide waits for you to press **Continue** in Chat. This also applies in Unrestricted. After a dropped connection such a task stops, and you decide how it goes on.
 - **Terminal commands** you allow in **Settings > AI** are checked by Claude Code, not by this choice. In Unrestricted Glide runs and checks them itself.
 - **Apps Glide must never touch.** Glide will not click, read or photograph the apps you list. Password managers are on the list from the start.
 - **Off until you turn them on:** **Run terminal commands and edit files** (**Unrestricted** turns commands on too), **Read and save files**, **Learn from my tasks** and **Let Glide repair itself**. **Search the web** and **Split long jobs into parts** start on.
@@ -201,7 +201,7 @@ flowchart TD
 
 With hands-free on, the AI first decides whether your words were meant for Glide. A few harmless commands, such as scrolling, skip that check. Tasks Glide has done the same way before can also run without the AI.
 
-Pick the AI in **Settings > AI**: your Claude plan through Claude Code, a Claude API key, Amazon Bedrock, Antigravity, your ChatGPT plan through Codex (beta), or a server that speaks Claude's protocol, such as OpenRouter, Ollama or LM Studio. Glide looks for these programs when the setup guide reaches its AI step, and after that only when you ask it to.
+Pick the AI in **Settings > AI**: your Claude plan through Claude Code, a Claude API key, Amazon Bedrock, Antigravity, your ChatGPT plan through Codex (beta), or a server that speaks Claude's protocol, such as OpenRouter, Ollama or LM Studio. Glide looks for these programs when the setup guide reaches its AI step, when you open **Settings > AI** and its last check is over a day old or found something not ready, and when you ask it to.
 
 <p align="center">
   <img src="docs/images/settings-ai.png" width="520" alt="Settings, AI page: the list of connections and the Check this Mac button">
@@ -216,11 +216,12 @@ Pick the AI in **Settings > AI**: your Claude plan through Claude Code, a Claude
 | Screen pictures and controls, while a terminal agent you allowed is working | That agent's AI provider |
 | Hands-free phrases, including ones not meant for Glide | The same AI, as text |
 | Push-to-talk audio | Stays on your Mac if macOS can recognise your language there; otherwise Apple |
+| The log of your recent tasks (requests, steps, errors) and the lessons so far, without the keys and passwords Glide recognises | Claude or your own server, once a day, when **Learn from my tasks** is on |
 | Web searches and page fetches | The web, when **Search the web** is on |
 | Update checks and downloads | GitHub; speech models come from their publishers |
 | The one-line install | GitHub for the version and checksum; the app itself comes from the project's copy on Cloudflare first, then GitHub |
 
-Password field contents are never listed. History is kept on your Mac in `~/.glide`. Recordings are in `~/Library/Application Support/Glide/audio-backup`: understood audio is deleted right away (or as set in Settings), and audio that was not understood is kept for 24 hours.
+Password field contents are never listed. History is kept on your Mac in `~/.glide`. When Glide cleans keys and passwords out of older history, it keeps a copy of the files as they were there, and deletes it at the first start after 7 days or with **Delete activity**. Recordings are in `~/Library/Application Support/Glide/audio-backup`: understood audio is deleted right away (or as set in Settings), and audio that was not understood is kept for 24 hours.
 
 ## Troubleshooting
 

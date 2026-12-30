@@ -144,6 +144,34 @@ struct WindowPickTests {
         #expect(AreaView.moved(box, to: NSPoint(x: 900, y: -50), in: screen) == NSRect(x: 800, y: 0, width: 200, height: 100))
     }
 
+    @MainActor @Test func aBoxMeansTheClickedWindowOnlyUntilItIsChanged() throws {
+        let window = NSRect(x: 100, y: 100, width: 300, height: 200)
+        let view = AreaView(frame: NSRect(x: 0, y: 0, width: 1000, height: 800))
+        view.windowAt = { window.contains($0) ? window : nil }
+        func mouse(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: y), modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                                            eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        func drag(from: (CGFloat, CGFloat), to: (CGFloat, CGFloat)?) throws {
+            view.mouseDown(with: try mouse(.leftMouseDown, from.0, from.1))
+            if let to { view.mouseDragged(with: try mouse(.leftMouseDragged, to.0, to.1)) }
+            view.mouseUp(with: try mouse(.leftMouseUp, (to ?? from).0, (to ?? from).1))
+        }
+        try drag(from: (200, 200), to: nil)
+        #expect(view.box == window && view.clicked == NSPoint(x: 200, y: 200))
+        try drag(from: (250, 200), to: nil)
+        #expect(view.clicked != nil, "a press that moves nothing")
+        try drag(from: (250, 200), to: (260, 200))
+        #expect(view.settled && view.clicked == nil, "moved")
+        try drag(from: (800, 700), to: nil)
+        try drag(from: (200, 200), to: nil)
+        try drag(from: (400, 300), to: (450, 350))
+        #expect(view.settled && view.clicked == nil, "resized")
+        try drag(from: (800, 700), to: nil)
+        try drag(from: (50, 50), to: (450, 350))
+        #expect(view.settled && view.clicked == nil, "drawn by hand")
+    }
+
     @Test func aNeverTouchAppOrASwitchedOffDisplayIsRefused() {
         let left = CGRect(x: 0, y: 0, width: 1000, height: 800), right = CGRect(x: 1000, y: 0, width: 1000, height: 800)
         func refusal(_ bundle: String, _ bounds: CGRect) -> String? {
@@ -246,6 +274,19 @@ struct AttachmentTests {
         draft.dismissProblem()
         #expect(draft.problem == nil)
         #expect(draft.text == "half a message")
+    }
+
+    /// Send waits while something is being prepared, so a picture must have its place before it is there.
+    @MainActor @Test func aWindowHasItsPlaceInTheMessageBeforeItsPictureArrives() async {
+        let window = AreaPicker.WindowPick(id: 1, pid: 1, app: "Notes", title: "", bounds: .zero)
+        let draft = ChatDraft()
+        draft.add(AreaPicker.Picked(image: {
+            try await Task.sleep(for: .milliseconds(100))
+            throw GlideError("No picture.")
+        }, rect: .zero, window: window, text: { "words" }))
+        #expect(draft.preparing == 2)
+        #expect(await TestSetup.until(10) { draft.preparing == 0 })
+        #expect(draft.pictures.isEmpty && draft.problem == "No picture.", "its text does not go alone")
     }
 
     @Test func aPDFAndATextFileAreKeptAsTheyAreAndOthersRefused() throws {

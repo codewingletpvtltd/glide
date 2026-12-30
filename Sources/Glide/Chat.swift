@@ -598,6 +598,19 @@ final class ChatDraft: ObservableObject {
         queue(sources.map { source in { source } }, region: region)
     }
 
+    /// A marked area, or a window with its text. Their places are taken at once, so the message is not sent without them.
+    func add(_ picked: AreaPicker.Picked) {
+        var loads: [() async throws -> Attachments.Source?] = [{ .image(try await picked.image()) }]
+        // The picture comes first: with one place left, it goes alone.
+        if let window = picked.window, room > 1 {
+            loads.append {
+                guard (try? await picked.image()) != nil else { return nil }
+                return await picked.text().map { .text($0, name: window.name) }
+            }
+        }
+        queue(loads, region: picked.rect)
+    }
+
     /// Dropped items: files, or picture data such as one dragged out of a browser.
     func add(_ providers: [NSItemProvider]) {
         let pictures = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) || $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) }
@@ -607,7 +620,8 @@ final class ChatDraft: ObservableObject {
 
     /// Reads and shrinks the pictures one after another, so they keep the order they were chosen in. Each step has a
     /// time limit: a file that never arrives must not leave Send disabled.
-    private func queue(_ loads: [() async throws -> Attachments.Source], region: CGRect?) {
+    /// A load that gives nil had nothing to add.
+    private func queue(_ loads: [() async throws -> Attachments.Source?], region: CGRect?) {
         problem = loads.count > room ? "You can add up to \(Attachments.limit) files." : nil
         let taken = Array(loads.prefix(room))
         preparing += taken.count
@@ -615,7 +629,7 @@ final class ChatDraft: ObservableObject {
             for load in taken {
                 defer { preparing -= 1 }
                 do {
-                    let source = try await load()
+                    guard let source = try await load() else { continue }
                     var file = try await within(20, "Adding that file took too long. Try again.") { try await Attachments.prepare(source) }
                     var others: [String]
                     repeat {
@@ -2570,11 +2584,9 @@ final class ChatWindow: NSObject, NSWindowDelegate {
 
     var isVisible: Bool { window?.isVisible == true }
 
-    /// A marked area or a window, added to the message being written. `text`: what the window says, when it could be read.
-    func attach(_ image: CGImage, region: CGRect, text: String? = nil, name: String? = nil) {
-        // The picture comes first: with one place left, it goes alone.
-        let words = text.flatMap { $0.isEmpty || draft.room < 2 ? nil : Attachments.Source.text($0, name: name ?? "Window text") }
-        draft.add([.image(image)] + (words.map { [$0] } ?? []), region: region)
+    /// A marked area or a window, added to the message being written.
+    func attach(_ picked: AreaPicker.Picked) {
+        draft.add(picked)
         show()
     }
 

@@ -66,7 +66,7 @@ final class ShellReader {
     /// Commands that only take in the text `<<` gives them.
     private static let textTakers: Set<String> = ["cat", "tee", "git", "gh", "jq", "psql", "mysql", "kubectl", "curl", "grep", "wc", "pbcopy"]
     /// Commands that may name a file without running it.
-    private static let onlyNames: Set<String> = textTakers.union([
+    static let onlyNames: Set<String> = textTakers.union([
         "ls", "chmod", "chown", "rm", "head", "tail", "less", "more", "bat", "rg", "diff", "stat", "file", "test", "[", "echo", "printf", "print", "touch",
         "mkdir", "cd", "docker", "podman", "code", "sed",
     ])

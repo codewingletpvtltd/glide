@@ -3728,7 +3728,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Chat is left out of the picture, so it must not sit over what the user marks.
         let chatWasOpen = chat.isVisible
         areaPicker.closed = { [weak chat] in if chatWasOpen { chat?.show() } }
-        areaPicker.start { [weak chat] picked in chat?.attach(picked.image, region: picked.rect, text: picked.text, name: picked.window?.name) }
+        areaPicker.start { [weak chat] picked in chat?.attach(picked) }
         if chatWasOpen, areaPicker.isOpen { chat.hide() }
     }
 
@@ -3745,9 +3745,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let chat = chatWithRoom(), !areaPicker.isOpen else { return }
         noteFrontApp()
         guard let lastApp, !lastApp.isTerminated else { return ui.flash("Open the window you want to add first", seconds: 4) }
-        areaPicker.addFrontWindow(of: lastApp.processIdentifier) { [weak chat] picked in
-            chat?.attach(picked.image, region: picked.rect, text: picked.text, name: picked.window?.name)
-        }
+        areaPicker.addFrontWindow(of: lastApp.processIdentifier) { [weak chat] picked in chat?.attach(picked) }
     }
 
     /// Chat, ready to take one more file from the screen. Nil when its message is full.

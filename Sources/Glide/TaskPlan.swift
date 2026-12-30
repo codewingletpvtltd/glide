@@ -476,11 +476,11 @@ final class Planner {
         }
     }
     var riskTakenThisTurn: Bool { lock.withLock { risked } }
-    /// Whether Glide may give the running task to a session that doesn't know what was done, without a click. A command
-    /// leaves nothing to see on screen, so in Unrestricted nobody could tell that it would run twice.
+    /// Whether Glide may give the running task to a session that doesn't know what was done, without a click: never after
+    /// a send or a payment. A command leaves nothing to see on screen, so in Unrestricted nobody could tell that it would run twice.
     var maySendAgain: Bool {
         let unattended = isUnattended()
-        return lock.withLock { unattended ? !ranUnseen : !risked }
+        return lock.withLock { !risked && !(unattended && ranUnseen) }
     }
     func ownShellRan() {
         lock.withLock {

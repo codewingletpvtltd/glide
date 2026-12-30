@@ -165,7 +165,7 @@ enum TaskSharing {
                 let folder = hasFolder ? TaskRunner.directory(step.folder) : nil
                 if let why = CommandFloor.refusal(step.text, folder: folder, home: home) {
                     incoming.refusal = incoming.refusal ?? "\(number) is a command Glide never runs: \(why)."
-                } else if TaskRunner.isDangerous(step.text) {
+                } else if TaskRunner.isDangerous(step.text) || CommandFloor.deletionsByAge(step.text, folder: folder, home: home) > 0 {
                     incoming.warnings.append("\(number): \(AskReason.dangerousStep)")
                 } else if let doubt = CommandFloor.doubt(step.text, folder: folder, home: home) {
                     incoming.warnings.append("\(number): \(doubt)")

@@ -429,9 +429,25 @@ enum RiskRules {
         let no = #"\b(don'?t|do\s+not|never|without|(mustn|shouldn|can|won)'?t|must\s+not|should\s+not|not\s+to|cannot)\b(?!\s+(forget|hesitate|fail|worry|wait|mind|stop|ask|check|confirm|tell|bother|warn)(ing)?\b)"#
         // "Files that don't open and remove duplicates" gives two orders; "don't go and delete" gives one.
         let another = #"\b(just|but|until|so|then|before)\b|(?<!\b(go|move|rename|touch|change) )\band (also )?"# + verb
-        return matches(text, no + "((?!" + another + #")[^.,;!?\n]){0,60}?"# + verb)
-            || matches(text, #"\b(delet|eras|remov)e\s+(nothing|mat|nahi)\b|\b(mat|nahi)\s+(delet|eras|remov)e\b"#)
+        var from = text.startIndex
+        while let ban = text.range(of: no + "((?!" + another + #")[^.,;!?\n]){0,60}?"# + verb, options: [.regularExpression, .caseInsensitive], range: from..<text.endIndex) {
+            if !sparesOnlySome(String(text[..<ban.lowerBound]), String(text[ban]), String(text[ban.upperBound...].prefix(120))) { return true }
+            from = ban.upperBound
+        }
+        return matches(text, #"\b(delet|eras|remov)e\s+(nothing|mat|nahi)\b|\b(mat|nahi)\s+(delet|eras|remov)e\b"#)
             || matches(text, foreignDeleting) && (matches(text, foreignNo) || matches(text, #"\b(nada|nichts|rien|niente|nulla|kein\w*)\b"#))
+    }
+
+    /// "Delete the duplicates but don't remove the originals": an order to delete, and a no about something else.
+    /// `before` and `after`: what stands around `ban`, the no and its verb. "Remove the song from the playlist but don't
+    /// delete the file" orders no deleting.
+    private static func sparesOnlySome(_ before: String, _ ban: String, _ after: String) -> Bool {
+        let order = matches(ban, #"\bremov(e|ed|ing)$"#) ? "delete|erase|remove|trash" : "delete|erase|trash"
+        guard matches(before, #"(^|[.,;:!?\n]\s*|\b(and|then|please|just|also)\s+)("# + order + #")\b"#),
+              let named = after.range(of: #"^\s+(any of )?(the|my|our|his|her|its|their)\s+\w+"#, options: [.regularExpression, .caseInsensitive]),
+              let thing = after[named].split(separator: " ").last else { return false }
+        return !matches(before, #"\b"# + NSRegularExpression.escapedPattern(for: String(thing)) + #"\b"#)
+            && !matches(String(after[named.upperBound...]), #"^[^.,;!?\n]*\b(until|till|before|unless|without|yet|now)\b"#)
     }
 
     private static let foreignDeleting = #"\b(b[oó]rr[aeo]\w*|elim[ií]n[aeo]\w*|supprim\w+|(ge)?lösch\w*|apagu?[aeo]\w*|exclu(a|as|am|ir|indo)|удал\w+|verwijder\w*|usuwa\w*|usuń|(meng)?hapus\w*|(di)?hapus|xóa|xoá|radera\w*|hata(o|na)?)\b|"#
@@ -498,14 +514,29 @@ enum RiskRules {
         let text = straightApostrophes(unquoted)
             .replacingOccurrences(of: #"(?<!\w)'(?=([^'\n]|(?<=\w)'(?=\w))*\s)([^'\n]|(?<=\w)'(?=\w))+'(?!\w)"#, with: " … ", options: .regularExpression)
             .replacingOccurrences(of: #"^\W*(hi|hello|hey|dear)\s+glide\b[\s,.!]*"#, with: "", options: [.regularExpression, .caseInsensitive])
-        let lines = text.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines)
+        var lines = text.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines)
+        // A greeting to nobody by name is said to Glide, unless the rest is a mail too.
+        if lines.count > 1, matches(lines[0], #"^\s*(hi|hello|hey)( there)?\s*[,.!]*\s*$"#), !lines.dropFirst().contains(where: { matches($0, pastedLine) }) {
+            lines = Array(lines.dropFirst().drop { $0.allSatisfy(\.isWhitespace) })
+        }
         let own: String
         if lines.count > 1, let last = lines.last, matches(last, #"^\W*((please|can you|could you|glide)\W+)*"# + handling) {
             own = last
         } else if lines.count > 1, matches(lines[0], #"^\W*((please|can you|could you|glide)\W+)*"# + handling) {
             own = lines[0]
         } else {
-            own = lines.prefix { !$0.trimmingCharacters(in: .whitespaces).isEmpty && !matches($0, pastedLine) }.joined(separator: "\n")
+            let paragraphs = lines.split { $0.allSatisfy(\.isWhitespace) }
+            var kept = Array((paragraphs.first ?? []).prefix { !matches($0, pastedLine) })
+            // A later paragraph is the user's own only when it goes on from the one before ("Then send it"), nothing was
+            // announced there, and no line anywhere looks pasted.
+            if !lines.contains(where: { matches($0, pastedLine) }) {
+                for paragraph in paragraphs.dropFirst() {
+                    guard let last = kept.last, !matches(last, #"[:…]\s*$"#), !kept.contains(where: { matches($0, #"\b"# + handling) }),
+                          let first = paragraph.first, matches(first, #"^\W*(and|then|also|next|finally|lastly|after (that|this)|afterwards)\b"#) else { break }
+                    kept += paragraph
+                }
+            }
+            own = kept.joined(separator: "\n")
         }
         guard let given = own.range(of: #"\b"# + handling + #"[^:\n]{0,80}:"#, options: [.regularExpression, .caseInsensitive]) else { return own }
         return String(own[..<given.upperBound])
@@ -550,16 +581,18 @@ enum RiskRules {
         + #"check\s?out(?=\s*($|[.,;!]|with\b|using\b|now\b|and\b|for me\b|(the|my) (cart|basket|order)\b))|"#
         + #"subscribe\b(?!.{0,60}\b(newsletter|channel|mailing list|feed|rss|calendar|updates)\b)|place\s+(an|the|my|a|this|that)\s+(order|bid)|top\s+up|"#
         + #"renew\s+(my|the|our|this)\s+(\S{1,20}\s+){0,2}(subscription|membership|plan|licen[cs]e|domain|policy|insurance|pass)\b|"#
-        + #"(order|reorder)\s+(?!((an?|the|my|this|that|these|those|all)\s+)?(by|of|in|to|files?|lists?|rows?|columns?|items?|results?|tabs?|photos?|status|history|number|details|page|form|confirmation)\b)"#
+        // Arranging what a document or an app holds, which is no shopping.
+        + #"(order|reorder(?!\s+(\S+\s+){0,3}(slides?|pages|sections?|chapters?|paragraphs?|playlists?|songs?|tracks?|layers?|cards?|columns?|rows?|tabs?|lists?|items?|files?|photos?|pictures?|images?|clips?|scenes?|frames?|icons?|bookmarks?|questions?|fields?|steps?|tasks?|widgets?|menus?)\b))\s+(?!((an?|the|my|this|that|these|those|all)\s+)?(by|of|in|to|files?|lists?|rows?|columns?|items?|results?|tabs?|photos?|status|history|number|details|page|form|confirmation)\b)"#
         + #"(?!.{0,60}\b(by|alphabetically|chronologically|newest|oldest)\b)\S|"#
         + #"book\b.{0,30}?\b(flights?|tickets?|hotels?|cabs?|taxis?|trains?|airbnb|cinema)\b|"#
         + #"(send\s(?!(me|us)\b)(\S{1,20}\s){0,2}|(transfer|wire)\b.{0,40}?)([$€£₹¥]\s?\d[\d.,]*|\d+\s?(dollars?|euros?|rupees|rs|usd|eur|gbp|inr|bucks|pounds)\b|(money|funds)\b)(?=\s*($|[.,;!?]|(to|from|via|by|with|using|on|through|over|and|for|now|today)\b)))"#
     /// Where a clause that tells Glide to do something begins. Anywhere else the verb is a noun or somebody else's: "the last
     /// purchase", "people buy", "should I pay".
     private static let payStart = #"(^|[.,;!?\n]\s*|\b(and|then|please|just|also|help me|(can|could|would|will) you|^(hey )?glide)\s+)$"#
-    private static let payWanted = #"\b(want|wants|like|need|needs|have|going|ahead|trying|go|you|please|and)(\s+(you|me|us))?\s+to\s+$"#
-    /// The words before it are what to tell somebody, not what to do.
-    private static let paySaid = #"\b(say(ing|s)?|tell(ing)?\s+\w+|remind\w*|note)\b[^.!?\n]{0,40}$"#
+    /// Told to Glide ("I want you to buy it"), or Glide's own question about it ("Would you like me to pay it?").
+    private static let payWanted = #"\b((want|need|like)\s+you|(do|would)\s+you\s+(want|like)(\s+me)?)\s+to\s+$"#
+    /// The words before it are what to tell somebody, or what the user has in mind ("I want to buy a laptop"), not what to do.
+    private static let paySaid = #"\b(say(ing|s)?|tell(ing)?\s+\w+|remind\w*|note)\b[^.!?\n]{0,40}$|(?<!\byou )\b(wants?|needs?|have|has|like|going|trying)\s+to\b[^.,;!?\n]*$"#
     private static let payNo: String = {
         let no = #"\b(don'?t|do\s+not|never|without|not|no|nothing|stop|before|until|unless|instead\s+of|\w+n't)\b"#
         let verb = #"\b(pay\w*|buy\w*|bought|purchas\w*|(re)?order\w*|check(ing)?\s?out|book(ing)?|subscrib\w*|donat\w*|renew\w*|transfer\w*|spend\w*)\b"#
@@ -1142,13 +1175,19 @@ final class SafetyGate {
     private var sent: Set<[String]> = []
     /// What each code app's current line holds, by bundle id.
     private var lines: [String: String] = [:]
+    /// The same as it was last checked, with its question. Backspace and Tab can change it after that.
+    private var checkedLines: [String: String] = [:]
     /// The lines each terminal has run in this task, in Unrestricted.
     private var ran: [String: String] = [:]
+    /// The terminals whose oldest lines are no longer in `ran`.
+    private var lostStart: Set<String> = []
     /// The terminal the last steps typed into, and the lines they gave it. Any other step in between could have ended or
     /// left the text those lines belong to, so it starts afresh.
     private var typedOn: (app: String, lines: String)?
     /// What `run_command` was let through with in this task, each in brackets of its own: a file one saved, the next can run.
-    private var commandsRun: [String] = []
+    private var commandsRun: [(text: String, left: CommandFloor.Left)] = []
+    /// Names of what the commands let go from `commandsRun` and `ran` saved. Starting one is asked about once.
+    private var forgottenFiles: Set<String> = []
     private let secureInput: () -> Bool
     private let systemPrompt: () -> Bool
     /// The name people know the app of a bundle id by, for the question. Nil leaves the app out.
@@ -1306,8 +1345,11 @@ final class SafetyGate {
                 typedOn = nil
                 sent = []
                 lines = [:]
+                checkedLines = [:]
                 ran = [:]
+                lostStart = []
                 commandsRun = []
+                forgottenFiles = []
             }
             // Overheard words never join the user's own: what they name would then count as said by the user.
             if !joining || self.request.hasPrefix(overheardPrefix) {
@@ -2016,7 +2058,7 @@ final class SafetyGate {
             guard !app.isEmpty else { return }
             // One by one the letters of a command would pass unread.
             if case .deny(let why) = TypedRules.keyVerdict(combo, userAsked: said) { throw GlideError(why) }
-            if isShell { try checkShellKey(combo, times: times, app: app) }
+            if isShell { try await checkShellKey(combo, times: times, app: app, ask: ask) { await self.probe(action) == probed } }
             return
         }
         var text = ""
@@ -2039,12 +2081,10 @@ final class SafetyGate {
             if let why = CommandFloor.refusal(piece, isInText: isInText) { throw GlideError(CommandFloor.message(why)) }
         }
         if !before.isEmpty, let why = CommandFloor.refusal(own + whole, after: earlier) { throw GlideError(CommandFloor.message(why)) }
-        var why = doubt(whole)
-        // A file saved by a line before and started by this one, unless that was asked about already.
-        if why == nil, !before.isEmpty, CommandFloor.doubt(before) == nil { why = CommandFloor.doubt(before + whole) }
-        if let why {
+        if let why = doubt(whole, after: before) {
             try await askOrSkip("Type “\(whole.prefix(200))”?", because: why, ask: ask) { await self.probe(action) == probed }
         }
+        startedForgotten(whole)
         if paste, await pasteboard() != text { throw GlideError("What would be pasted changed while it was checked, so it was not pasted. Look again.") }
         guard !app.isEmpty else { return lock.withLock { typedOn = nil } }
         // Only the last line can still be added to.
@@ -2053,6 +2093,7 @@ final class SafetyGate {
         lock.withLock {
             if typedOn?.app != app { typedOn = (app, "") }
             lines[app] = end.map { String(whole[whole.index(after: $0)...]) } ?? whole
+            checkedLines[app] = lines[app]
             if let end { remember(String(whole[...end]), in: app) }
         }
     }
@@ -2066,30 +2107,81 @@ final class SafetyGate {
     /// Whether what is typed now is a line of a text that `<<` began, typed line by line without a step in between.
     private func isInText(_ app: String, after own: String, typing line: String) -> Bool {
         // A full memory has lost its start, and with it a quote or the `<<` itself.
-        guard !own.isEmpty, own.count < Self.mostRemembered, let typed = lock.withLock({ typedOn }), typed.app == app, !typed.lines.isEmpty,
+        guard !own.isEmpty, let typed = lock.withLock({ lostStart.contains(app) ? nil : typedOn }), typed.app == app, !typed.lines.isEmpty,
               // A control character would act as a key, and end the text unseen.
               !(own + line).unicodeScalars.contains(where: { $0.properties.generalCategory == .control && $0 != "\n" && $0 != "\t" }) else { return false }
         return CommandFloor.endsInText(own) && CommandFloor.endsInText(typed.lines)
     }
 
     /// Lines a terminal has been given in this task, for what they leave behind. Call with the lock held.
+    /// Over the limit the oldest go first, so that the last `cd` still counts.
     private func remember(_ line: String, in app: String) {
-        ran[app] = String(((ran[app] ?? "") + line).suffix(Self.mostRemembered))
         if typedOn?.app == app { typedOn?.lines += line }
+        let all = (ran[app] ?? "") + line
+        ran[app] = all
+        let over = all.count - Self.mostRemembered
+        guard over > 0 else { return }
+        var kept = all.dropFirst(over).drop { !$0.isNewline }.dropFirst()
+        // The rest of a text that `<<` began would be read as commands.
+        if CommandFloor.endsInText(String(all[..<kept.startIndex])) { kept = "" }
+        forgottenFiles.formUnion(CommandFloor.left(by: String(all.dropLast(kept.count)), folder: NSHomeDirectory()).files)
+        ran[app] = String(kept)
+        lostStart.insert(app)
     }
 
     /// The same for a whole command. Brackets and `set -e` keep its folder and its names out of the next one. Call with the lock held.
-    private func remember(command: String, folder: String) {
-        commandsRun.append("(set -e; cd '\(folder.replacingOccurrences(of: "'", with: #"'\''"#))'\n\(command)\n)\n")
-        while commandsRun.reduce(0, { $0 + $1.utf8.count }) > Self.mostRemembered { commandsRun.removeFirst() }
+    /// Over the limit the longest goes first, and a download last, since what it unpacks has no name here.
+    private func remember(command: String, folder: String, left: CommandFloor.Left) {
+        commandsRun.append(("(set -e; cd '\(folder.replacingOccurrences(of: "'", with: #"'\''"#))'\n\(command)\n)\n", left))
+        while commandsRun.reduce(0, { $0 + $1.text.utf8.count }) > Self.mostRemembered {
+            let size = { (i: Int) in (self.commandsRun[i].left.isDownload ? 0 : 1, self.commandsRun[i].text.utf8.count) }
+            guard let longest = commandsRun.indices.max(by: { size($0) < size($1) }) else { return }
+            forgottenFiles.formUnion(commandsRun.remove(at: longest).left.files)
+        }
+    }
+
+    /// Also when it only starts a script saved in `before` that does.
+    private func deletesByAge(_ command: String, after before: String, folder: String? = nil) -> String? {
+        let deletions = CommandFloor.deletionsByAge(before + command, folder: folder)
+        return deletions > 0 && deletions > CommandFloor.deletionsByAge(before, folder: folder)
+            ? "It deletes every file of that age or size in a main folder, such as Downloads." : nil
+    }
+
+    /// Why a command that starts a file whose text is no longer kept is asked about, or nil. `before`: a script in it can start one too.
+    private func startsForgotten(_ command: String, after before: String, folder: String? = nil) -> String? {
+        let files = lock.withLock { forgottenFiles }
+        guard !files.isEmpty else { return nil }
+        let started = CommandFloor.started(files, by: before + command, folder: folder)
+        guard started.count > CommandFloor.started(files, by: before, folder: folder).count, let file = started.last else { return nil }
+        return file == CommandFloor.anyFile ? "It may start a file from an archive that Glide can no longer check."
+            : "It uses “\(file)”, saved earlier in this task, which Glide can no longer check."
+    }
+
+    /// One yes covers a file until it is saved again.
+    private func startedForgotten(_ command: String, folder: String? = nil) {
+        let files = lock.withLock { forgottenFiles }
+        guard !files.isEmpty else { return }
+        let started = CommandFloor.started(files, by: command, folder: folder)
+        lock.withLock { forgottenFiles.subtract(started) }
     }
 
     /// What ran in this task outside of `app`, for the files it left. Call with the lock held.
     private func ranElsewhere(than app: String?) -> String {
-        commandsRun.joined() + ran.filter { $0.key != app }.map { "(\n\($0.value)\n)\n" }.joined()
+        commandsRun.map(\.text).joined() + ran.filter { $0.key != app }.map { "(\n\($0.value)\n)\n" }.joined()
     }
 
-    /// Why a command is asked about, or nil.
+    /// Why a command is asked about after what ran before it, or nil.
+    private func doubt(_ command: String, after before: String, folder: String? = nil) -> String? {
+        if let why = doubt(command, folder: folder) { return why }
+        // A file saved or downloaded before and started by this one, unless that was asked about already.
+        if !before.isEmpty {
+            let doubts = CommandFloor.doubts(before + command, folder: folder)
+            if doubts.count > CommandFloor.doubts(before, folder: folder).count { return doubts.last }
+        }
+        return deletesByAge(command, after: before, folder: folder) ?? startsForgotten(command, after: before, folder: folder)
+    }
+
+    /// Why a command is asked about for itself, or nil.
     private func doubt(_ text: String, folder: String? = nil) -> String? {
         if CommandFloor.endsSession(text) { return "It shuts down, restarts or logs out this Mac." }
         let (noSend, noDelete) = lock.withLock { (sendForbidden, deleteForbidden) }
@@ -2099,7 +2191,7 @@ final class SafetyGate {
     }
 
     /// Keys that put text on a terminal's line without typing it, or run what is on it.
-    private func checkShellKey(_ combo: String, times: Int, app: String) throws {
+    private func checkShellKey(_ combo: String, times: Int, app: String, ask: (String) async -> ConfirmAnswer, holds: () async -> Bool) async throws {
         if TypedRules.recallsHistory(key: combo) { throw GlideError(Self.recall) }
         let line = lineSoFar(app)
         if !line.isEmpty, TypedRules.editsInside(combo) { throw GlideError(Self.editedLine) }
@@ -2107,6 +2199,10 @@ final class SafetyGate {
             // Backspace may have made another command of it since it was typed.
             let (before, earlier) = lock.withLock { (ran[app] ?? "", ranElsewhere(than: app)) }
             if let why = CommandFloor.refusal(line, isInText: isInText(app, after: before, typing: line)) ?? CommandFloor.refusal(before + line, after: earlier) { throw GlideError(CommandFloor.message(why)) }
+            if lock.withLock({ checkedLines[app] }) != line, let why = doubt(line, after: earlier + before) {
+                try await askOrSkip("Run “\(line.prefix(200))”?", because: why, ask: ask, holds: holds)
+                startedForgotten(line)
+            }
         }
         if TypedRules.completes(combo), line.last?.isWhitespace == false {
             // Whatever starts like the last word may come out.
@@ -2134,11 +2230,10 @@ final class SafetyGate {
             throw GlideError(CommandFloor.message(why))
         }
         if CommandFloor.drivesTheScreen(command) { throw GlideError(Self.screenByCommand) }
-        var why = doubt(command, folder: folder)
-        // A file downloaded by a command before and started by this one, unless that was asked about already.
-        if why == nil, !before.isEmpty, CommandFloor.doubt(before, folder: folder) == nil { why = CommandFloor.doubt(before + command, folder: folder) }
-        if let why { try await askOrSkip("Run “\(command.prefix(200))”?", because: why, ask: ask) { true } }
-        lock.withLock { remember(command: command, folder: folder) }
+        if let why = doubt(command, after: before, folder: folder) { try await askOrSkip("Run “\(command.prefix(200))”?", because: why, ask: ask) { true } }
+        startedForgotten(command, folder: folder)
+        let left = CommandFloor.left(by: command, folder: folder)
+        lock.withLock { remember(command: command, folder: folder, left: left) }
     }
 
     /// A question that waits two minutes at most. `holds`: whether what it was about is still there.

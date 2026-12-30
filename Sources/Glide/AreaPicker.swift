@@ -8,13 +8,14 @@ import ScreenCaptureKit
 @MainActor
 final class AreaPicker {
     struct Picked {
-        let image: CGImage
+        /// A window's picture may still be on its way, so that Chat has a place for it from the start and does not send without it.
+        let image: () async throws -> CGImage
         /// Global screen points, top-left origin.
         let rect: CGRect
         /// Set when a whole window was chosen.
         var window: WindowPick?
         /// What the window says, when it could be read. Screen content, not the user's words.
-        var text: String?
+        var text: () async -> String? = { nil }
     }
 
     /// One window on screen, as the window server lists it.
@@ -42,6 +43,8 @@ final class AreaPicker {
     private var escape: [Any] = []
     private var timer: Timer?
     private var done: ((Picked) -> Void)?
+    /// The window the user clicked, while the box is still as the click made it.
+    private var clicked: Picked?
     var problem: (String) -> Void = { _ in }
     /// Runs once each time the layer goes away, picked or not.
     var closed: () -> Void = {}
@@ -76,7 +79,7 @@ final class AreaPicker {
             } catch {
                 guard waiting, session == self.session else { return }
                 close()
-                captureFailed(error)
+                problem(Self.captureProblem(error))
             }
         }
         let center = NSWorkspace.shared.notificationCenter
@@ -98,8 +101,8 @@ final class AreaPicker {
         }) { escape.append(local) }
     }
 
-    /// `picture` is the whole display as it was when the user asked. What is sent is cut from it, so nothing that
-    /// opens later can get in.
+    /// `picture` is the whole display as it was when the user asked. A drawn box is cut from it, so nothing that
+    /// opens later can get in. A clicked window is taken alone at the click, since others may cover it here.
     private func open(on screen: NSScreen, display id: CGDirectDisplayID, picture: CGImage) {
         waiting = false
         let p = AreaPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -121,16 +124,29 @@ final class AreaPicker {
         // A never-touch window is not in the picture, so it must not light up either.
         let windows = Self.snapWindows(NeverTouch.windows() ?? [], blocked: { NeverTouch.blocks(pid: $0) })
         view.onCancel = { [weak self] in self?.close() }
-        view.onPick = { [weak self] r in
+        view.onPick = { [weak self, weak view] r in
             let rect = Self.globalRect(r, screenFrame: screen.frame, primaryHeight: primary)
-            self?.picked(rect, display: CGDisplayBounds(id), picture: picture, windows: windows)
+            // Return in the middle of a drag: the box is no longer the window.
+            if view?.clicked == nil { self?.clicked = nil }
+            self?.picked(rect, display: CGDisplayBounds(id), picture: picture)
         }
         view.windowAt = { p in
             let point = Self.globalPoint(p, screenFrame: screen.frame, primaryHeight: primary)
             return windows.first { $0.bounds.contains(point) }.map { Self.localRect($0.bounds, screenFrame: screen.frame, primaryHeight: primary) }
         }
-        view.onSettled = { [weak self] in self?.closeAfter(Self.boxTimeout) }
-        view.onCleared = { [weak self] in self?.closeAfter(Self.timeout) }
+        view.onSettled = { [weak self, weak view] in
+            guard let self else { return }
+            closeAfter(Self.boxTimeout)
+            guard let click = view?.clicked else { return clicked = nil }
+            let point = Self.globalPoint(click, screenFrame: screen.frame, primaryHeight: primary)
+            // A press on the box that moved nothing settles it again.
+            guard clicked == nil, let window = windows.first(where: { $0.bounds.contains(point) }), Self.refusal(window) == nil else { return }
+            clicked = Self.shot(of: window)
+        }
+        view.onCleared = { [weak self] in
+            self?.clicked = nil
+            self?.closeAfter(Self.timeout)
+        }
         p.contentView = frozen
         p.setFrame(screen.frame, display: true)
         panel = p
@@ -161,30 +177,33 @@ final class AreaPicker {
         panel?.orderOut(nil)
         panel = nil
         done = nil
+        clicked = nil
         let after = closed
         closed = {}
         after()
     }
 
     /// `rect` is in global screen points, top-left origin; `display` is the bounds of the display in `picture`.
-    private func picked(_ rect: CGRect, display: CGRect, picture: CGImage, windows: [WindowPick]) {
+    private func picked(_ rect: CGRect, display: CGRect, picture: CGImage) {
         guard let done, let crop = Self.cropRect(rect, display: display, pixels: CGSize(width: picture.width, height: picture.height)),
               let image = picture.cropping(to: crop) else { return }
+        let picked = clicked ?? Picked(image: { image }, rect: rect.intersection(display))
         close()
-        let rect = rect.intersection(display)
-        // A box left as the click on a window made it means that window, so its text comes too.
-        // Its text is all of the window, so not when part of it lies on a display Glide is switched off for.
-        guard let window = windows.first(where: { WindowText.near($0.bounds.intersection(display), rect) }),
-              Self.refusal(bundle: NSRunningApplication(processIdentifier: window.pid)?.bundleIdentifier, bounds: window.bounds,
-                           displays: Self.displays().map { ($0.info.bounds, $0.allowed) }) == nil
-        else { return done(Picked(image: image, rect: rect)) }
-        Task { @MainActor in
+        done(picked)
+    }
+
+    /// The window alone, whatever covers it, and its text. Both are read from now on, so they belong together.
+    private static func shot(of window: WindowPick) -> Picked {
+        let image = Task {
+            do { return try await capture(window) } catch { throw GlideError(captureProblem(error)) }
+        }
+        let text = Task {
             // The picture alone is still useful when the app does not answer in time.
-            let text = try? await within(3, "The window's text could not be read in time.") {
+            try? await within(3, "The window's text could not be read in time.") {
                 await Task.detached(priority: .userInitiated) { WindowText.read(window) }.value
             }
-            done(Picked(image: image, rect: rect, window: window, text: text))
         }
+        return Picked(image: { try await image.value }, rect: window.bounds, window: window, text: { await text.value })
     }
 
     /// Where `rect` (global points, top-left origin) lies in a picture of the display at `display`, in pixels. The
@@ -218,32 +237,19 @@ final class AreaPicker {
         guard let window = Self.frontWindow(of: pid, in: NeverTouch.windows() ?? []) else {
             return problem("That app has no open window to add.")
         }
-        add(window, done)
-    }
-
-    private func add(_ window: WindowPick, _ done: @escaping (Picked) -> Void) {
-        let bundle = NSRunningApplication(processIdentifier: window.pid)?.bundleIdentifier
-        if let why = Self.refusal(bundle: bundle, bounds: window.bounds, displays: Self.displays().map { ($0.info.bounds, $0.allowed) }) {
-            return problem(why)
-        }
-        Task { @MainActor in
-            do {
-                let image = try await Self.capture(window)
-                // The picture alone is still useful when the app does not answer in time.
-                let text = try? await within(3, "The window's text could not be read in time.") {
-                    await Task.detached(priority: .userInitiated) { WindowText.read(window) }.value
-                }
-                done(Picked(image: image, rect: window.bounds, window: window, text: text))
-            } catch {
-                captureFailed(error)
-            }
-        }
+        if let why = Self.refusal(window) { return problem(why) }
+        done(Self.shot(of: window))
     }
 
     /// macOS describes its own screen capture errors in technical words.
-    private func captureFailed(_ error: Error) {
-        problem((error as? GlideError)?.message
-            ?? "macOS did not give Glide the picture. Try again, and check that Screen Recording is on in Settings > Permissions.")
+    private nonisolated static func captureProblem(_ error: Error) -> String {
+        (error as? GlideError)?.message
+            ?? "macOS did not give Glide the picture. Try again, and check that Screen Recording is on in Settings > Permissions."
+    }
+
+    private static func refusal(_ window: WindowPick) -> String? {
+        refusal(bundle: NSRunningApplication(processIdentifier: window.pid)?.bundleIdentifier, bounds: window.bounds,
+                displays: displays().map { ($0.info.bounds, $0.allowed) })
     }
 
     /// Why a window may not be added, or nil. `displays`: the bounds of each one, and whether Glide may use it.
@@ -458,6 +464,8 @@ final class AreaView: NSView {
     var box: NSRect?
     /// The box is drawn and stays, to be adjusted or sent.
     var settled = false
+    /// Where a window was clicked, until the box that made is changed.
+    private(set) var clicked: NSPoint?
     private var drag: Drag?
     /// The window under the pointer, shown clear so a click has an answer before it is made.
     private var hovered: NSRect?
@@ -601,6 +609,7 @@ final class AreaView: NSView {
             drag = .move(grip: NSSize(width: p.x - box.minX, height: p.y - box.minY))
         } else {
             settled = false
+            clicked = nil
             self.box = nil
             drag = .new(from: p)
             needsDisplay = true
@@ -617,10 +626,12 @@ final class AreaView: NSView {
             box = NSRect(x: min(start.x, p.x), y: min(start.y, p.y), width: abs(p.x - start.x), height: abs(p.y - start.y)).intersection(bounds)
         case .move(let grip):
             guard let box else { return }
+            clicked = nil
             self.box = Self.moved(box, to: NSPoint(x: p.x - grip.width, y: p.y - grip.height), in: bounds)
         case .resize(let handle, let from):
             let next = Self.resized(from, by: handle, to: p, in: bounds)
             guard next.width >= Self.smallest, next.height >= Self.smallest else { return }
+            clicked = nil
             box = next
         case .press:
             return
@@ -647,6 +658,7 @@ final class AreaView: NSView {
         let wasClick = max(box?.width ?? 0, box?.height ?? 0) < Self.smallest
         box = wasClick ? windowAt(start)?.intersection(bounds) : nil
         settled = box != nil
+        clicked = settled ? start : nil
         if settled { onSettled() }
     }
 

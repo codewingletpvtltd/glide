@@ -91,7 +91,9 @@ enum TaskRunner {
                 if let why { return .failed("“\(task.name)” stopped at step \(index + 1). Glide never runs this command: \(why). Change it in Settings > Saved tasks.") }
             }
             // Off the main thread: a long script takes a while to scan.
-            let dangerous = step.kind == .command && !unrestricted ? await Task.detached { isDangerous(step.text) }.value : false
+            let dangerous = step.kind == .command ? await Task.detached { [folder] in
+                !unrestricted && isDangerous(step.text) || CommandFloor.deletionsByAge(step.text, folder: folder) > 0
+            }.value : false
             if step.asksFirst || dangerous {
                 let question = Self.question(for: index, of: task), why = dangerous ? AskReason.dangerousStep : AskReason.markedStep
                 guard await AskReason.$current.withValue(why, operation: { await actions.confirm(question) }) else { return .stopped }

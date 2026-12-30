@@ -223,6 +223,16 @@ struct TaskRunnerTests {
         }
     }
 
+    /// It is only handed to the terminal, which here runs nothing.
+    @Test(arguments: [false, true])
+    func deletingOldFilesOfAMainFolderIsAskedAboutInEveryMode(unrestricted: Bool) async {
+        let calls = Calls()
+        var step = command("find ~/Downloads -mtime +30 -delete")
+        step.keepRunning = true
+        let outcome = await TaskRunner.run(SavedTask(name: "Tidy", steps: [step]), askFirst: false, unrestricted: unrestricted, actions: actions(calls, answer: false))
+        #expect(outcome == .stopped && calls.asked.count == 1 && calls.terminal.isEmpty)
+    }
+
     @Test func aStepWaitsUntilTheMacIsReadyAndStopEndsTheWait() async {
         let calls = Calls()
         var locked = false

@@ -183,7 +183,7 @@ struct ContinueStrip: Equatable {
         risky ? "Glide may already have sent, paid for, deleted or run something. Check first, then continue."
             : next == .ask || needsUser ? "Glide checks the screen first."
             : next != .wait ? "Glide continues once you stop using your Mac. Press Continue to start now."
-            : "Your Mac needs to be awake and unlocked. If it isn't, Glide continues when you're back."
+            : "Your Mac needs to be awake and unlocked within an hour of that time. Later than that, press Continue here."
     }
 
     var canContinue: Bool { next != .wait }

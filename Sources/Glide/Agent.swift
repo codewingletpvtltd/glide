@@ -910,7 +910,10 @@ final class Agent {
                 return end(ChatSummary.cannotCarryOn, failed: true)
             }
             if planner.riskTakenThisTurn { server.tools.gate.forgetPayment() }
-            let text = asked + ChatSummary.carryOn + riskNote
+            // Without a summary the request itself would send again what an earlier step of the plan has sent.
+            let fromPlan = !summarised && (planner.isRunning || planner.again == .nothingLeft)
+                ? planner.snapshot?.continueMessage(request: asked, unattended: planner.isUnattended()) : nil
+            let text = fromPlan ?? asked + ChatSummary.carryOn + riskNote
             let pictures = askedPictures
             DispatchQueue.main.async {
                 self.deliver(text, attachments: pictures, written: nil, quick: false, since: started, session: session, retrying: true)
@@ -1907,9 +1910,11 @@ final class Agent {
         tasksEnded += 1
         VoiceLog.add("Agent: \(why), sending the task once more")
         emit(.working("Reconnecting"))
-        // With no step left only the report is missing; the request itself would start the job over.
-        let onlyReport = planner.snapshot.flatMap { planner.isUnattended() && $0.current == nil ? $0.continueMessage(request: asked, unattended: true) : nil }
-        let text = onlyReport ?? asked + "\n\n(From Glide: the connection dropped part way through this. Check the screen first and do not repeat any step that already took effect.)" + riskNote
+        // The request itself would start the job over, and send again what an earlier step has sent. With no step left only
+        // the report is missing.
+        let unattended = planner.isUnattended()
+        let fromPlan = planner.snapshot.flatMap { ($0.current == nil ? unattended : planner.isRunning) ? $0.continueMessage(request: asked, unattended: unattended) : nil }
+        let text = fromPlan ?? asked + "\n\n(From Glide: the connection dropped part way through this. Check the screen first and do not repeat any step that already took effect.)" + riskNote
         let started = generation
         let session = resets
         let pictures = askedPictures

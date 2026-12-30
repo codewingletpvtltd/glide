@@ -56,11 +56,24 @@ final class CommandFloor {
     private let isOversized: Bool
     private static let mostPathText = 16_000_000, longestPipe = 200
     private var lookups = 0
+    /// `findTakesWhole` let a main folder pass because only files of some age or size are meant.
+    private var wentByAge = false
     private lazy var pipes = Dictionary(grouping: lines, by: \.pipe)
     /// The commands that would run, without those only shown by `echo` when nothing here runs what is shown.
     private lazy var running = lines.contains { isRunner($0) && !$0.command.isPrinted } ? lines : lines.filter { !$0.command.isPrinted }
     /// Something in the text lists everything in a main folder, for a later command to delete one by one.
-    private lazy var listsWholeFolder = lines.contains(where: takesWhole)
+    private lazy var listsWholeFolder: Bool = {
+        let before = wentByAge
+        defer { wentByAge = before }
+        return lines.contains { line in
+            wentByAge = false
+            let takes = takesWhole(line)
+            if wentByAge { listsByAge += 1 }
+            return takes
+        }
+    }()
+    /// How many lists for a later command to delete were let pass by `wentByAge`.
+    private var listsByAge = 0
 
     /// Why the text must not run, or nil. `folder`: where it runs; the home folder when that is not known, where a new
     /// terminal opens and where a mistake costs most. It can wait two seconds for the disk, so never on the main thread.
@@ -92,7 +105,52 @@ final class CommandFloor {
 
     /// Why nobody can tell beforehand what the text would run, or nil. Glide asks before those.
     static func doubt(_ text: String, folder: String? = nil, home: String = NSHomeDirectory()) -> String? {
-        CommandFloor(text, folder: folder ?? home, home: home, neverTouch: [:]).doubt
+        doubts(text, folder: folder, home: home).first
+    }
+
+    /// Every such reason. A file or archive that was downloaded counts once until it is downloaded again.
+    static func doubts(_ text: String, folder: String? = nil, home: String = NSHomeDirectory()) -> [String] {
+        CommandFloor(text, folder: folder ?? home, home: home, neverTouch: [:]).doubts
+    }
+
+    /// What a command leaves on the disk for a later one.
+    struct Left {
+        /// Names of the files it saves and the aliases it sets, and `anyFile` when it unpacks an archive.
+        let files: Set<String>
+        let isDownload: Bool
+    }
+    static let anyFile = "*"
+
+    static func left(by text: String, folder: String, home: String = NSHomeDirectory()) -> Left {
+        let floor = CommandFloor(text, folder: folder, home: home, neverTouch: [:])
+        var files: Set<String> = [], isDownload = false
+        for line in floor.lines {
+            files.formUnion(line.command.files.filter { !$0.hasPrefix("/dev/") }.map(ShellReader.name))
+            if line.name == "tee" { files.formUnion(line.own.dropFirst().filter { !$0.hasPrefix("-") }.map(ShellReader.name)) }
+            files.formUnion(floor.downloads(line))
+            if line.name == "alias" { files.formUnion(line.own.dropFirst().compactMap { $0.split(separator: "=").first.map(String.init) }) }
+            let unpacks = ["tar", "gtar", "bsdtar", "unzip", "ditto"].contains(line.name)
+            if unpacks { files.insert(anyFile) }
+            isDownload = isDownload || unpacks || floor.isFetcher(line)
+        }
+        return Left(files: files, isDownload: isDownload)
+    }
+
+    /// Which of `files` the text runs or hands to a program that could, once for each time.
+    static func started(_ files: Set<String>, by text: String, folder: String? = nil, home: String = NSHomeDirectory()) -> [String] {
+        let floor = CommandFloor(text, folder: folder ?? home, home: home, neverTouch: [:])
+        return floor.running.flatMap { line -> [String] in
+            guard !line.command.isElsewhere, let own = line.own.first, !ShellReader.onlyNames.contains(line.name) else { return [] }
+            let isRunner = floor.isRunner(line)
+            var given = line.names.filter { !$0.hasPrefix("-") }
+            // `bash < x.sh`; after a script, the file is only where its output goes.
+            if isRunner, line.own.dropFirst().allSatisfy({ $0.hasPrefix("-") }) || line.own.contains("-s") { given += line.command.files.map(ShellReader.name) }
+            let isHidden = isRunner && line.own.dropFirst().first { !$0.hasPrefix("-") }?.contains(ShellReader.unknown) == true
+            return files.filter { file in
+                if file == anyFile { return own.contains("/") || isRunner && line.own.count > 1 }
+                return isHidden || given.contains { $0 == file || ShellPath.isGlob($0) && ShellPath.matches(file, $0) }
+            }
+        }
     }
 
     /// Shuts down, restarts or logs out the Mac.
@@ -612,7 +670,8 @@ final class CommandFloor {
         if line.command.isElsewhere { return false }
         let given = Array(line.command.own.dropFirst())
         switch line.name {
-        case "find", "gfind": return line.folders.contains { findTakesWhole(given, $0) }
+        // What it lists may go to `rm -rf`.
+        case "find", "gfind": return line.folders.contains { findTakesWhole(given, $0, withFolders: true) }
         case _ where Self.finders.contains(line.name): return line.folders.contains { fdTakesWhole(given, $0) }
         case "ls", "gls":
             let paths = given.filter { !$0.hasPrefix("-") }
@@ -623,25 +682,56 @@ final class CommandFloor {
 
     private func findRemoves(_ given: [String], _ folder: String) -> Bool {
         let runs = given.firstIndex { ["-exec", "-execdir", "-ok", "-okdir"].contains($0) }
-        let removes = runs.map { Self.matches(given[$0...].joined(separator: " "), #"(^|[\s/;'"])(rm|grm|srm|unlink|shred|trash|mv)\s"#) } ?? false
-        return (removes || given.contains("-delete")) && findTakesWhole(given, folder)
+        let run = runs.map { given[$0...].joined(separator: " ") } ?? ""
+        let removes = Self.matches(run, #"(^|[\s/;'"])(rm|grm|srm|unlink|shred|trash|mv)\s"#)
+        // `-delete` takes no folder that still holds something.
+        let withFolders = Self.matches(run, #"\s(-[a-z]*r|--recursive)|\b(mv|trash)\s"#) || run.contains(ShellReader.unknown)
+        return (removes || given.contains("-delete")) && findTakesWhole(given, folder, withFolders: withFolders)
     }
 
     /// Whether `find` starts at a main folder and nothing narrows it down to files of a certain name.
-    private func findTakesWhole(_ given: [String], _ folder: String) -> Bool {
+    /// By their age or size only in a folder such as Downloads, where Glide asks first: in the home folder that is nearly everything.
+    /// `withFolders`: a folder it finds goes with all that is in it. An old one can hold new files, so by age only `-type f` will do.
+    private func findTakesWhole(_ given: [String], _ folder: String, withFolders: Bool) -> Bool {
         let given = Array(given.drop { ["-H", "-L", "-P", "-E", "-X", "-d", "-s", "-x"].contains($0) })
         let roots = given.prefix { !$0.hasPrefix("-") && $0 != "(" && $0 != "!" }
-        guard (roots.isEmpty ? ["."] : Array(roots)).contains(where: { isWhole($0, in: folder) }) else { return false }
+        let whole = (roots.isEmpty ? ["."] : Array(roots)).filter { isWhole($0, in: folder) }
+        guard !whole.isEmpty else { return false }
+        let mayGoByAge = whole.allSatisfy { root in
+            homeParts(Self.parts(root, in: folder, home: home)).map { $0.count == 1 && Self.userFolders.contains($0[0]) } ?? false
+        }
         // Every side of an "or" has to be narrow.
         return given.dropFirst(roots.count).split(omittingEmptySubsequences: false, whereSeparator: { $0 == "-o" || $0 == "-or" }).contains { side in
             let side = Array(side)
+            let onlyFiles = side.indices.dropFirst().contains { side[$0 - 1] == "-type" && side[$0] == "f" && ($0 < 2 || !["!", "-not"].contains(side[$0 - 2])) }
+            let mayGoByAge = mayGoByAge && (onlyFiles || !withFolders)
             return !side.indices.contains { i in
                 if i > 0, side[i - 1] == "!" || side[i - 1] == "-not" { return false }
                 if side[i] == "-empty" { return true }
+                if mayGoByAge, i + 1 < side.count, Self.matches(side[i], Self.ageOrSize), Self.matches(side[i + 1], #"^[+-]?0*[1-9]\d*[a-z]?$"#) {
+                    wentByAge = true
+                    return true
+                }
                 guard Self.matches(side[i], #"^-(i?name|i?path|i?wholename|i?regex)$"#), i + 1 < side.count else { return false }
                 return isNarrow(side[i + 1].lowercased(), isName: side[i].hasSuffix("name") && !side[i].hasSuffix("wholename"))
             }
         }
+    }
+
+    private static let ageOrSize = #"^-([amcB](time|min)|size)$"#
+    private static let userFolders: Set<String> = ["documents", "desktop", "downloads", "pictures", "movies", "music", "public"]
+
+    /// How many commands delete files of a main folder by their age or size.
+    static func deletionsByAge(_ text: String, folder: String? = nil, home: String = NSHomeDirectory()) -> Int {
+        let floor = CommandFloor(text, folder: folder ?? home, home: home, neverTouch: [:])
+        // Looked for in the words, since the text can hide it: `-mti""me`.
+        guard floor.lines.contains(where: { $0.command.words.contains { matches($0, ageOrSize) } }) else { return 0 }
+        let deleting = floor.lines.filter { line in
+            floor.wentByAge = false
+            _ = floor.reason(line)
+            return floor.wentByAge
+        }.count
+        return deleting + floor.listsByAge
     }
 
     /// Whether the pattern picks out something of its own, and not a main folder or everything in one ("*/Documents/*").
@@ -966,28 +1056,38 @@ final class CommandFloor {
     ]
     private static let programs: Set<String> = ["app", "command", "tool", "terminal", "pkg", "mpkg", "scpt", "scptd", "applescript", "workflow", "action"]
 
-    private var doubt: String? {
-        if isOversized { return "It is too long to check." }
+    private var doubts: [String] {
+        if isOversized { return ["It is too long to check."] }
         let fetches = lines.contains(where: isFetcher)
-        var downloaded: Set<String> = [], unpacked: [[String]] = []
+        var found: [String] = [], downloaded: Set<String> = [], unpacked: [[String]] = []
+        // Read from the whole text, so it says nothing about which line does it.
+        if runsFetchedText, running.contains(where: { ShellReader.isInterpreter($0.name) }) {
+            found.append("It runs code that is fetched on the spot, which nobody can read first.")
+        }
         for line in running {
             let isRunner = isRunner(line)
-            if ShellReader.isInterpreter(line.name), runsFetchedText { return "It runs code that is fetched on the spot, which nobody can read first." }
-            if runsFile(of: line, in: unpacked) { return "It runs a file from an archive it has just downloaded." }
+            let from = unpacked.filter { runsFile(of: line, in: [$0]) }
+            if !from.isEmpty {
+                found.append("It runs a file from an archive it has just downloaded.")
+                unpacked.removeAll(where: from.contains)
+            }
             unpacked += unpacks(line, downloaded)
             if isRunner ? readsUnseenCode(line, fetches: fetches) : fetches && line.name.contains(ShellReader.unknown) {
-                return "It runs code that is fetched or unpacked on the spot, which nobody can read first."
+                found.append("It runs code that is fetched or unpacked on the spot, which nobody can read first.")
             }
             // What comes after the script is only given to it.
             let started = isRunner ? (line.own.dropFirst().filter { !$0.hasPrefix("-") }.prefix(1) + line.command.files).map(ShellReader.name)
                 : line.name == "installer" || line.name == "open" ? Array(line.names.dropFirst()) : [line.name]
-            if started.contains(where: downloaded.contains) { return "It runs a file it has just downloaded." }
+            if started.contains(where: downloaded.contains) {
+                found.append("It runs a file it has just downloaded.")
+                downloaded.subtract(started)
+            }
             if line.name == "open", line.own.dropFirst().contains(where: isOutsideProgram) {
-                return "It opens a program or script from outside the Applications folder."
+                found.append("It opens a program or script from outside the Applications folder.")
             }
             downloaded.formUnion(downloads(line))
         }
-        return nil
+        return found
     }
 
     /// Python, Node and the like that both fetch text and run text as code, or start a shell on it.

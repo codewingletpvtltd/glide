@@ -862,13 +862,19 @@ final class Tools {
             return [Self.text(result.text)]
         case RunCommand.name where commands != nil:
             if lock.withLock({ confirming }) { throw GlideError(Self.confirmWaitError) }
-            if hold.on {
+            func yieldToUser() async throws {
+                guard hold.on else { return }
                 // The AI gives up on a call after ten minutes, so a long wait and a long command do not fit in one.
                 try await hold.wait()
                 throw GlideError("nothing was run: the user was using the Mac and has just handed it back. Call run_command again.")
             }
+            try await yieldToUser()
             let call = try RunCommand.Call(args)
             try await gate.checkCommand(call.command, folder: call.folder, ask: ask)
+            // Stopped or paused while it was checked or its card was open.
+            try await yieldToUser()
+            try Task.checkCancellation()
+            guard !gate.isHalted else { throw CancellationError() }
             // A replay of the request's screen steps would leave this out.
             Routines.shared.spoil()
             // The command has a limit of its own, so its time does not count as being stuck.
