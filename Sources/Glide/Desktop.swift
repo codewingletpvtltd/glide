@@ -76,6 +76,12 @@ protocol Desktop: AnyObject {
     func elements() async -> ElementTable?
     /// Nil when element `id` is still `listed`, on the display being shown and not covered; otherwise why not.
     func blocker(of id: Int, listed: UIElement) async -> String?
+    /// Whether this is Glide's own hidden screen, with the user at work on theirs.
+    var isBesideUser: Bool { get }
+    /// Waits, for minutes if need be, while the Mac is too short of memory to go on. Before anything with a limit of its own.
+    func waitUntilUsable() async throws
+    /// The user's own display for the model to look at, once at the start of a task that runs beside them. Nil otherwise.
+    func usersScreen() async -> Data?
     /// The display frames show now, in global points (top-left origin). Nil when nothing is captured.
     func frameBounds() -> CGRect?
     /// Incremented each time the screen capture stream starts or restarts.
@@ -101,6 +107,9 @@ protocol Desktop: AnyObject {
 }
 
 extension Desktop {
+    var isBesideUser: Bool { false }
+    func usersScreen() async -> Data? { nil }
+    func waitUntilUsable() async throws {}
     func capture() async throws -> Data { try await frame() }
     func use(display number: Int) async throws {
         throw GlideError("there is only one display")
@@ -617,7 +626,13 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
     func zoom(x: Double, y: Double, width: Double, height: Double) async throws -> Data {
         let image = CIImage(cvPixelBuffer: try await newest())
         let shown = shown
-        let k = image.extent.width / (shown.bounds.width * shown.scale)
+        return try Self.crop(image, to: CGRect(x: x, y: y, width: width, height: height), frameWidth: shown.bounds.width * shown.scale)
+    }
+
+    /// `region` is in pixels of the frame the model saw, which is `frameWidth` wide.
+    static func crop(_ image: CIImage, to region: CGRect, frameWidth: Double) throws -> Data {
+        let k = image.extent.width / frameWidth
+        let (x, y, width, height) = (region.minX, region.minY, region.width, region.height)
         let rect = CGRect(x: x * k, y: image.extent.height - (y + height) * k, width: width * k, height: height * k)
             .intersection(image.extent)
         guard !rect.isEmpty else { throw GlideError("that region is outside the screen") }
@@ -1106,21 +1121,27 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    private func openTarget(_ target: String, app: String?) async throws {
+    /// The file or folder a target names, if it names one, and never one whose opening runs a program nobody approved.
+    static func checkedPath(of target: String, app: String?) throws -> String {
         if let app, !ActionOption.programApproved, WebAddress.runsProgram(app) {
             throw GlideError("\(app) would run a program. Use the Bash tool if that is really the task.")
         }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         var path = (target as NSString).expandingTildeInPath
         if let url = URL(string: target), url.isFileURL { path = url.path }
         let real = (path as NSString).resolvingSymlinksInPath
         var isDirectory: ObjCBool = false
         if path.hasPrefix("/"), FileManager.default.fileExists(atPath: real, isDirectory: &isDirectory) {
-            if !ActionOption.programApproved, Self.runsProgram(real, isDirectory: isDirectory.boolValue) {
+            if !ActionOption.programApproved, runsProgram(real, isDirectory: isDirectory.boolValue) {
                 throw GlideError("\(target) would run a program. Use the Bash tool if that is really the task.")
             }
         }
+        return path
+    }
+
+    private func openTarget(_ target: String, app: String?) async throws {
+        let path = try Self.checkedPath(of: target, app: app)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         if target.range(of: #"^[a-zA-Z][a-zA-Z0-9+.-]*:"#, options: .regularExpression) != nil {
             p.arguments = [target]
         } else if path.hasPrefix("/"), FileManager.default.fileExists(atPath: path) {

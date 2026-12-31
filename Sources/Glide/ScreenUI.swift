@@ -1268,7 +1268,9 @@ private func fill(_ glass: NSView, with content: NSView) {
 
 private func activeScreen() -> NSScreen {
     // A Mac whose only display was just unplugged has no screens for a moment.
-    NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main ?? NSScreen.screens.first ?? NSScreen()
+    // `NSScreen.main` is where the active window is, which can be the hidden display.
+    let screens = NSScreen.usersOwn
+    return screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? screens.first { $0 == NSScreen.main } ?? screens.first ?? NSScreen()
 }
 
 /// Top of the usable area: below the menu bar, and below the notch when the menu bar hides.
@@ -2491,7 +2493,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
                                                           why: why, privacyLine: privacyLine, focusable: requireHardwareEvent,
                                                           showShortcuts: !disableShortcuts)
                 let screen = (pill.isVisible ? pill.screen : nil) ?? activeScreen()
-                let asked = about.flatMap { Self.askedBox($0, screens: NSScreen.screens.map(\.frame)) }
+                let asked = about.flatMap { Self.askedBox($0, screens: NSScreen.usersOwn.map(\.frame)) }
                 if let about, asked != nil { askRing = ring(around: about, label: "") }
                 let frame = Self.clear(of: asked, frame: questionFrame(size, on: screen), in: screen.visibleFrame)
                 panel.setFrame(frame, display: false)

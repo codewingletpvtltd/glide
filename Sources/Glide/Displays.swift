@@ -102,10 +102,7 @@ enum Displays {
 
     static func connected() async -> [DisplayInfo] {
         await MainActor.run {
-            NSScreen.screens.compactMap { screen in
-                guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else { return nil }
-                return info(id, name: screen.localizedName)
-            }
+            NSScreen.usersOwn.compactMap { screen in screen.displayID.map { info($0, name: screen.localizedName) } }
         }
     }
 

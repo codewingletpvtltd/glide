@@ -820,6 +820,7 @@ final class Tools {
         case "look":
             lock.withLock { shown = nil }
             try await hold.wait()
+            try await desktop.waitUntilUsable()
             let display = (args["display"] as? NSNumber)?.intValue
             let reading = Task {
                 if let display { try await desktop.use(display: display) }
@@ -843,6 +844,9 @@ final class Tools {
             return [Self.image(picture)]
         case "system":
             let action = try NativeAction.fromTool(args)
+            if desktop.isBesideUser, !action.fitsBesideUser {
+                throw GlideError("this would change the user's own screen while they work on it, so nothing was done. To open something, use act with \"do\":\"open\".")
+            }
             guard let native else { throw GlideError("the system tool is not available here; use the screen") }
             if lock.withLock({ confirming }) { throw GlideError("waiting for the user to answer a confirmation; no actions until then") }
             try await hold.wait()
@@ -886,6 +890,8 @@ final class Tools {
         case "show":
             await presenter.show(try str("text", in: args))
             return [Self.text("Shown.")]
+        case "point" where desktop.isBesideUser, "handoff" where desktop.isBesideUser:
+            throw GlideError("the user cannot see the screen you work on, so there is nothing to show them there. Say it in words, or end your turn and tell them what is left for them to do.")
         case "point" where args["wait"] as? Bool == true:
             return try await guide(CGRect(x: try num("x", in: args), y: try num("y", in: args), width: try num("width", in: args), height: try num("height", in: args)),
                                    label: args["label"] as? String ?? "")

@@ -1,12 +1,11 @@
-import CoreGraphics
-import Foundation
+import AppKit
 import VirtualDisplay
 
 /// The hidden display Glide works on while the user keeps their own.
 ///
 /// A process of its own holds it: macOS keeps a virtual display that was moved until the process that made it ends,
 /// however it is let go of. That process ends when its input closes, so the display also goes when Glide quits or crashes.
-final class SecondScreen {
+final class SecondScreen: @unchecked Sendable {
     static let size = CGSize(width: 1440, height: 900)
     static var isAvailable: Bool { GlideVirtualDisplay.isAvailable }
 
@@ -57,6 +56,9 @@ final class SecondScreen {
     /// `CGDisplayIsActive` answers -1, not 0, for a display that has gone.
     static func isThere(_ id: CGDirectDisplayID) -> Bool { active().contains(id) }
 
+    /// A hidden display of Glide's, also one that another copy of Glide holds, told by the numbers in `VirtualDisplay.m`.
+    static func isHidden(_ id: CGDirectDisplayID) -> Bool { CGDisplayVendorNumber(id) == 0x474C && CGDisplayModelNumber(id) == 0x4944 }
+
     /// The first line, or nil when none comes in time.
     private static func line(from handle: FileHandle, within seconds: Double) -> String? {
         let end = Date().addingTimeInterval(seconds)
@@ -93,8 +95,18 @@ final class SecondScreen {
         if let why = place(id, beside: others.map(CGDisplayBounds)) { end(why) }
         print(id)
         fflush(stdout)
-        // Nothing is ever sent: this returns when Glide closes its end, also by crashing.
-        _ = FileHandle.standardInput.readDataToEndOfFile()
+        // Nothing is ever sent: the input is readable once Glide has closed its end, also by crashing.
+        var closed = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+        var alone = 0
+        while poll(&closed, 1, 2000) == 0 {
+            // With the lid closed or the last cable pulled, this one would be the main display and keep the Mac awake.
+            let real = online().filter { !isHidden($0) }
+            alone = real.isEmpty ? alone + 1 : 0
+            if alone == 2 { break }
+            // The user rearranged their displays, and the pointer could now slide onto this one.
+            let beside = active().filter { !isHidden($0) }.map(CGDisplayBounds)
+            if !beside.isEmpty, !touchesOnlyAtCorners(CGDisplayBounds(id), beside) { _ = place(id, beside: beside) }
+        }
         withExtendedLifetime(display) {}
         exit(0)
     }
@@ -132,9 +144,14 @@ final class SecondScreen {
     }
 
     /// Empty also when macOS does not say.
-    static func active() -> [CGDirectDisplayID] {
+    static func active() -> [CGDirectDisplayID] { list(CGGetActiveDisplayList) }
+
+    /// Also those that are asleep.
+    private static func online() -> [CGDirectDisplayID] { list(CGGetOnlineDisplayList) }
+
+    private static func list(_ get: (UInt32, UnsafeMutablePointer<CGDirectDisplayID>?, UnsafeMutablePointer<UInt32>?) -> CGError) -> [CGDirectDisplayID] {
         var ids = [CGDirectDisplayID](repeating: 0, count: 16), count: UInt32 = 0
-        guard CGGetActiveDisplayList(16, &ids, &count) == .success else { return [] }
+        guard get(16, &ids, &count) == .success else { return [] }
         return Array(ids.prefix(Int(count)))
     }
 
@@ -146,4 +163,11 @@ final class SecondScreen {
         }
         return ready()
     }
+}
+
+extension NSScreen {
+    var displayID: CGDirectDisplayID? { deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID }
+
+    /// The displays the user can see. The hidden one is never offered, counted or drawn on.
+    static var usersOwn: [NSScreen] { screens.filter { $0.displayID.map(SecondScreen.isHidden) != true } }
 }

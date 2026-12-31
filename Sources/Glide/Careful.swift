@@ -344,6 +344,9 @@ final class CarefulDesktop: Desktop {
     func use(display number: Int) async throws { try await base.use(display: number) }
     func elements() async -> ElementTable? { await base.elements() }
     func blocker(of id: Int, listed: UIElement) async -> String? { await base.blocker(of: id, listed: listed) }
+    var isBesideUser: Bool { base.isBesideUser }
+    func usersScreen() async -> Data? { await base.usersScreen() }
+    func waitUntilUsable() async throws { try await base.waitUntilUsable() }
     func frameBounds() -> CGRect? { base.frameBounds() }
     func captureGeneration() -> Int { base.captureGeneration() }
     func refusal(for action: Action) async -> String? { await base.refusal(for: action) }

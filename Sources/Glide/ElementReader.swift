@@ -32,10 +32,11 @@ final class ElementReader: @unchecked Sendable {
     /// The table of `pid`'s focused window and whatever is open on top of it, in pixels of the
     /// captured display (`bounds` in global points, `scale` pixels per point). Ids stay stable
     /// against the previous read of the same app; the diff says what changed since then.
-    func read(pid: pid_t, bounds: CGRect, scale: Double) -> ElementDiff {
+    /// `window`: read that one instead, which may not have the app's keyboard.
+    func read(pid: pid_t, window: AXUIElement? = nil, bounds: CGRect, scale: Double) -> ElementDiff {
         let woke = enableAccessibility(pid: pid)
         let name = NSRunningApplication(processIdentifier: pid)?.localizedName ?? "app"
-        guard var walk = Walk(pid: pid, bounds: bounds, scale: scale) else {
+        guard var walk = Walk(pid: pid, window: window, bounds: bounds, scale: scale) else {
             return ElementDiff(table: ElementTable(app: name, elements: [], truncated: true), added: [], removed: [], changed: [], before: 0)
         }
         walk.run()
@@ -45,7 +46,7 @@ final class ElementReader: @unchecked Sendable {
             let limit = Date().addingTimeInterval(2)
             while !Self.isBuilt(reads), Date() < limit, !Task.isCancelled {
                 Thread.sleep(forTimeInterval: 0.15)
-                guard let again = Walk(pid: pid, bounds: bounds, scale: scale) else { break }
+                guard let again = Walk(pid: pid, window: window, bounds: bounds, scale: scale) else { break }
                 again.run()
                 walk = again
                 reads.append((walk.found.count, walk.sawWebArea))
@@ -347,12 +348,14 @@ private final class Walk {
     private var groupsAsked = 0
     private var deadline = Date.distantFuture
     private let root: AXUIElement
+    private let chosen: AXUIElement?
     private let bounds: CGRect
     private let scale: Double
 
-    init?(pid: pid_t, bounds: CGRect, scale: Double) {
+    init?(pid: pid_t, window: AXUIElement?, bounds: CGRect, scale: Double) {
         guard let app = AXAccess.application(pid, timeout: ElementReader.messagingTimeout) else { return nil }
         root = app
+        chosen = window
         self.bounds = bounds
         self.scale = scale
     }
@@ -462,7 +465,7 @@ private final class Walk {
     }
 
     func run() {
-        let window = element(root, kAXFocusedWindowAttribute) ?? element(root, kAXMainWindowAttribute)
+        let window = chosen ?? element(root, kAXFocusedWindowAttribute) ?? element(root, kAXMainWindowAttribute)
         let overlays = openOverlays(window: window)
         let roots = overlays.map { Item(ref: $0.ref, clip: bounds, layer: $0.layer) } + (window.map { [Item(ref: $0, clip: bounds, layer: nil)] } ?? [])
         let deadline = Date().addingTimeInterval(ElementReader.budget)
@@ -562,6 +565,8 @@ private final class Walk {
             for item in node(bar).children where !outOfTime() && Self.isSelected(item) { node(item).children.forEach(add) }
         }
         focused = element(root, kAXFocusedUIElementAttribute)
+        // In a window of the user's: what they have selected there is not Glide's to read.
+        if let chosen, let there = focused, Node.single(there, kAXWindowAttribute).map({ CFEqual($0, chosen) }) != true { focused = nil }
         var p = focused
         for _ in 0..<16 {
             guard let ref = p, !outOfTime() else { break }

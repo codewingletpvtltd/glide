@@ -195,6 +195,9 @@ enum Prefs {
         get { bool(unrestrictedKey, default: false) }
         set { d.set(newValue, forKey: unrestrictedKey) }
     }
+    /// Tasks run on Glide's own hidden screen. Not offered in Settings until that can do a whole task.
+    static let secondScreenKey = "secondScreen"
+    static var secondScreen: Bool { bool(secondScreenKey, default: false) }
     static let outsideControlKey = "outsideControl"
     static let outsideControlAllowedKey = "outsideControlAllowed"
     static var outsideControl: Bool {
@@ -2061,9 +2064,7 @@ struct DisplaysSettings: View {
 
     /// At once, so the first frame already has every row.
     private static func connected() -> [DisplayInfo] {
-        NSScreen.screens.compactMap { screen in
-            (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID).map { Displays.info($0, name: screen.localizedName) }
-        }
+        NSScreen.usersOwn.compactMap { screen in screen.displayID.map { Displays.info($0, name: screen.localizedName) } }
     }
 
     private func choice(_ title: String, _ value: Binding<String?>) -> some View {

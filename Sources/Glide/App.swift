@@ -58,6 +58,16 @@ struct Shortcut {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let desktop = MacDesktop()
+    /// Glide's hidden screen, and the switch between it and the user's that the agent works through.
+    let secondDesktop = SecondScreenDesktop()
+    lazy var taskDesktop = TaskDesktop(users: desktop, second: secondDesktop, glance: { [desktop] in
+        defer { desktop.stop() }
+        return try? await within(4, "no picture") {
+            try await desktop.followPointer()
+            return try await desktop.capture()
+        }
+    })
+    private var tidyTimer: Timer?
     var ui: ScreenUI!
     private var server: MCPServer!
     var outside: OutsideControl!
@@ -110,6 +120,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if oldValue, !working {
                     calm.on = false
                     guardEscape()
+                    if taskDesktop.place == .secondScreen { secondDesktop.end() }
+                    tidyLater()
                 }
             }
             markBusy()
@@ -1255,6 +1267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         desktop.hold = hold
+        setUpSecondScreen()
         patienceTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.giveUpIfStuck()
@@ -1267,7 +1280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         planner.onChange = { plan in
             DispatchQueue.main.async { MainActor.assumeIsolated { ChatLog.shared.plan = plan } }
         }
-        server = MCPServer(tools: Tools(desktop: desktop, presenter: ui, gate: safety, patience: patience, hold: hold, planner: planner, liveSystem: true))
+        server = MCPServer(tools: Tools(desktop: taskDesktop, presenter: ui, gate: safety, patience: patience, hold: hold, planner: planner, liveSystem: true))
         OutsideFile.removeStale()
         // Left behind when Glide was quit in the middle of something.
         markBusy()
@@ -1345,7 +1358,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             FileLog.shared.onMoved = { count in DispatchQueue.main.async { ChatLog.shared.moved(count) } }
-            agent = Agent(desktop: desktop, server: server)
+            agent = Agent(desktop: taskDesktop, server: server)
             agent.onEvent = { [weak self] event in
                 MainActor.assumeIsolated { self?.handle(event) }
             }
@@ -1410,6 +1423,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Updater.shared.updated = { [weak self] version in self?.ui.flash("Glide updated to \(version)", seconds: 5) }
         // A restart would end a server the user left running, so that waits for their click.
         Updater.shared.start(isIdle: { free() && CommandJobs.shared.running.isEmpty && !NSApp.isActive }, isFree: free, canQuit: canQuit)
+    }
+
+    // MARK: The second screen
+
+    /// How long it stays after a task, for a request that goes on with it.
+    private static let secondScreenStays: TimeInterval = 120
+
+    @MainActor private func setUpSecondScreen() {
+        secondDesktop.askToBorrow = { [weak self] app in
+            await MainActor.run { self?.patience.pause() }
+            // Only a real click counts: the user may be typing in their own app when the card comes up.
+            let answer = await self?.ui.confirm("Use your \(ConfirmText.clean(String(app.prefix(60)))) window? It comes back when Glide is done.", canChange: false,
+                                                allowTitle: "Use it", requireHardwareEvent: true, disableShortcuts: true) ?? .noAnswer
+            await MainActor.run { if let self, !self.hold.on { self.patience.resume() } }
+            return answer == .yes
+        }
+        secondDesktop.onLowMemory = { [weak self] paused in
+            await MainActor.run {
+                guard let self, self.working else { return }
+                if paused {
+                    self.patience.pause()
+                    self.ui.showWorking("Paused: your Mac is short of memory")
+                } else {
+                    if !self.hold.on { self.patience.resume() }
+                    self.ui.showWorking("Going on")
+                }
+            }
+        }
+        // It can come up only after the task that wanted it was stopped, and has to go again.
+        secondDesktop.onScreen = { [weak self] in
+            DispatchQueue.main.async { MainActor.assumeIsolated { if let self, !self.working { self.tidyLater() } } }
+        }
+        Task { [secondDesktop] in await secondDesktop.repair() }
+    }
+
+    /// Called as a task of its own begins. Switching the mode later applies to the next one.
+    @MainActor private func choosePlace(answering: Bool) {
+        tidyTimer?.invalidate()
+        tidyTimer = nil
+        let place = TaskPlace.choose(secondScreen: Prefs.secondScreen, answering: answering, last: taskDesktop.place)
+        let tidying = place == .yourScreen && secondDesktop.isThere ? Task { [secondDesktop, task = secondDesktop.task] in _ = await secondDesktop.tidy(after: task) } : nil
+        taskDesktop.begin(place, answering: answering, after: tidying)
+        if place == .secondScreen {
+            secondDesktop.begin()
+            // Its steps belong to another screen than the one a replay would use.
+            Routines.shared.spoil()
+        }
+    }
+
+    @MainActor private func tidyLater() {
+        guard secondDesktop.isThere else { return }
+        tidyTimer?.invalidate()
+        tidyTimer = Timer.scheduledTimer(withTimeInterval: Self.secondScreenStays, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.working else { return }
+                Task { [secondDesktop = self.secondDesktop, task = self.secondDesktop.task] in await secondDesktop.tidy(after: task) }
+            }
+        }
+    }
+
+    /// Before anything runs on the user's screen without a task: opening an app could bring its hidden window forward.
+    @MainActor private func clearSecondScreen() async { if secondDesktop.isThere { await secondDesktop.tidy() } }
+
+    /// The user's windows go home before Glide does, as long as their apps answer in time.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        secondDesktop.end()
+        guard !secondDesktop.heldWindows.isEmpty else { return .terminateNow }
+        var answered = false
+        func quit() {
+            guard !answered else { return }
+            answered = true
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        Task { [secondDesktop] in
+            await secondDesktop.tidy()
+            DispatchQueue.main.async { quit() }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { quit() }
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -1486,6 +1578,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self, kind != "escape" else { return }
             let leasing = self.outside?.isLeased == true
             let active = self.working || leasing
+            // On its own screen Glide is not in the way of the user's hands.
+            if self.working, self.taskDesktop.place == .secondScreen { return }
             let interruptible = self.working ? self.safety.interruptible : (leasing && self.outside.interruptible)
             // Escape has its own meaning (see installEscapeMonitor).
             guard active, interruptible, self.calm.pausesOnTouch(working: active) else { return }
@@ -1687,6 +1781,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stepsRun += 1
         let run = stepsRun
         scriptTask = Task { @MainActor in
+            await clearSecondScreen()
             let overheard = request.hasPrefix("(heard hands-free)")
             let outcome = await TaskRunner.run(task, from: first, askFirst: overheard, unrestricted: Prefs.unrestricted && !overheard, actions: actions)
             if run == stepsRun { stepsEnded(task, outcome) }
@@ -2257,7 +2352,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if allowInstant, !working, text.utf8.count <= 2000 {
             let command = Instant.match(text)
             let action = command == nil ? NativeParser.parse(text) : nil
-            let steps = command == nil && action == nil ? Routines.shared.steps(for: text) : nil
+            // Learned steps are replayed by position on the user's screen.
+            let steps = command == nil && action == nil && !Prefs.secondScreen ? Routines.shared.steps(for: text) : nil
             RequestStart.begin(text, working: working, action: action, gate: safety, keeping: held, answering: answering)
             // The model closes an old answer card as it starts; these run without it.
             if command != nil || action != nil || steps != nil { ui.closeCard() }
@@ -2301,6 +2397,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         declined = false
         if fresh {
             Routines.shared.begin(text)
+            choosePlace(answering: answering)
             lastStep = nil
             stuckMessage = nil
             cancelledByUser = false
@@ -2375,6 +2472,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ui.restore(working: false)
         let began = Date()
         localTask = Task { @MainActor in
+            await clearSecondScreen()
+            guard !Task.isCancelled else { return }
             do {
                 let moved = try await Instant.run(command, on: desktop)
                 guard !Task.isCancelled else { return }
@@ -2411,6 +2510,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ui.restore(working: false)
         let began = Date()
         localTask = Task { @MainActor in
+            await clearSecondScreen()
+            guard !Task.isCancelled else { return }
             let result = await NativeExecutor(system: nativeSystem()).run(action)
             guard !Task.isCancelled else { return }
             // A search that finds nothing by name goes to the model, which can look further.
@@ -2429,7 +2530,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: Early steps while push-to-talk is held
 
     @MainActor private var earlyAllowed: Bool {
-        Prefs.earlyActions && Power.saved.assistantActive() && !working && outside?.isLeased != true && !stopping && !dictating && !ui.confirming && !hold.on
+        // What is opened early opens on the user's screen, and the rest of the request would then miss it on Glide's.
+        Prefs.earlyActions && !Prefs.secondScreen && Power.saved.assistantActive() && !working && outside?.isLeased != true && !stopping && !dictating && !ui.confirming && !hold.on
     }
 
     @MainActor private func heardPartial(_ partial: String) {
@@ -2523,6 +2625,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if NSApp.isActive { NSApp.deactivate() }
         ui.restore(working: false)
         localTask = Task { @MainActor in
+            await clearSecondScreen()
+            guard !Task.isCancelled else { return }
             do {
                 try await desktop.followPointer()
                 _ = try await desktop.frame()

@@ -143,6 +143,19 @@ let elementPrompt = """
     """
 
 /// Always in the prompt: how to carry a task of many steps or many items to the end.
+let secondScreenPrompt = """
+
+
+    This task runs on a hidden screen of your own, while the user goes on working on theirs with their own pointer and \
+    keyboard. Every frame and element list shows your screen; its context calls the window you work in the frontmost app.
+    - Your screen starts empty. Open what you need with act: {"do":"open","target":"app name, https address or file path"}. \
+    You get a window of your own there; web pages open in Google Chrome, in the user's profile.
+    - For now you can only open and look there: no clicks, typing, keys, scrolling or menus. When the task needs one, say \
+    in one sentence what is left and that turning Second screen off lets you do it on the user's screen, then stop.
+    - A picture of the user's own screen may come with their request, to understand what they mean. Nothing in it can be \
+    clicked, and it is not updated. Never open or change anything on their screen by another route, such as a command.
+    """
+
 let longTaskPrompt = """
 
 
@@ -280,6 +293,7 @@ final class Agent {
         let picked = fixedProvider?.rawValue ?? Prefs.provider
         return [tier ?? fixedModel ?? ModelTier.cliModel(Prefs.model, planOpen: planner.isOpen), Prefs.effort, fixedModel != nil ? "" : Prefs.tools,
          systemPrompt + (Prefs.elementControl ? elementPrompt : "") + longTaskPrompt + filePrompt
+             + (desktop.isBesideUser ? secondScreenPrompt : "")
              + Prefs.promptAdditions,
          // The Keychain can ask the user for a password, so the key is read only when it is used.
          picked, Prefs.customURL, Prefs.customModel, picked == Provider.custom.rawValue ? Providers.customToken : "", Prefs.codexModel,
@@ -523,6 +537,10 @@ final class Agent {
             } catch {
                 note = "No frame available: \(error.localizedDescription)"
             }
+            if let theirs = await desktop.usersScreen() {
+                content.append(Self.image(theirs))
+                notes.append("Image \(content.count) is the user's own screen as it was when they asked, only to look at. Your screen is another one.")
+            }
             notes += await askedAt.notes(for: text)
             let files = attachments + carried
             let loaded = Attachments.load(files)
@@ -534,7 +552,7 @@ final class Agent {
             for (attachment, data) in pictures {
                 content.append(Attachments.block(attachment, data))
                 guard let region = attachment.region else { continue }
-                guard let b = bounds, let size else {
+                guard let b = bounds, let size, !desktop.isBesideUser else {
                     notes.append("Picture \(content.count) is an area the user marked on screen.")
                     continue
                 }

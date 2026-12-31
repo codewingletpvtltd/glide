@@ -2648,7 +2648,7 @@ final class ChatWindow: NSObject, NSWindowDelegate {
 
     /// Back to where the user last had it, or centred when that is on no screen now.
     private func restoreFrame(_ window: NSWindow) {
-        if window.setFrameUsingName(Self.frameName), Self.reachable(window.frame, on: NSScreen.screens.map(\.visibleFrame)) { return }
+        if window.setFrameUsingName(Self.frameName), Self.reachable(window.frame, on: NSScreen.usersOwn.map(\.visibleFrame)) { return }
         window.setContentSize(NSSize(width: 400, height: 560))
         window.center()
     }

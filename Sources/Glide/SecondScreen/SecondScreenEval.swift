@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import os
 import ScreenCaptureKit
 
 // `Glide --eval-second-screen <part> [folder for pictures]` tries on this Mac what the second screen needs, one part a run:
@@ -370,6 +371,112 @@ private extension Trial {
         let ok = await until(seconds, took)
         say(what, ok, ok ? "\(Int(Date().timeIntervalSince(began) * 1000)) ms" : "no effect")
         return ok
+    }
+
+    // MARK: The desktop a task uses
+
+    /// Opens one thing of each kind the way a task does, looks at it, and gives everything back.
+    func task(_ desktop: SecondScreenDesktop) async throws {
+        let folder = try folder(), file = folder.appendingPathComponent("glide-task-test.txt"), page = folder.appendingPathComponent("glide-test.html")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try "blank test, second screen".write(to: file, atomically: true, encoding: .utf8)
+        try Self.page.write(to: page, atomically: true, encoding: .utf8)
+        // Chrome gets an empty window: a page from a file is a file here, and goes to the user's browser.
+        let steps: [(what: String, target: String, app: String?, expects: String)] = [
+            ("a file", file.path, "TextEdit", "TextEdit"), ("Finder", "Finder", nil, "Finder"), ("Chrome", "Google Chrome", nil, "Google Chrome"),
+            ("the file's app again", "TextEdit", nil, "TextEdit"),
+        ]
+        // Stopped while the screen is still being made: it must not stay behind.
+        let came = OSAllocatedUnfairLock(initialState: false)
+        desktop.onScreen = { came.withLock { $0 = true } }
+        let stopped = Task { try await desktop.frame() }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        stopped.cancel()
+        desktop.end()
+        say("a stopped task gets no picture", (try? await stopped.value) == nil)
+        await desktop.tidy()
+        say("a stop while the screen is made leaves none", !desktop.isThere && !SecondScreen.active().contains(where: SecondScreen.isHidden), came.withLock { $0 } ? "it had come up" : "it had not come up yet")
+        desktop.begin()
+        for step in steps where !isOver {
+            let began = Date()
+            do {
+                try await desktop.perform(.open(step.target, app: step.app))
+                say("open \(step.what)", true, "\(Int(Date().timeIntervalSince(began) * 1000)) ms")
+            } catch {
+                say("open \(step.what)", false, error.localizedDescription)
+                continue
+            }
+            await desktop.settle()
+            let front = Tools.front(in: await desktop.context())
+            say("  it is the window Glide works in", front.app == step.expects, front.app)
+            let looked = Date(), frame = try? await desktop.frame()
+            say("  picture", frame != nil, "\((frame?.count ?? 0) / 1024) KB, \(Int(Date().timeIntervalSince(looked) * 1000)) ms")
+            if let frame, let pictures { try? frame.write(to: pictures.appendingPathComponent("task-\(step.expects.replacingOccurrences(of: " ", with: "-")).jpg")) }
+            let table = await desktop.elements()
+            say("  its elements can be read", (table?.elements.count ?? 0) > 3, "\(table?.elements.count ?? 0)")
+            if step.what == "a file" { say("  the text of the file is there", table?.elements.contains { $0.value?.contains("second screen") == true } == true) }
+        }
+        say("clicks are refused", await desktop.refusal(for: .click(x: 5, y: 5, button: "left", count: 1, modifiers: [])) != nil)
+    }
+
+    /// Everything back on the user's displays and the screen gone. Then the test closes what it opened.
+    func endTask(_ desktop: SecondScreenDesktop) async {
+        let held = desktop.heldWindows, bounds = desktop.frameBounds()
+        let began = Date(), stuck = await desktop.tidy()
+        say("tidy up", stuck.isEmpty && !desktop.isThere, "\(Int(Date().timeIntervalSince(began) * 1000)) ms\(stuck.isEmpty ? "" : ", stuck: \(stuck.joined(separator: ", "))")")
+        if let bounds { say("no display is left there", !SecondScreen.active().map(CGDisplayBounds).contains(bounds)) }
+        await closeTestWindows(held)
+    }
+
+    func closeTestWindows(_ held: [KeptWindow]) async {
+        for window in held where !window.borrowed {
+            let now = WindowMover.frame(of: window)
+            say("\(window.app)'s window is back at its first place", now == window.home, now == window.home ? "" : "\(now.map { "\($0)" } ?? "gone") instead of \(window.home)")
+            if let element = WindowMover.element(of: window), let button = AX.child(element, kAXCloseButtonAttribute) { AX.press(button) }
+            let closed = await until(3) { WindowMover.listed(of: window.pid)?.contains { $0.id == window.id && $0.onScreen } != true }
+            say("  closed", closed)
+            if window.startedApp { NSRunningApplication(processIdentifier: window.pid)?.terminate() }
+        }
+    }
+
+    /// Like `task`, but this process is killed with a window on the hidden screen.
+    func crashInTask(_ desktop: SecondScreenDesktop) async throws {
+        let folder = try folder(), file = folder.appendingPathComponent("glide-crash-test.txt")
+        try "blank test".write(to: file, atomically: true, encoding: .utf8)
+        try await desktop.perform(.open(file.path, app: "TextEdit"))
+        say("killing this process now", desktop.heldWindows.count == 1, folder.path)
+        fflush(stdout)
+        kill(getpid(), SIGKILL)
+    }
+
+    /// What the next launch does after that.
+    func repairAfterCrash() async {
+        let left = (try? JSONDecoder().decode([KeptWindow].self, from: Data(contentsOf: WindowKeeper.defaultFile))) ?? []
+        say("the crashed run left a note of its window", left.count == 1)
+        say("no hidden display is left", !SecondScreen.active().contains(where: SecondScreen.isHidden))
+        for window in left { say("where macOS put it", nil, "\(WindowMover.frame(of: window).map { "\($0)" } ?? "gone"), it belongs at \(window.home)") }
+        await WindowKeeper().repair()
+        say("the note is gone", !FileManager.default.fileExists(atPath: WindowKeeper.defaultFile.path))
+        await closeTestWindows(left)
+    }
+
+    /// How long words wait for the speech model after it was let go for being idle.
+    func speech() async {
+        let store = await SpeechModelStore.shared, model = await store.selected
+        guard model != .apple else { return say("speech model", nil, "none is picked") }
+        let service = SpeechService(root: SpeechModelStore.defaultRoot, idleLimit: 2, isShortOfMemory: { false }) { try await SpeechBackend.load($0, from: $1) }
+        var began = Date()
+        let failed = await service.use(model)?.value
+        say("load \(model.name)", failed == nil, "\(Int(Date().timeIntervalSince(began) * 1000)) ms")
+        for round in 1...2 {
+            for _ in 0..<100 where await service.isReady { try? await Task.sleep(nanoseconds: 100_000_000) }
+            say("it is let go when idle", await !service.isReady)
+            began = Date()
+            await service.wake()
+            // A tone: only the time matters.
+            _ = await service.text(for: (0..<32_000).map { 0.2 * sinf(Float($0) * 0.1) }, builtIn: "")
+            say("the next words had it, round \(round)", await service.isReady, "\(Int(Date().timeIntervalSince(began) * 1000)) ms with the reload")
+        }
     }
 
     // MARK: Parts
@@ -839,7 +946,7 @@ func runSecondScreenEval(_ arguments: [String]) async -> Bool {
         return true
     }
 
-    func besideTheUser(_ screen: SecondScreen) async {
+    func besideTheUser(_ screen: SecondScreen?) async {
         let user = StandIn()
         guard await user.open() else { return trial.say("the test's own window came to the front", false, "nothing was tried") }
         trial.say("macOS counts the test's own keys as real ones", nil, user.ownKeysCount == 1 ? "yes" : "no")
@@ -854,6 +961,13 @@ func runSecondScreenEval(_ arguments: [String]) async -> Bool {
         defer { watch.cancel() }
         let run = Task.detached { () -> String? in
             do {
+                guard let screen else {
+                    let desktop = SecondScreenDesktop()
+                    if part == "task-crash" { try await trial.crashInTask(desktop) }
+                    do { try await trial.task(desktop) } catch { trial.say("run", false, error.localizedDescription) }
+                    await trial.endTask(desktop)
+                    return nil
+                }
                 switch part {
                 case "textedit": try await trial.textEdit(on: screen)
                 case "finder": try await trial.finder(on: screen)
@@ -887,7 +1001,16 @@ func runSecondScreenEval(_ arguments: [String]) async -> Bool {
         user.close()
     }
 
-    guard await onScreen() else { return false }
+    if part == "speech" {
+        await trial.speech()
+    } else if part == "task-repair" {
+        await Task.detached { await trial.repairAfterCrash() }.value
+    } else if part.hasPrefix("task") {
+        await besideTheUser(nil)
+        trial.say("memory of this process", nil, "\(memory) MB before, \(footprintMB()) MB now")
+    } else {
+        guard await onScreen() else { return false }
+    }
     try? await Task.sleep(nanoseconds: 500_000_000)
     await untouched("after it")
     if trial.isOver { trial.say("everything was tried", false, "stopped early: someone used the Mac, or 50 seconds were over") }

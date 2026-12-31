@@ -74,16 +74,51 @@ will get it.
 
 Apple apps, Chrome, VS Code and Office. Slack is not part of it, by decision of the owner on 31 December 2026.
 
-## To solve in Phase 1
+## Phase 1: opening and looking
 
-- The last real display is unplugged or the lid is closed: the hidden one would become the main display.
-- The process that holds the display ends by itself: whoever uses the display must check that it is still there.
-- The user comes to an app that was told Glide's window is active: their typing could go to the hidden window. Their own
-  window has to be raised at that moment.
+Behind the hidden setting `secondScreen` (off). A task opens apps, files and web pages on the hidden screen and looks at
+them. Clicks, keys, scrolling and menus there are refused until they have their own safety checks (Phases 2 and 3).
+
+Decided while building:
+
+- Pictures are single screenshots, not a stream: nothing is recorded or kept between steps, and the capture code for the
+  user's screen is unchanged. The plan had a shared stream.
+- An app that is running must open exactly one new window, or none is taken. If it cannot open one, the user is asked
+  to lend theirs. A click or a modifier key of the user's in that app at that moment also means that none is taken.
+- Learned steps, early steps while speaking, `point`, `handoff` and most of `system` are off in this mode.
+- At a memory warning no further app is started. At a critical level the task pauses, for nine minutes at most, because
+  the AI gives up on a tool call after ten.
+- The process that holds the screen ends when no real display is left, and moves the screen when displays are rearranged.
+
+Seen in the installed app on 31 December 2026 (macOS 15.7.4, two displays):
+
+| What | Result |
+|---|---|
+| Right window for a file, a Finder window and a Chrome window | Yes, each time |
+| Keys the test typed meanwhile, clipboard, pointer | None lost, not touched, not moved |
+| App in front | **Changes for 25 to 43 ms** when Finder or Chrome opens a window, also through Chrome's menu. TextEdit never did |
+| Windows return with their place and size | Yes, 1 to 2 s for three windows |
+| After a forced crash | Screen gone and window at its old place. macOS had put it back by itself, so moving it was not needed |
+| Stop while the screen is being made | None stays behind |
+| Memory of the process | 25 MB with the screen in use |
+
+Glide's memory: the speech model Whisper Large Turbo held 878 MB for as long as Glide ran, outside the figure that
+Activity Monitor shows for Glide. This is the likely cause of the 1.2 GB peak; the peak itself was not reproduced. The
+model is now let go after five idle minutes, and the next recording loads it again: 1.7 s for the first words, with the
+loading done while the user speaks.
+
+The mascot is **B, Pilot**, chosen by the owner on 31 December 2026 from [three drafts](2026-12-31-mascot-drafts.png).
+
+Still open:
+
 - `AppInput.type` does not say how much it sent before it stopped, so a caller must not simply send the text again.
 - `AppInput` has no safety gate or Never touch check of its own. Its first caller must put both in front of it.
+- Menus are found by their English names. In another language Glide asks for the user's window instead.
+- Open steps of saved tasks still run on the user's screen.
+- "Use your window" cannot be remembered per app yet.
 
 ## Not tested
 
+- A whole task with the AI in this mode, the card that asks for a window, and a pause at critical memory: only their parts.
 - Word, Excel and PowerPoint: not installed on this Mac.
 - One display only, unplugging, lid closed, locking, other versions of macOS, typing in Notes, Mail and Calendar.

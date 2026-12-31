@@ -268,7 +268,7 @@ final class HealthCheck: ObservableObject {
         let rosetta = sysctlbyname("sysctl.proc_translated", &translated, &size, nil, 0) == 0 && translated == 1
         let info = Bundle.main.infoDictionary
         let version = "\(info?["CFBundleShortVersionString"] as? String ?? "dev") (\(info?["CFBundleVersion"] as? String ?? "-"))"
-        let screens = NSScreen.screens.count
+        let screens = NSScreen.usersOwn.count
         let detail = "Glide \(version), \(ProcessInfo.processInfo.operatingSystemVersionString), "
             + "\(isArm ? "Apple chip" : "Intel chip"), \(screens) display\(screens == 1 ? "" : "s")."
         guard !rosetta else {

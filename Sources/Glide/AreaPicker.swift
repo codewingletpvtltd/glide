@@ -264,9 +264,7 @@ final class AreaPicker {
     }
 
     private static func displays() -> [GlideScreen] {
-        Displays.arrange(NSScreen.screens.compactMap { s in
-            (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID).map { Displays.info($0, name: s.localizedName) }
-        }, .saved)
+        Displays.arrange(NSScreen.usersOwn.compactMap { s in s.displayID.map { Displays.info($0, name: s.localizedName) } }, .saved)
     }
 
     private nonisolated static func pick(_ info: [String: Any], own: pid_t) -> WindowPick? {
