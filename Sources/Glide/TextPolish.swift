@@ -284,6 +284,6 @@ final class TextPolish: @unchecked Sendable {
         guard !clean.isEmpty, clean.count <= selection.count * 4 + 2000 else { return nil }
         // The line break of a whole selected line stays, or it would join the next one.
         let end = selection.reversed().prefix { $0.isWhitespace }.reversed()
-        return selection.prefix { $0.isWhitespace } + clean + String(end)
+        return String(selection.prefix { $0.isWhitespace }) + clean + String(end)
     }
 }

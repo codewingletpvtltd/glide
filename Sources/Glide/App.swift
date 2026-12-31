@@ -1660,7 +1660,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ui.showWorking(task.name)
         let system = nativeSystem()
         let actions = TaskRunner.Actions(
-            confirm: { [ui] in await ui.confirm($0, canChange: false) == .yes },
+            confirm: { [ui] in await ui?.confirm($0, canChange: false) == .yes },
             open: { target in
                 let result = await NativeExecutor(system: system).run(.open(target: target))
                 return result.ok || result.opened != nil ? nil : result.message
@@ -2401,7 +2401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Keys and clicks from a spoken command pass the same gate and confirmation card as the agent's.
     @MainActor private func nativeSystem() -> LiveSystem {
-        LiveSystem(desktop: desktop, gate: safety, ask: { [ui] in await ui.confirm(ConfirmText.clean($0), canChange: false) })
+        LiveSystem(desktop: desktop, gate: safety, ask: { [ui] in await ui?.confirm(ConfirmText.clean($0), canChange: false) ?? .noAnswer })
     }
 
     /// Opens, finds or switches something through the OS in one step. If that fails, the agent takes the request.
@@ -2526,7 +2526,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             do {
                 try await desktop.followPointer()
                 _ = try await desktop.frame()
-                let done = try await Routines.replay(steps, on: desktop, gate: safety) { [ui] in await ui.confirm($0, canChange: false) }
+                let done = try await Routines.replay(steps, on: desktop, gate: safety) { [ui] in await ui?.confirm($0, canChange: false) ?? .noAnswer }
                 guard !Task.isCancelled else { return }
                 // The user's no ends it here: the model would only ask for the same again.
                 ui.flash(done ? "Done" : "Stopped", seconds: 2)

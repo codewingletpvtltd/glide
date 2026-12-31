@@ -19,7 +19,12 @@ struct ThemeTests {
 
     private func contrast(_ a: [CGFloat], _ b: [CGFloat]) -> CGFloat {
         func luminance(_ c: [CGFloat]) -> CGFloat {
-            zip(c, [0.2126, 0.7152, 0.0722]).map { v, weight in (v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)) * weight }.reduce(0, +)
+            let weights: [CGFloat] = [0.2126, 0.7152, 0.0722]
+            return zip(c, weights).reduce(CGFloat(0)) { sum, part in
+                let (v, weight) = part
+                let linear: CGFloat = v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+                return sum + linear * weight
+            }
         }
         let (x, y) = (luminance(a), luminance(b))
         return (max(x, y) + 0.05) / (min(x, y) + 0.05)

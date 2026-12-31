@@ -874,10 +874,11 @@ struct WatchAndClickWhenTests {
         let spotA = CGRect(x: 40, y: 40, width: 32, height: 32)
         let spotB = CGRect(x: 200, y: 120, width: 32, height: 32)
         let gap = Array(repeating: [(rect: CGRect, grey: CGFloat)](), count: 7)
-        desktop.script = Array(repeating: [], count: 10)
-            + [[(spotA, 0)]] + gap
-            + [[(spotB, 0)]] + gap
-            + [[(spotA, 0)]] + [[]]
+        // In parts, for versions of Swift that give up on one long sum.
+        var script: [[(rect: CGRect, grey: CGFloat)]] = Array(repeating: [], count: 10)
+        for spot in [spotA, spotB] { script += [[(spot, 0)]] + gap }
+        script += [[(spotA, 0)], []]
+        desktop.script = script
         let reply = await tools().call("act", ["actions": [["do": "watch", "x": 0, "y": 0, "width": 320, "height": 200, "seconds": 8]]])
         #expect(reply["isError"] as? Bool != true)
         let text = words(reply)
@@ -976,8 +977,9 @@ struct WatchAndClickWhenTests {
     @Test func aRecordingGoesOnPastItsQuietAndIsDroppedOnStop() async throws {
         let early = CGRect(x: 40, y: 50, width: 32, height: 32), late = CGRect(x: 100, y: 90, width: 32, height: 32)
         let gap = Array(repeating: [(rect: CGRect, grey: CGFloat)](), count: 28)
-        let script = Array(repeating: [], count: 14) + [[(early, 0)], [(early, 0)], [(early, 0)]] + gap
-            + [[(late, 0)], [(late, 0)], [(late, 0)], []]
+        func still(_ frames: Int) -> [[(rect: CGRect, grey: CGFloat)]] { Array(repeating: [], count: frames) }
+        let atFirst: [[(rect: CGRect, grey: CGFloat)]] = [[(early, 0)], [(early, 0)], [(early, 0)]], atLast: [[(rect: CGRect, grey: CGFloat)]] = [[(late, 0)], [(late, 0)], [(late, 0)], []]
+        let script = still(14) + atFirst + gap + atLast
         let click: [String: Any] = ["actions": [["do": "click", "x": 10, "y": 10]]]
         let watch: [String: Any] = ["actions": [["do": "watch", "x": 20, "y": 30, "width": 150, "height": 120, "seconds": 1]]]
         let tools = tools()
@@ -988,10 +990,10 @@ struct WatchAndClickWhenTests {
         #expect(words(both).components(separatedBy: "@").count == 3, "\(words(both))")
 
         // Quiet at the end of the recording must not end the watch before the live screen is looked at.
-        desktop.setScript(Array(repeating: [], count: 14) + [[(early, 0)], [(early, 0)], [(early, 0)], []])
+        desktop.setScript(still(14) + atFirst + still(1))
         _ = await tools.call("act", click)
         try await Task.sleep(nanoseconds: 4_000_000_000)
-        desktop.setScript(Array(repeating: [], count: 8) + [[(late, 0)], [(late, 0)], [(late, 0)], []])
+        desktop.setScript(still(8) + atLast)
         let live = await tools.call("act", watch)
         #expect(words(live).components(separatedBy: "@").count == 3, "\(words(live))")
 

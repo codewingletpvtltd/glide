@@ -808,15 +808,17 @@ enum Providers {
                 .map { "\(home)/\(folder)/\($0)/\(rest)" }
         }
         let fnm = ["Library/Application Support/fnm", ".local/share/fnm", ".fnm"]
-        return ["\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"]
-            + (command == "claude" ? ["\(home)/.claude/local"] : [])
-            + (command == "codex" ? ["\(home)/.codex/packages/standalone/current/bin"] : [])
-            + [".npm-global/bin", ".bun/bin", ".volta/bin", ".asdf/shims", ".local/share/mise/shims", "Library/pnpm", ".nix-profile/bin",
+        // In parts: some versions of Swift give up on one long sum.
+        var folders = ["\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"]
+        folders += (command == "claude" ? ["\(home)/.claude/local"] : [])
+        folders += (command == "codex" ? ["\(home)/.codex/packages/standalone/current/bin"] : [])
+        folders += [".npm-global/bin", ".bun/bin", ".volta/bin", ".asdf/shims", ".local/share/mise/shims", "Library/pnpm", ".nix-profile/bin",
                ".npm-packages/bin", ".yarn/bin", "n/bin", "bin"].map { "\(home)/\($0)" }
-            + ["/opt/local/bin"]
-            + fnm.flatMap { ["\(home)/\($0)/aliases/default/bin"] + versions("\($0)/node-versions", "installation/bin") }
-            + versions(".local/share/mise/installs/node", "bin") + versions(".nvm/versions/node", "bin")
-            + (command == "codex" ? ["", home].map { "\($0)/Applications/Codex.app/Contents/Resources" } : [])
+        folders.append("/opt/local/bin")
+        folders += fnm.flatMap { ["\(home)/\($0)/aliases/default/bin"] + versions("\($0)/node-versions", "installation/bin") }
+        folders += versions(".local/share/mise/installs/node", "bin") + versions(".nvm/versions/node", "bin")
+        folders += (command == "codex" ? ["", home].map { "\($0)/Applications/Codex.app/Contents/Resources" } : [])
+        return folders
     }
 
     /// The PATH an interactive login shell sets up, so installs through nvm, volta or asdf are found.
