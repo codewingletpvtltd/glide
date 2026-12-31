@@ -113,7 +113,12 @@ final class Voice {
     private var recognizer: SFSpeechRecognizer?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
-    private var recording = false
+    private var recording = false {
+        didSet {
+            let isOn = recording
+            models.service.isRecording.withLock { $0 = isOn }
+        }
+    }
     private var text = ""
     private var committed = ""
     private var lastSegment = ""
@@ -187,6 +192,7 @@ final class Voice {
         let r = apple?.1
         appleListens = r != nil
         audio.speechStarted()
+        if models.selected != .apple { Task { [service = models.service] in await service.wake() } }
         backup.begin()
         backingUp = true
         seen.withLock { $0 = 0 }

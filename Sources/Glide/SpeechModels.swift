@@ -376,10 +376,24 @@ actor SpeechService {
     private var notice: String?
     /// The newest pass, cancelled or not. A model takes one at a time, so the next waits for it to really end.
     private var lastPass: Task<String?, Never>?
+    /// A loaded Whisper Turbo holds almost 900 MB, so a model nobody speaks to is let go and loaded again when a
+    /// recording starts.
+    private let idleLimit: TimeInterval
+    private let isShortOfMemory: @Sendable () -> Bool
+    private var usedAt = Date()
+    private var resting: Task<Void, Never>?
+    /// Let go for being idle, not for failing or being switched off.
+    private var asleep = false
+    /// Being loaded again after that. It worked before, so what is said meanwhile is worth holding for it.
+    private var waking: Task<Error?, Never>?
 
-    init(root: URL, timeout: TimeInterval = 8, log: @escaping @Sendable (String) -> Void = { _ in }, load: @escaping SpeechModelStore.Loader) {
+    init(root: URL, timeout: TimeInterval = 8, idleLimit: TimeInterval = 300,
+         isShortOfMemory: @escaping @Sendable () -> Bool = { MemoryLevel.now() > .normal },
+         log: @escaping @Sendable (String) -> Void = { _ in }, load: @escaping SpeechModelStore.Loader) {
         self.root = root
         self.timeout = timeout
+        self.idleLimit = idleLimit
+        self.isShortOfMemory = isShortOfMemory
         self.log = log
         self.load = load
     }
@@ -389,6 +403,7 @@ actor SpeechService {
         _ = try await run([Float](repeating: 0, count: 16_000))
         loaded = (model, run)
         lastPass = nil
+        restWhenIdle()
         guard wanted == model else { return }
         notice = nil
         slowInARow = 0
@@ -404,6 +419,8 @@ actor SpeechService {
             lastPass = nil
         }
         wanted = model
+        asleep = false
+        waking = nil
         if loaded?.model == model { return nil }
         loaded = nil
         loading?.cancel()
@@ -428,6 +445,54 @@ actor SpeechService {
         guard wanted == model else { return }
         loaded = (model, run)
         notice = nil
+        waking = nil
+        restWhenIdle()
+    }
+
+    /// Call when a recording starts: the model loads while the user speaks.
+    func wake() {
+        usedAt = Date()
+        guard asleep, let load = use(wanted) else { return }
+        let model = wanted
+        waking = load
+        Task {
+            guard let error = await load.value, wanted == model, loaded == nil else { return }
+            // It worked before, so this is no broken download. Each new recording tries again.
+            log("speech model \(model.rawValue) did not load again: \(VoiceLog.describe(error))")
+            asleep = true
+            notice = nil
+        }
+    }
+
+    /// Set while a recording runs, which can be longer than the idle limit. From any thread.
+    nonisolated let isRecording = OSAllocatedUnfairLock(initialState: false)
+
+    private func restWhenIdle() {
+        usedAt = Date()
+        resting?.cancel()
+        resting = Task { [weak self, idleLimit] in
+            while !Task.isCancelled {
+                guard (try? await Task.sleep(nanoseconds: UInt64(idleLimit / 10 * 1e9))) != nil, await self?.letGoIfIdle() == false else { return }
+            }
+        }
+    }
+
+    /// True once there is nothing left to let go of.
+    private func letGoIfIdle() -> Bool {
+        guard loaded != nil else { return true }
+        let idle = Date().timeIntervalSince(usedAt)
+        guard passes == 0, !isRecording.withLock({ $0 }), idle >= idleLimit || idle >= idleLimit / 10 && isShortOfMemory() else { return false }
+        asleep = loaded?.model == wanted
+        loaded = nil
+        lastPass = nil
+        return true
+    }
+
+    /// Transcriptions under way, also ones that ran out of time and still hold the model.
+    private var passes = 0
+    private func passEnded() {
+        passes -= 1
+        usedAt = Date()
     }
 
     var isReady: Bool { loaded != nil && loaded?.model == wanted }
@@ -449,7 +514,10 @@ actor SpeechService {
     /// `builtIn` is what macOS heard, or nil when its recogniser did not run, so its silence proves nothing.
     func text(for samples: [Float], builtIn: String?) async -> String {
         let fallback = builtIn ?? ""
-        guard let loaded, loaded.model == wanted, SpeechAudio.worthTranscribing(samples) else { return fallback }
+        guard SpeechAudio.worthTranscribing(samples) else { return fallback }
+        wake()
+        if let waking { _ = try? await within(timeout, "") { await waking.value } }
+        guard let loaded, loaded.model == wanted else { return fallback }
         // A long dictation takes longer to transcribe than a short command.
         let run = loaded.run, limit = timeout + Double(samples.count) / SpeechAudio.rate * 0.6
         // Whisper never decodes the last second of a clip, which can be all of a short "yes".
@@ -458,7 +526,9 @@ actor SpeechService {
         // Not a task group: that waits for every child, and a stuck model doesn't answer to cancellation.
         let once = Once()
         let log = self.log, before = lastPass
+        passes += 1
         let work = Task { () -> String? in
+            defer { self.passEnded() }
             _ = await before?.value
             do {
                 try Task.checkCancellation()

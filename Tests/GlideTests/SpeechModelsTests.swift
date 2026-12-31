@@ -22,6 +22,62 @@ struct SpeechServiceTests {
         #expect(await s.text(for: speech, builtIn: "open the rapport") == "open the report")
     }
 
+    /// Almost 900 MB for Whisper Turbo, so it must really go, and nobody's words may be worse for it.
+    @Test func anIdleModelIsLetGoAndLoadedAgainForTheNextWords() async throws {
+        let loads = OSAllocatedUnfairLock(initialState: 0)
+        let s = SpeechService(root: FileManager.default.temporaryDirectory, timeout: 5, idleLimit: 0.3, isShortOfMemory: { false }) { _, _ in
+            loads.withLock { $0 += 1 }
+            try await Task.sleep(nanoseconds: 200_000_000)
+            return { _ in "from the model" }
+        }
+        _ = await s.use(.whisperTurbo)?.value
+        #expect(await s.isReady)
+        for _ in 0..<100 where await s.isReady { try await Task.sleep(nanoseconds: 50_000_000) }
+        #expect(await !s.isReady)
+        #expect(await s.text(for: speech, builtIn: "from macOS") == "from the model")
+        #expect(loads.withLock { $0 } == 2)
+    }
+
+    @Test func aModelThatFailsToLoadAgainIsTriedForTheNextWords() async throws {
+        let loads = OSAllocatedUnfairLock(initialState: 0)
+        let s = SpeechService(root: FileManager.default.temporaryDirectory, timeout: 5, idleLimit: 0.2, isShortOfMemory: { false }) { _, _ in
+            let n = loads.withLock { $0 += 1; return $0 }
+            if n == 2 { throw GlideError("out of memory") }
+            return { _ in "from the model" }
+        }
+        _ = await s.use(.whisperTurbo)?.value
+        for _ in 0..<100 where await s.isReady { try await Task.sleep(nanoseconds: 50_000_000) }
+        #expect(await s.text(for: speech, builtIn: "from macOS") == "from macOS")
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(await s.text(for: speech, builtIn: "from macOS") == "from the model")
+        #expect(await s.takeNotice() == nil)
+    }
+
+    @Test func aModelStaysForAsLongAsARecordingRuns() async throws {
+        let s = SpeechService(root: FileManager.default.temporaryDirectory, timeout: 5, idleLimit: 0.1, isShortOfMemory: { true }) { _, _ in { _ in "from the model" } }
+        s.isRecording.withLock { $0 = true }
+        _ = await s.use(.whisperTurbo)?.value
+        try await Task.sleep(nanoseconds: 400_000_000)
+        #expect(await s.isReady)
+        s.isRecording.withLock { $0 = false }
+        for _ in 0..<100 where await s.isReady { try await Task.sleep(nanoseconds: 50_000_000) }
+        #expect(await !s.isReady)
+    }
+
+    @Test func aModelIsNotLetGoInTheMiddleOfAPass() async throws {
+        let s = SpeechService(root: FileManager.default.temporaryDirectory, timeout: 5, idleLimit: 0.1, isShortOfMemory: { true }) { _, _ in
+            { _ in
+                try await Task.sleep(nanoseconds: 600_000_000)
+                return "from the model"
+            }
+        }
+        _ = await s.use(.whisperTurbo)?.value
+        async let text = s.text(for: speech, builtIn: "from macOS")
+        try await Task.sleep(nanoseconds: 300_000_000)
+        #expect(await s.isReady)
+        #expect(await text == "from the model")
+    }
+
     @Test func builtInTextUntilAModelIsReady() async {
         let s = service { _ in "never" }
         #expect(await s.text(for: speech, builtIn: "what macOS heard") == "what macOS heard")

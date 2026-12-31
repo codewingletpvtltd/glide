@@ -1122,6 +1122,7 @@ final class Listener {
         early?.invalidate()
         // More words arrived, so a model pass on the earlier audio is out of date.
         dropEarlyPass()
+        if SpeechModelStore.shared.selected != .apple { Task { await SpeechModelStore.shared.service.wake() } }
         let wait = Self.pause(after: partial)
         lastWait = wait
         silence = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in

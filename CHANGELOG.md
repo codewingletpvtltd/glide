@@ -8,6 +8,7 @@ Next version: 2.0.
 
 ### Fixed
 
+- Glide gives back the memory of a downloaded speech model, almost 900 MB for Whisper Large Turbo, after five minutes without speech. It loads again while you speak.
 - During a long step, such as a web search or a helper's work, the bar says at least every minute that Glide is still on it, or what Glide last wrote about it. After you use the Mac, the paused bar counts down before the task goes on, with **Resume** and **Stop**. The count waits while a question is open or you talk or type to Glide, and after you said No to a step the task waits for **Resume**. When you ask something during a task, Glide is told to answer it and carry on.
 - Glide no longer freezes when the Mac's microphone does not stop: it is stopped in the background, given up on after two seconds, and a new one is opened.
 - Finding a file by a single word no longer closes Glide.
