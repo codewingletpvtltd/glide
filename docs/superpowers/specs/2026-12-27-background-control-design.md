@@ -2,6 +2,8 @@
 
 Date: 27 December 2026. Status: draft, not approved. Nothing is built.
 
+**Replaced** by the [second screen design](2026-12-31-second-screen-design.md). Kept as the fallback, should a hidden display not work.
+
 Everything about Glide here was read in code. Nothing was run. macOS behaviour comes from documentation and from reading Cua Driver's source, and is unproven until the Phase 0 spikes.
 
 ## 1. Intent

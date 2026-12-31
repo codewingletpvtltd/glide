@@ -5,6 +5,7 @@ import SwiftUI
 signal(SIGPIPE, SIG_IGN)
 
 let arguments = CommandLine.arguments
+if arguments.dropFirst().first == SecondScreen.holderArgument { SecondScreen.hold() }
 if arguments.dropFirst().contains("--mcp") {
     exit(OutsideProxy.run(arguments: arguments))
 }
@@ -490,6 +491,12 @@ if let i = arguments.firstIndex(of: "--shot") {
 } else if arguments.contains("--eval-windows") {
     Task { @MainActor in
         exit(await runWindowEval() ? 0 : 1)
+    }
+    app.run()
+} else if let i = arguments.firstIndex(of: "--eval-second-screen") {
+    let rest = Array(arguments[(i + 1)...])
+    Task { @MainActor in
+        exit(await runSecondScreenEval(rest) ? 0 : 1)
     }
     app.run()
 } else if arguments.contains("--eval-elements") {

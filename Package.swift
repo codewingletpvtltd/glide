@@ -10,8 +10,10 @@ let package = Package(
     ],
     targets: [
         .target(name: "ObjCExceptionCatcher"),
+        .target(name: "VirtualDisplay"),
         .executableTarget(name: "Glide", dependencies: [
             "ObjCExceptionCatcher",
+            "VirtualDisplay",
             .product(name: "WhisperKit", package: "WhisperKit"),
             .product(name: "FluidAudio", package: "FluidAudio"),
         ], swiftSettings: [.swiftLanguageMode(.v5)]),

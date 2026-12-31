@@ -12,7 +12,8 @@ To install and use Glide, start with the [main README](../README.md).
 In [superpowers/specs](superpowers/specs), one file per feature, named by date. Each says at the top whether it was approved or built when it was written.
 
 - [Saved tasks with steps](superpowers/specs/2026-12-21-saved-task-steps-design.md)
-- [Background control](superpowers/specs/2026-12-27-background-control-design.md): a plan for later, not built yet.
+- [Second screen](superpowers/specs/2026-12-31-second-screen-design.md): Glide working beside the user on a hidden display. Being tested, not in the product yet.
+- [Background control](superpowers/specs/2026-12-27-background-control-design.md): the earlier plan, kept as the fallback.
 ## Pictures and video
 
 [images](images) and [media](media) hold the files the main README shows.
