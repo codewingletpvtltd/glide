@@ -798,7 +798,13 @@ struct AXAccessTests {
 private final class WatchDesktop: Desktop {
     var bounds: CGRect? = CGRect(x: 0, y: 0, width: 320, height: 200)
     /// Dark boxes drawn on each capture() call, in order; the last stays once exhausted.
-    var script: [[(rect: CGRect, grey: CGFloat)]] = [[]]
+    /// A recording can still be capturing while a test swaps it.
+    var script: [[(rect: CGRect, grey: CGFloat)]] {
+        get { lock.withLock { boxes } }
+        set { lock.withLock { boxes = newValue } }
+    }
+    private let lock = NSLock()
+    private var boxes: [[(rect: CGRect, grey: CGFloat)]] = [[]]
     var generation = 0
     var onCapture: ((Int) -> Void)?
     var listed: [UIElement] = []
@@ -808,8 +814,7 @@ private final class WatchDesktop: Desktop {
     var clickTimes: [Date] = []
 
     func setScript(_ next: [[(rect: CGRect, grey: CGFloat)]]) {
-        script = next
-        captures = 0
+        lock.withLock { (boxes, captures) = (next, 0) }
     }
 
     func frame() async throws -> Data {
@@ -817,13 +822,17 @@ private final class WatchDesktop: Desktop {
     }
 
     func capture() async throws -> Data {
-        captureTimes.append(Date())
-        let call = captures
+        let call = lock.withLock { () -> Int in
+            captureTimes.append(Date())
+            return captures
+        }
+        // May swap the script, so it is read after this.
         onCapture?(call)
-        // One copy, since a test may swap the script while a recording is still capturing.
-        let script = self.script
+        let script = lock.withLock { () -> [[(rect: CGRect, grey: CGFloat)]] in
+            captures += 1
+            return boxes
+        }
         let index = min(call, max(0, script.count - 1))
-        captures += 1
         let size = CGRect(x: 0, y: 0, width: 320, height: 200)
         var image = CIImage(color: .white).cropped(to: size)
         if !script.isEmpty {
