@@ -1194,6 +1194,9 @@ final class SafetyGate {
     private let appName: (String) -> String?
     /// True only on the terminal agent gate: refuses acting in code-running apps and opening programs/scripts.
     private let blocksCodeApps: Bool
+    /// The user cannot see the screen the task works on: whatever sends, posts, pays or deletes needs their yes, also when
+    /// their request or their safety settings would cover it.
+    private let asksAlways: () -> Bool
     private let frontmost: () async -> String?
 
     var isOutsideMode: Bool { blocksCodeApps }
@@ -1215,15 +1218,17 @@ final class SafetyGate {
          systemPrompt: @escaping () -> Bool = { SystemPrompt.takesKeys() },
          appName: @escaping (String) -> String? = { _ in nil },
          blocksCodeApps: Bool = false,
+         asksAlways: @escaping () -> Bool = { false },
          frontmost: @escaping () async -> String? = { nil }) {
         self.appName = appName
         self.secureInput = secureInput
         self.systemPrompt = systemPrompt
         self.probe = probe
         // A terminal agent's gate stays strict whatever the user's safety settings say, except in Unrestricted.
-        self.askBeforeSending = blocksCodeApps ? { true } : askBeforeSending
-        self.ultraFree = blocksCodeApps ? { false } : ultraFree
-        self.unrestricted = unrestricted
+        self.askBeforeSending = blocksCodeApps ? { true } : { askBeforeSending() || asksAlways() }
+        self.ultraFree = blocksCodeApps ? { false } : { ultraFree() && !asksAlways() }
+        self.unrestricted = { unrestricted() && !asksAlways() }
+        self.asksAlways = asksAlways
         self.now = now
         self.pasteboard = pasteboard
         self.blocksCodeApps = blocksCodeApps
@@ -1469,7 +1474,7 @@ final class SafetyGate {
     private func spend(_ risk: Risk, names: [String]) -> Bool {
         let label = names.reduce(into: risk.words) { $0.formUnion(Self.words($1)) }
         // Asking before sending may have been switched on since the request was given.
-        let mustAsk = (risk == .send || risk == .post) && askBeforeSending()
+        let mustAsk = (risk == .send || risk == .post) && askBeforeSending() || asksAlways()
         return lock.withLock {
             // Paying always asks for itself: a yes about something else must not pay. The model's yes lasts only until the
             // next `act` batch ends or a minute passes, and covers only a step its summary named, by kind or by label.
@@ -1645,7 +1650,7 @@ final class SafetyGate {
         if let message { question += " Last typed: “\(message.prefix(Self.maxQuoted))\(message.count > Self.maxQuoted ? "…” (cut)" : "”")" }
         let sends = risk == .send || risk == .post
         let why = again ? AskReason.again : risk == .pay ? AskReason.pay : sends && lock.withLock({ sendForbidden }) ? AskReason.heldBack
-            : sends && askBeforeSending() ? AskReason.careful : AskReason.uncovered(risk)
+            : asksAlways() ? AskReason.unseen : sends && askBeforeSending() ? AskReason.careful : AskReason.uncovered(risk)
         try await confirmed(question, because: why, action, probed: probed, about: target?.frame.rect, ask: ask)
         passed(action, in: app, risk: risk, sent: sending)
         return risk
@@ -2284,6 +2289,20 @@ enum FocusProbe {
     }
 }
 
+/// A screen the gate can look at before a step.
+protocol ProbedDesktop: AnyObject {
+    var isBesideUser: Bool { get }
+    /// The app the next keys are for.
+    var targetApp: pid_t? { get }
+    /// The window a task on Glide's own screen works in. Nil on the user's screen, where the one in front counts.
+    var probedWindow: (pid: pid_t, window: AXUIElement)? { get }
+    func screenRect(x: Double, y: Double, width: Double, height: Double) -> CGRect?
+}
+
+extension MacDesktop: ProbedDesktop {
+    var probedWindow: (pid: pid_t, window: AXUIElement)? { nil }
+}
+
 enum AXProbe {
     private static func isGlideWindow(at point: CGPoint, passThroughNumbers: Set<Int>) -> Bool {
         // Fail closed when macOS does not return the window list.
@@ -2291,7 +2310,9 @@ enum AXProbe {
         return PassThroughWindow.isGlideWindow(at: point, in: windows, passThroughNumbers: passThroughNumbers)
     }
 
-    static func target(for action: Action, on desktop: MacDesktop) async -> ActionTarget? {
+    /// With a `probedWindow`, keys are judged by what has the keyboard in that window, never by the user's.
+    static func target(for action: Action, on desktop: ProbedDesktop) async -> ActionTarget? {
+        let chosen = desktop.probedWindow
         let needsWindowCheck: Bool
         switch action {
         case .click, .drag: needsWindowCheck = true
@@ -2301,7 +2322,7 @@ enum AXProbe {
             let ignored: Set<Int> = needsWindowCheck ? Set((NSApp?.windows ?? []).filter(\.ignoresMouseEvents).map(\.windowNumber)) : []
             return (NSWorkspace.shared.frontmostApplication, ignored)
         }
-        var app = frontApp
+        var app = desktop.isBesideUser ? chosen.flatMap { NSRunningApplication(processIdentifier: $0.pid) } : frontApp
         var element: AXUIElement?
         var bundle = app?.bundleIdentifier ?? ""
         var defaultButton = ""
@@ -2352,7 +2373,8 @@ enum AXProbe {
             // shortcut: a focused-element query that times out gives no role; it then counts as a password field only while macOS reports secure input, so typing in slow apps still works.
             if let pid = app?.processIdentifier, let root = AXAccess.application(pid, timeout: 0.6) {
                 element = child(root, kAXFocusedUIElementAttribute)
-                if FocusProbe.isReturn(action), let window = child(root, kAXFocusedWindowAttribute),
+                if let chosen, let focused = element, child(focused, kAXWindowAttribute).map({ CFEqual($0, chosen.window) }) != true { element = nil }
+                if FocusProbe.isReturn(action), let window = chosen?.window ?? child(root, kAXFocusedWindowAttribute),
                    let button = child(window, kAXDefaultButtonAttribute) {
                     pressedByReturn = button
                     defaultButton = [kAXTitleAttribute, kAXDescriptionAttribute].lazy

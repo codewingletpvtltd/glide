@@ -13,6 +13,9 @@ final class UsersPlace {
     private var commandTabAt = Date.distantPast
     /// The app Glide opened something in was in front at some time, whoever brought it there.
     private var sawApp = false
+    /// How often the app was sent back. ⌘Tab can be too quick to be seen, and nobody may be kept out of an app they want.
+    private var sentBack = 0
+    private var wasInFront = false
 
     static func now() async -> UsersPlace? {
         guard let pid = await front() else { return nil }
@@ -26,13 +29,13 @@ final class UsersPlace {
 
     private static func front() async -> pid_t? { await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier } }
 
-    private static func focusedWindow(of pid: pid_t) -> AXUIElement? {
+    static func focusedWindow(of pid: pid_t) -> AXUIElement? {
         // Nil for Glide itself off the main thread.
         AXAccess.application(pid, timeout: 0.6).flatMap { WindowMover.child($0, kAXFocusedWindowAttribute) }
     }
 
-    private static func since(_ type: CGEventType) -> TimeInterval { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: type) }
-    private static var sinceClick: TimeInterval { min(since(.leftMouseDown), since(.rightMouseDown)) }
+    static func since(_ type: CGEventType) -> TimeInterval { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: type) }
+    static var sinceClick: TimeInterval { min(since(.leftMouseDown), since(.rightMouseDown)) }
 
     /// Typing under way would go to a window that opens in the same app. Waits for a gap, ten seconds at most.
     func waitForGap() async throws {
@@ -53,13 +56,15 @@ final class UsersPlace {
         if CGEventSource.flagsState(.hidSystemState).contains(.maskCommand), CGEventSource.keyState(.hidSystemState, key: CGKeyCode(kVK_Tab)) { commandTabAt = Date() }
         guard let front = await Self.front() else { return }
         if front == app { sawApp = true }
+        defer { wasInFront = front == app }
         if front != pid {
             // The user went there themselves, or an app they started came up.
-            if front != app || Self.cameByHand(sinceClick: Self.sinceClick, sinceCommandTab: Date().timeIntervalSince(commandTabAt), clickedApp: Self.clickedOwner() == app) {
+            if front != app || Self.cameByHand(sinceClick: Self.sinceClick, sinceCommandTab: Date().timeIntervalSince(commandTabAt), clickedApp: Self.clickedOwner() == app) || sentBack >= 2 && !wasInFront {
                 pid = front
                 let now = Self.focusedWindow(of: front)
                 window = now.flatMap(AppInput.number).map(held.contains) == true ? nil : now
             } else {
+                if !wasInFront { sentBack += 1 }
                 return await Self.bringForward(pid)
             }
         }
@@ -72,7 +77,7 @@ final class UsersPlace {
     }
 
     /// The app under the pointer; the Dock counts for every app, as that is where its icon is.
-    private static func clickedOwner() -> pid_t? {
+    static func clickedOwner() -> pid_t? {
         guard let point = CGEvent(source: nil)?.location else { return nil }
         return SilentPress.owner(of: point) ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
     }
@@ -103,7 +108,7 @@ final class UsersPlace {
         await bringForward(next ?? finder.flatMap { $0 == app || away.contains($0) ? nil : $0 } ?? getpid())
     }
 
-    private static func bringForward(_ pid: pid_t) async {
+    static func bringForward(_ pid: pid_t) async {
         if pid == getpid() {
             await MainActor.run { NSApplication.shared.activate(ignoringOtherApps: true) }
         } else if let root = AXAccess.application(pid, timeout: 0.6) {

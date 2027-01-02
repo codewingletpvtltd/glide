@@ -32,13 +32,19 @@ final class TaskDesktop: Desktop {
     /// The last task's windows going home. A step on the user's screen could otherwise land in one that is still hidden.
     private var tidying: Task<Void, Never>?
 
-    init(users: Desktop, second: Desktop, glance: @escaping () async -> Data? = { nil }) {
+    private let hasEnded: () -> Bool
+
+    init(users: Desktop, second: Desktop, hasEnded: @escaping () -> Bool = { false }, glance: @escaping () async -> Data? = { nil }) {
+        self.hasEnded = hasEnded
         self.users = users
         self.second = second
         self.glance = glance
     }
 
     var place: TaskPlace { lock.withLock { current } }
+    /// What the safety gate goes by. The place stays after a task, for an answer that goes on with it, while the user's own
+    /// commands in between act on their screen and are judged by what is there.
+    var isAtWorkBesideUser: Bool { place == .secondScreen && !hasEnded() }
     private var base: Desktop { place == .secondScreen ? second : users }
 
     func begin(_ place: TaskPlace, answering: Bool = false, after tidying: Task<Void, Never>? = nil) {
@@ -75,6 +81,8 @@ final class TaskDesktop: Desktop {
         try await base.perform(action)
     }
     func settle() async { await base.settle() }
+    func showToUser() async throws { try await base.showToUser() }
+    func takeBack() async { await base.takeBack() }
     func context() async -> String { await base.context() }
     func use(display number: Int) async throws { try await base.use(display: number) }
     func elements() async -> ElementTable? { await base.elements() }

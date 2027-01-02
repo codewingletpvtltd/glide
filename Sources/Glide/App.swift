@@ -60,7 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let desktop = MacDesktop()
     /// Glide's hidden screen, and the switch between it and the user's that the agent works through.
     let secondDesktop = SecondScreenDesktop()
-    lazy var taskDesktop = TaskDesktop(users: desktop, second: secondDesktop, glance: { [desktop] in
+    lazy var taskDesktop = TaskDesktop(users: desktop, second: secondDesktop, hasEnded: { [secondDesktop] in secondDesktop.hasEnded }, glance: { [desktop] in
         defer { desktop.stop() }
         return try? await within(4, "no picture") {
             try await desktop.followPointer()
@@ -68,6 +68,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     })
     private var tidyTimer: Timer?
+    /// The last task on Glide's own screen ended with a question.
+    private var taskAsked = false
     var ui: ScreenUI!
     private var server: MCPServer!
     var outside: OutsideControl!
@@ -121,6 +123,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     calm.on = false
                     guardEscape()
                     if taskDesktop.place == .secondScreen { secondDesktop.end() }
+                    // Whatever ended it, such as a new chat, without a word of its own.
+                    ui?.mascot.change { if $0.isRunning { $0.begin() } }
                     tidyLater()
                 }
             }
@@ -387,13 +391,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         guard first else {
             // It was paused by use of the Mac, and would have gone on by itself; now it waits for the user to be back.
-            if away { ui.showPaused(awayPause.endsByItself ? Self.pausedAway : Self.pausedByHand) } else if !auto { ui.updatePaused(Self.pausedByHand) }
+            if away { ui.showPaused(awayPause.endsByItself ? Self.pausedAway : pausedByHand) } else if !auto { ui.updatePaused(pausedByHand) }
             return
         }
         if working { patience.pause() }
         if leasing { outside.patience.pause() }
         if !away { NSSound(named: "Tink")?.play() }
-        ui.showPaused(away ? Self.pausedAway : auto ? Self.pausedByUse : Self.pausedByHand)
+        ui.showPaused(away ? Self.pausedAway : auto ? Self.pausedByUse : pausedByHand)
         guard auto else { return }
         returning = ReturnCountdown()
         yieldTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
@@ -417,7 +421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             yieldTimer?.invalidate()
             yieldTimer = nil
             unfinished = nil
-            return ui.updatePaused(Self.pausedByHand)
+            return ui.updatePaused(pausedByHand)
         }
         let busy = locked || stopping || listening || opened != nil || dictating || typing.busy || !transcribing.isEmpty
             || judging > 0 || unfinished != nil || ui.typingInField || ui.confirming || ui.handingOver
@@ -433,7 +437,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private static let pausedAway = "Paused while you were away"
     private static let pausedByUse = "Paused while you use your Mac"
-    private static let pausedByHand = "Paused. Esc again to stop"
+    @MainActor private var pausedByHand: String { besideUser ? "Paused" : "Paused. Esc again to stop" }
 
     /// How long nobody has used the keyboard or mouse.
     private static var idleSeconds: Double {
@@ -1252,7 +1256,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         installMenus()
         installHotKey()
         installEscapeMonitor()
-        safety = SafetyGate(probe: { [desktop] in await AXProbe.target(for: $0, on: desktop) }, appName: SafetyGate.runningAppName)
+        safety = SafetyGate(probe: { [desktop, taskDesktop, secondDesktop] in
+            taskDesktop.isAtWorkBesideUser ? await AXProbe.target(for: $0, on: secondDesktop) : await AXProbe.target(for: $0, on: desktop)
+        }, appName: SafetyGate.runningAppName, asksAlways: { [taskDesktop] in taskDesktop.isAtWorkBesideUser })
         safety.skippedUnasked = { [weak self] question, why in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.leftOut(question, "\(why) \(SkippedStep.notAsked)") } }
         }
@@ -1418,6 +1424,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 && self.nothingWaits && self.chat?.draft.isEmpty != false
                 && !Updater.answerHolds(cardShown: self.ui.cardShown, replyWantedUntil: self.replyWantedUntil,
                                         inputIdle: Updater.inputIdle)
+                && self.ui.mascot.state.question == nil && !self.secondDesktop.isThere
                 && canQuit()
         }
         Updater.shared.updated = { [weak self] version in self?.ui.flash("Glide updated to \(version)", seconds: 5) }
@@ -1427,10 +1434,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: The second screen
 
+    /// The AI is at work on Glide's own screen. The other steps of a saved task run on the user's.
+    @MainActor private var besideUser: Bool { working && taskDesktop.place == .secondScreen && (scriptTask == nil || askStep != nil) }
+
     /// How long it stays after a task, for a request that goes on with it.
     private static let secondScreenStays: TimeInterval = 120
+    /// Longer when the task ended with a question, which the user may answer after lunch.
+    private static let secondScreenWaits: TimeInterval = 30 * 60
 
     @MainActor private func setUpSecondScreen() {
+        ui.asksBesideUser = { [weak self] in
+            self?.besideUser == true
+        }
+        ui.mascot.glimpse = { [secondDesktop] in await secondDesktop.glimpse() }
+        ui.mascot.onOpenSettings = { [weak self] in self?.showSettings(.general) }
+        ui.usesMascot = Prefs.secondScreen
         secondDesktop.askToBorrow = { [weak self] app in
             await MainActor.run { self?.patience.pause() }
             // Only a real click counts: the user may be typing in their own app when the card comes up.
@@ -1467,24 +1485,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         taskDesktop.begin(place, answering: answering, after: tidying)
         if place == .secondScreen {
             secondDesktop.begin()
-            // Its steps belong to another screen than the one a replay would use.
-            Routines.shared.spoil()
         }
+        taskAsked = false
+        ui.usesMascot = place == .secondScreen
     }
 
     @MainActor private func tidyLater() {
         guard secondDesktop.isThere else { return }
         tidyTimer?.invalidate()
-        tidyTimer = Timer.scheduledTimer(withTimeInterval: Self.secondScreenStays, repeats: false) { [weak self] _ in
+        tidyTimer = Timer.scheduledTimer(withTimeInterval: taskAsked ? Self.secondScreenWaits : Self.secondScreenStays, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, !self.working else { return }
+                // The question has had its half hour. Its words stay; an answer is still understood.
+                self.ui.mascot.change { $0.letGoOfQuestion() }
                 Task { [secondDesktop = self.secondDesktop, task = self.secondDesktop.task] in await secondDesktop.tidy(after: task) }
             }
         }
     }
 
     /// Before anything runs on the user's screen without a task: opening an app could bring its hidden window forward.
-    @MainActor private func clearSecondScreen() async { if secondDesktop.isThere { await secondDesktop.tidy() } }
+    @MainActor private func clearSecondScreen() async {
+        ui.usesMascot = Prefs.secondScreen
+        if secondDesktop.isThere { await secondDesktop.tidy() }
+    }
 
     /// The user's windows go home before Glide does, as long as their apps answer in time.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -1579,7 +1602,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let leasing = self.outside?.isLeased == true
             let active = self.working || leasing
             // On its own screen Glide is not in the way of the user's hands.
-            if self.working, self.taskDesktop.place == .secondScreen { return }
+            if self.besideUser { return }
             let interruptible = self.working ? self.safety.interruptible : (leasing && self.outside.interruptible)
             // Escape has its own meaning (see installEscapeMonitor).
             guard active, interruptible, self.calm.pausesOnTouch(working: active) else { return }
@@ -1737,6 +1760,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let done = askStep
         askStep = nil
         if scriptTask != nil { ui.canPause = false }
+        // The steps that follow run on the user's screen, where the usual rules apply.
+        if taskDesktop.place == .secondScreen { secondDesktop.end() }
         done?.resume(returning: answer)
     }
 
@@ -1755,7 +1780,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let system = nativeSystem()
         let actions = TaskRunner.Actions(
             confirm: { [ui] in await ui?.confirm($0, canChange: false) == .yes },
-            open: { target in
+            open: { [weak self] target in
+                // An Ask step before it may have left windows on Glide's own screen.
+                await self?.clearSecondScreen()
                 let result = await NativeExecutor(system: system).run(.open(target: target))
                 return result.ok || result.opened != nil ? nil : result.message
             },
@@ -1793,7 +1820,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor func waitUntilUsable() async {
         if hold.on {
             ui.canPause = true
-            ui.showPaused(awayPause.endsByItself ? Self.pausedAway : Self.pausedByHand)
+            ui.showPaused(awayPause.endsByItself ? Self.pausedAway : pausedByHand)
         }
         while locked || hold.on, !Task.isCancelled { try? await Task.sleep(nanoseconds: 300_000_000) }
         ui.canPause = false
@@ -2388,6 +2415,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ui.canPause = true
         }
         AutoScroller.shared.stop()
+        // Before the gate reads the request: it asks about more on a screen the user cannot see.
+        if fresh { choosePlace(answering: answering) }
         let aboutPlan = planner.isAbout(text)
         let plan = planner.held(for: text)
         safety.begin(request: text, joining: !fresh, keeping: held + (plan.goesOn ? plan.risks : []),
@@ -2397,7 +2426,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         declined = false
         if fresh {
             Routines.shared.begin(text)
-            choosePlace(answering: answering)
+            // Its steps belong to another screen than the one a replay would use.
+            if taskDesktop.place == .secondScreen { Routines.shared.spoil() }
             lastStep = nil
             stuckMessage = nil
             cancelledByUser = false
@@ -2842,7 +2872,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 lastStep = what
                 ChatLog.shared.step(what)
                 ui.showWorking(what)
-                pointer.say(what)
+                if taskDesktop.place == .yourScreen { pointer.say(what) }
             }
             return
         case .tool(let id, let what, let command):
@@ -2855,7 +2885,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 ChatLog.shared.toolStarted(id: id, what: what, command: command)
                 let step = planner.isRunning ? planner.snapshot?.place : nil
                 ui.showWorking(step.map { "\($0): \(what)" } ?? what)
-                pointer.say(what)
+                if taskDesktop.place == .yourScreen { pointer.say(what) }
             }
             return
         case .toolEnded(let id, let failed, let output):
@@ -2900,6 +2930,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Also when Glide got stuck, or gave up with a question.
             if !cancelledByUser, text.endsInQuestion { replyWantedUntil = Date().addingTimeInterval(120) }
             if answer == .question(text) { safety.asked(text) }
+            taskAsked = answer == .question(text)
             // Between a saved task's steps the task is not over: a question of it still needs its card.
             let between = betweenSteps && !agentStopped
             let unseen = between && !ChatLog.shared.openHasSkips ? nil : unseen(between ? .continued : wasStuck || agentStopped ? .failed : .init(reply: text))
@@ -2953,6 +2984,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }) }
             ui.hide()
+            ui.mascot.end("", asks: false, failed: true)
             notifyIfMissed(waits ?? why, failed: true)
             if again != nil, let currentTask, !MenuPanel.aiReady(in: .shared) { keptRequest = KeptRequest(text: currentTask, attachments: currentFiles) }
             // The guide has a page of its own for this.
@@ -3497,6 +3529,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // With voice typing off, no monitor of its own sees Esc while the selected text is being changed by voice.
         if typing.busy, !typing.enabled, !answers { return typing.discard() }
         if !answers, typing.takeEscape() { return }
+        // Glide works on its own screen, so this Esc was for the user's app. Stop is on the mascot and in the menu.
+        if besideUser { return }
         if !answers {
             stops += 1
             unfinished = nil
@@ -3543,7 +3577,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// In a password field, or with Terminal's Secure Keyboard Entry, macOS shows keys to no monitor, so Esc could not
     /// stop a task. A hot key still arrives. It takes Esc from every app, so it is held no longer than needed.
     @MainActor private func guardEscape() {
-        let wanted = (working || outside?.isLeased == true) && IsSecureEventInputEnabled()
+        let wanted = (working && !besideUser || outside?.isLeased == true) && IsSecureEventInputEnabled()
         if !wanted { escapeBlocked = false }
         guard wanted != (escapeKey != nil) else { return }
         if !wanted {

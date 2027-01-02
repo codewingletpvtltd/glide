@@ -14,6 +14,8 @@ protocol Presenter: AnyObject {
     /// A card that says what the user has to do themselves, with Done and Stop. Nothing but its own buttons may answer
     /// it: Done says the user is ready, never that a step is allowed.
     func handOver(_ what: String, seconds: Double) async -> HandOver
+    /// Asks whether to bring the window for such a step to the user, who cannot see it.
+    func offerWindow(_ what: String) async -> ConfirmAnswer
 }
 
 enum HandOver { case done, stopped, noAnswer }
@@ -25,6 +27,7 @@ extension Presenter {
     func clearHighlight() async {}
     var canHandOver: Bool { false }
     func handOver(_ what: String, seconds: Double) async -> HandOver { .noAnswer }
+    func offerWindow(_ what: String) async -> ConfirmAnswer { await confirm(what) }
 }
 
 /// Notices a step the model keeps doing though nothing comes of it.
@@ -890,8 +893,8 @@ final class Tools {
         case "show":
             await presenter.show(try str("text", in: args))
             return [Self.text("Shown.")]
-        case "point" where desktop.isBesideUser, "handoff" where desktop.isBesideUser:
-            throw GlideError("the user cannot see the screen you work on, so there is nothing to show them there. Say it in words, or end your turn and tell them what is left for them to do.")
+        case "point" where desktop.isBesideUser:
+            throw GlideError("the user cannot see the screen you work on, so there is nothing to show them there. Say it in words, or use handoff for a step only they can do.")
         case "point" where args["wait"] as? Bool == true:
             return try await guide(CGRect(x: try num("x", in: args), y: try num("y", in: args), width: try num("width", in: args), height: try num("height", in: args)),
                                    label: args["label"] as? String ?? "")
@@ -905,7 +908,16 @@ final class Tools {
             }
             guard presenter.canHandOver else { throw GlideError("the hand-over card is not available here; end your turn and tell the user what to do") }
             if lock.withLock({ confirming }) { throw GlideError("waiting for the user to answer a confirmation; no actions until then") }
-            let answer = await waitingForUser { await presenter.handOver(ConfirmText.clean(String(what.prefix(200))), seconds: Self.handOverWait) }
+            let step = ConfirmText.clean(String(what.prefix(200)))
+            if desktop.isBesideUser {
+                let show = await waitingForUser { await presenter.offerWindow(step) }
+                try Task.checkCancellation()
+                guard show == .yes else { return [Self.text(show == .no ? "The user does not want to do this now. Say in one line what is left, and end your turn." : show.refusal)] }
+                try await desktop.showToUser()
+            }
+            let answer = await waitingForUser { await presenter.handOver(step, seconds: Self.handOverWait) }
+            // Left with them unless they said they are done: they may still be typing in it.
+            if answer == .done { await desktop.takeBack() }
             try Task.checkCancellation()
             Routines.shared.spoil()
             switch answer {
@@ -2232,6 +2244,8 @@ final class Tools {
     /// The newest frame with the element list, as `look` returns it and a request carries it. The list becomes
     /// what ids are resolved against.
     func screen(normalized: Bool = false) async throws -> (frame: Data, note: String, lines: Int) {
+        // Brings back a window the user still has, before anything is said about what is open.
+        try await desktop.waitUntilUsable()
         let context = await desktop.context()
         let frame = try await desktop.frame()
         let elements = elementControl() ? await desktop.elements() : nil

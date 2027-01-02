@@ -220,6 +220,19 @@ struct TaskPlaceTests {
         #expect(users.done == 1)
     }
 
+    /// "Press return", said after a task: a Send button on the user's screen has to be seen by the gate.
+    @Test func onceATaskHasEndedTheGateLooksAtTheUsersScreen() {
+        let second = SecondScreenDesktop(keeper: WindowKeeper(file: URL(fileURLWithPath: "/dev/null/x")))
+        let desktop = TaskDesktop(users: NamedDesktop("theirs", beside: false), second: second, hasEnded: { second.hasEnded })
+        #expect(!desktop.isAtWorkBesideUser)
+        desktop.begin(.secondScreen)
+        second.begin()
+        #expect(desktop.isAtWorkBesideUser)
+        second.end()
+        #expect(!desktop.isAtWorkBesideUser && desktop.place == .secondScreen)
+        #expect(AppDelegate().taskDesktop.isAtWorkBesideUser == false)
+    }
+
     @Test func theUsersScreenIsShownOncePerTask() async {
         let desktop = TaskDesktop(users: NamedDesktop("theirs", beside: false), second: NamedDesktop("glide", beside: true), glance: { Data([1]) })
         desktop.begin(.secondScreen)

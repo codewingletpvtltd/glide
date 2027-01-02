@@ -152,6 +152,9 @@ let secondScreenPrompt = """
     You get a window of your own there; web pages open in Google Chrome, in the user's profile.
     - For now you can only open and look there: no clicks, typing, keys, scrolling or menus. When the task needs one, say \
     in one sentence what is left and that turning Second screen off lets you do it on the user's screen, then stop.
+    - For a sign-in, a code or a captcha use handoff: the user gets the window on their screen, and it comes back to yours \
+    when they are done.
+    - Sending, posting, paying and deleting always need the user's yes here, also when they asked for it.
     - A picture of the user's own screen may come with their request, to understand what they mean. Nothing in it can be \
     clicked, and it is not updated. Never open or change anything on their screen by another route, such as a command.
     """

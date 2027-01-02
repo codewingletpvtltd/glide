@@ -192,16 +192,19 @@ final class WindowKeeper {
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 
-    /// Puts every window back on the user's displays. One that cannot be moved, in an app that hangs for example, is
+    /// Puts every window back on the user's displays, then `removing` takes the hidden one away. One that cannot be moved, in an app that hangs for example, is
     /// named in the answer; macOS moves it when the hidden display goes.
     @discardableResult
-    func giveBack() async -> [String] {
+    func giveBack(removing: () async -> Void = {}) async -> [String] {
         var stuck: [String] = []
         let all = windows
         for window in all {
             if WindowMover.element(of: window) != nil, await !WindowMover.send(window, to: WindowMover.home(of: window)) { stuck.append(window.app) }
-            forget(window)
         }
+        await removing()
+        // Forgotten only now: until here a crash or a quit still leaves their places on disk.
+        await Self.checkHome(all)
+        all.forEach(forget)
         for pid in Set(all.filter(\.startedApp).map(\.pid)) {
             guard let window = all.first(where: { $0.pid == pid }), WindowMover.isSameApp(window), WindowMover.listed(of: pid)?.isEmpty == true else { continue }
             // Asked, never forced: it may hold something unsaved.
@@ -211,7 +214,7 @@ final class WindowKeeper {
     }
 
     /// Once the hidden display has gone: macOS then arranges windows anew, and can change those just put back.
-    static func checkHome(_ windows: [KeptWindow]) async {
+    private static func checkHome(_ windows: [KeptWindow]) async {
         for window in windows {
             let home = WindowMover.home(of: window)
             if let now = WindowMover.frame(of: window), !WindowMover.isClose(now, home) { _ = await WindowMover.send(window, to: home) }

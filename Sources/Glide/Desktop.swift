@@ -80,6 +80,9 @@ protocol Desktop: AnyObject {
     var isBesideUser: Bool { get }
     /// Waits, for minutes if need be, while the Mac is too short of memory to go on. Before anything with a limit of its own.
     func waitUntilUsable() async throws
+    /// Shows the window a task beside the user works in on their screen, for a step only they can do, and takes it back.
+    func showToUser() async throws
+    func takeBack() async
     /// The user's own display for the model to look at, once at the start of a task that runs beside them. Nil otherwise.
     func usersScreen() async -> Data?
     /// The display frames show now, in global points (top-left origin). Nil when nothing is captured.
@@ -110,6 +113,8 @@ extension Desktop {
     var isBesideUser: Bool { false }
     func usersScreen() async -> Data? { nil }
     func waitUntilUsable() async throws {}
+    func showToUser() async throws { throw GlideError("the window is on the user's screen already") }
+    func takeBack() async {}
     func capture() async throws -> Data { try await frame() }
     func use(display number: Int) async throws {
         throw GlideError("there is only one display")

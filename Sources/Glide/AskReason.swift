@@ -7,6 +7,7 @@ enum AskReason {
     @TaskLocal static var current: String?
 
     static let pay = "Glide always asks before paying."
+    static let unseen = "You cannot see the screen Glide works on, so it asks every time."
     static let careful = "You chose to approve every send and post."
     static let heldBack = "You told Glide not to send this."
     static let again = "Glide asks before it sends the same thing twice."

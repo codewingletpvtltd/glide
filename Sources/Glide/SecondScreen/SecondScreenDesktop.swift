@@ -8,7 +8,7 @@ import os
 ///
 /// Every step that adds, moves or gives back something runs in turn, so a task that starts while the last one is being
 /// tidied up waits for that.
-final class SecondScreenDesktop: Desktop {
+final class SecondScreenDesktop: Desktop, ProbedDesktop {
     private let lock = NSLock()
     private var turn: Task<Void, Never>?
     /// Ends each step of a task that is waiting or running, so that the end of a task does not wait for what it no longer needs.
@@ -16,6 +16,16 @@ final class SecondScreenDesktop: Desktop {
     /// No task is running, so nothing may bring the screen up. Work started before a stop can still arrive here.
     private var isOver = false
     private var tasks = 0
+    /// The window the user has on their own screen for a step only they can do.
+    private var lent: KeptWindow?
+    /// It was left with them when the last task ended, and the task that goes on now needs it.
+    private var recalls = false
+    private var focus = FocusGuard()
+    /// The app the user was in last, which is not one that came forward by itself.
+    private var usersApp: pid_t?
+    /// Something is being opened, which looks after the app in front itself.
+    private var isOpening = false
+    private var observer: NSObjectProtocol?
     private var screen: SecondScreen?
     private var watch: Task<Void, Never>?
     private var target: KeptWindow?
@@ -39,7 +49,37 @@ final class SecondScreenDesktop: Desktop {
     var sessionUsable: () -> Bool = { MacDesktop.usable(CGSessionCopyCurrentDictionary() as? [String: Any]) }
     var memoryLevel: () -> MemoryLevel = MemoryLevel.now
 
-    init(keeper: WindowKeeper = WindowKeeper()) { self.keeper = keeper }
+    init(keeper: WindowKeeper = WindowKeeper()) {
+        self.keeper = keeper
+        observer = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            self?.cameForward(app.processIdentifier)
+        }
+    }
+
+    deinit { if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) } }
+
+    private func cameForward(_ app: pid_t) {
+        guard keeper.windows.contains(where: { $0.pid == app }), let id = lock.withLock({ isOpening || lent?.pid == app ? nil : screen?.id }) else {
+            return lock.withLock { if !isOpening { usersApp = app } }
+        }
+        // ⌘Tab ends with letting go of ⌘.
+        let byHand = UsersPlace.sinceClick < 1 && UsersPlace.clickedOwner() == app || UsersPlace.since(.flagsChanged) < 0.3
+        // Asks the app, which may be slow, so never on the main thread this comes in on.
+        Task.detached { [weak self] in
+            // The app chooses its window a moment after it has come forward.
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            guard let self, AppInput.isInFront(app) else { return }
+            let hidden = self.hidden(on: id)
+            let isHidden = UsersPlace.focusedWindow(of: app).flatMap(AppInput.number).map(hidden.contains) == true
+            let back = self.lock.withLock { () -> pid_t? in
+                if self.focus.cameForward(app, inHiddenWindow: isHidden, byHand: byHand) { return self.usersApp == app ? nil : self.usersApp }
+                self.usersApp = app
+                return nil
+            }
+            if let back { await UsersPlace.bringForward(back) } else if isHidden { await UsersPlace.keepKeysOut(of: hidden, in: app) }
+        }
+    }
 
     var isBesideUser: Bool { true }
     var isThere: Bool { lock.withLock { screen != nil } }
@@ -75,6 +115,8 @@ final class SecondScreenDesktop: Desktop {
             memory = MemoryRule()
             outOfMemory = false
             isOver = false
+            focus = FocusGuard()
+            recalls = lent != nil
             tasks += 1
         }
     }
@@ -84,6 +126,7 @@ final class SecondScreenDesktop: Desktop {
 
     /// The task has ended. What it opened stays until `tidy`, for a request that goes on with it.
     func end() { lock.withLock { isOver = true } }
+    var hasEnded: Bool { lock.withLock { isOver } }
 
     private func requireTask() throws { if lock.withLock({ isOver }) { throw CancellationError() } }
 
@@ -92,6 +135,7 @@ final class SecondScreenDesktop: Desktop {
         guard sessionUsable() else { throw GlideError("the Mac is locked, so nothing was done. Call look once the user is back.") }
         try await waitForMemory()
         try requireTask()
+        await recall()
         if let there = lock.withLock({ ending ? nil : screen }), SecondScreen.isThere(there.id) { return there }
         let made = try await inTurn { try await self.bringUpScreen() }
         // Making it takes a second or two, and the task can have been stopped in that time.
@@ -116,7 +160,8 @@ final class SecondScreenDesktop: Desktop {
         onScreen()
         // After displays changed: what Glide held was moved onto the user's displays by macOS. Not given up half way, and
         // one that does not move stays noted, or its old place would be lost.
-        let held = keeper.windows
+        let lent = lock.withLock { self.lent }
+        let held = keeper.windows.filter { $0 != lent }
         if !held.isEmpty {
             await Task { for window in held { _ = await WindowMover.move(window, to: Self.room(on: made.bounds), inside: made.bounds) } }.value
         }
@@ -162,6 +207,10 @@ final class SecondScreenDesktop: Desktop {
             guard (try? await Task.sleep(nanoseconds: 1_000_000_000)) != nil, SecondScreen.isThere(id) else { return }
             ticks += 1
             if ticks % 60 == 0 { keeper.noteStillHeld() }
+            let users = SecondScreen.active().filter { !SecondScreen.isHidden($0) }.map(CGDisplayBounds)
+            if let pointer = CGEvent(source: nil)?.location, let back = FocusGuard.wayBack(for: pointer, hidden: CGDisplayBounds(id), displays: users) {
+                CGWarpMouseCursorPosition(back)
+            }
             // The user clicked the app in the Dock, say, and macOS chose the window they cannot see.
             if let app = Set(keeper.windows.map(\.pid)).first(where: AppInput.isInFront) { await UsersPlace.keepKeysOut(of: hidden(on: id), in: app) }
             guard !strays(on: id).isEmpty else { continue }
@@ -213,22 +262,20 @@ final class SecondScreenDesktop: Desktop {
         // Not to be given up half way, whoever asked for it.
         return await Task { () -> [String] in
             (try? await self.inTurn(keeps: true) {
-                let held = self.keeper.windows
-                let stuck = await self.keeper.giveBack()
-                let (gone, watch) = self.lock.withLock { () -> (SecondScreen?, Task<Void, Never>?) in
-                    defer { (self.screen, self.watch, self.target, self.ending) = (nil, nil, nil, false) }
-                    return (self.screen, self.watch)
-                }
-                watch?.cancel()
-                self.picture.forget()
-                if let gone {
+                let stuck = await self.keeper.giveBack {
+                    let (gone, watch) = self.lock.withLock { () -> (SecondScreen?, Task<Void, Never>?) in
+                        defer { (self.screen, self.watch, self.target, self.lent, self.ending) = (nil, nil, nil, nil, false) }
+                        return (self.screen, self.watch)
+                    }
+                    watch?.cancel()
+                    self.picture.forget()
+                    guard let gone else { return }
                     await withCheckedContinuation { done in
                         DispatchQueue.global(qos: .utility).async {
                             gone.remove()
                             done.resume()
                         }
                     }
-                    await WindowKeeper.checkHome(held)
                 }
                 return stuck
             }) ?? []
@@ -238,7 +285,62 @@ final class SecondScreenDesktop: Desktop {
     /// At launch: what a crash left behind.
     func repair() async { _ = try? await inTurn(keeps: true) { await self.keeper.repair() } }
 
+    // MARK: A step only the user can do
+
+    /// Brings the window Glide works in to the display the user is on, in front and with the keyboard: they asked for it.
+    func showToUser() async throws {
+        try await inTurn {
+            guard let window = self.current() else { throw GlideError("nothing is open on Glide's own screen, so there is no window to show") }
+            if NeverTouch.blocks(pid: window.pid) { throw GlideError(NeverTouch.refusal(window.app)) }
+            let users = SecondScreen.active().filter { !SecondScreen.isHidden($0) }.map(CGDisplayBounds)
+            let pointer = CGEvent(source: nil)?.location ?? .zero
+            guard let area = users.first(where: { $0.contains(pointer) }) ?? users.first, let now = WindowMover.frame(of: window) else {
+                throw GlideError("the window could not be shown on the user's screen")
+            }
+            self.lock.withLock { self.lent = window }
+            guard await WindowMover.move(window, to: WindowMover.middle(of: area, size: now.size), inside: .infinite) != nil else {
+                self.lock.withLock { self.lent = nil }
+                throw GlideError("the window of \(window.app) could not be moved to the user's screen")
+            }
+            if let element = WindowMover.element(of: window) {
+                AXUIElementPerformAction(element, kAXRaiseAction as CFString)
+                AXUIElementSetAttributeValue(element, kAXMainAttribute as CFString, kCFBooleanTrue)
+            }
+            await UsersPlace.bringForward(window.pid)
+        }
+    }
+
+    /// The user is done with it: it goes on where Glide works, and the keyboard stays with the user.
+    func takeBack() async {
+        _ = await Task {
+            try? await self.inTurn(keeps: true) {
+                let (lent, screen) = self.lock.withLock { () -> (KeptWindow?, SecondScreen?) in
+                    // Also without a screen: the next one then takes this window along with the others.
+                    defer { self.lent = nil }
+                    return (self.lent, self.screen)
+                }
+                guard let window = lent, let screen, SecondScreen.isThere(screen.id) else { return }
+                _ = await WindowMover.move(window, to: Self.room(on: screen.bounds), inside: screen.bounds)
+                await UsersPlace.keepKeysOut(of: self.hidden(on: screen.id), in: window.pid)
+            }
+        }.value
+    }
+
     // MARK: Looking
+
+    var targetApp: pid_t? { lock.withLock { target?.pid } }
+    var probedWindow: (pid: pid_t, window: AXUIElement)? { current().flatMap { w in WindowMover.element(of: w).map { (w.pid, $0) } } }
+
+    func screenRect(x: Double, y: Double, width: Double, height: Double) -> CGRect? {
+        let k = frameScale(for: SecondScreen.size)
+        return frameBounds().map { CGRect(x: $0.minX + x / k, y: $0.minY + y / k, width: width / k, height: height / k) }
+    }
+
+    /// A small picture for the user to look at. Never brings the screen up.
+    func glimpse() async -> CGImage? {
+        guard let id = lock.withLock({ isOver ? nil : screen?.id }), SecondScreen.isThere(id) else { return nil }
+        return try? await picture.take(of: id, size: CGSize(width: 640, height: 400))
+    }
 
     /// The window Glide works in: the last one it opened, or another of its windows once that one has closed.
     private func current() -> KeptWindow? {
@@ -253,7 +355,19 @@ final class SecondScreenDesktop: Desktop {
         }
     }
 
-    func waitUntilUsable() async throws { try await waitForMemory() }
+    func waitUntilUsable() async throws {
+        try await waitForMemory()
+        await recall()
+    }
+
+    private func recall() async {
+        let isDue = lock.withLock { () -> Bool in
+            defer { recalls = false }
+            return recalls
+        }
+        if isDue { await takeBack() }
+    }
+
     func frame() async throws -> Data { try await capture() }
 
     func capture() async throws -> Data {
@@ -374,6 +488,11 @@ final class SecondScreenDesktop: Desktop {
             throw GlideError("the Mac is short of memory, so \(name) was not started. Tell the user, or go on with what is open.")
         }
         guard let user = await UsersPlace.now() else { throw GlideError("macOS did not say which app is in front, so nothing was opened. Try again.") }
+        if let running, lock.withLock({ focus.needsUsersScreen(running.processIdentifier) }) {
+            throw GlideError("\(name) keeps coming to the front by itself, so Glide does not use it beside the user. Tell the user it needs their screen.")
+        }
+        lock.withLock { isOpening = true }
+        defer { lock.withLock { isOpening = false } }
         if user.pid == running?.processIdentifier { try await user.waitForGap() }
 
         var opened = try await openWindow(request, bundle: bundle, running: running, user: user)
@@ -410,6 +529,8 @@ final class SecondScreenDesktop: Desktop {
                 try? await Task.sleep(nanoseconds: 80_000_000)
             }
         }.value
+        // It followed the user while the app was opening.
+        lock.withLock { usersApp = user.pid }
     }
 
     /// Opens it without bringing the app forward and returns the windows that came of it, the app's main one first.
@@ -464,7 +585,7 @@ final class SecondScreenDesktop: Desktop {
 
     /// An app Glide started for nothing. Asked, never forced, and not when the user has gone to it.
     private func quitIfUnused(_ startedApp: Bool, _ app: NSRunningApplication?) {
-        if startedApp, let app, !AppInput.isInFront(app.processIdentifier) { app.terminate() }
+        if startedApp, let app, !keeper.windows.contains(where: { $0.pid == app.processIdentifier }), !AppInput.isInFront(app.processIdentifier) { app.terminate() }
     }
 
     /// Waits for `launch` but not once the task has been stopped; an app that then still comes up is asked to quit again.

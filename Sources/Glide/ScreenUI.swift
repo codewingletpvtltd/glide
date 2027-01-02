@@ -444,7 +444,7 @@ struct PillView: View {
 }
 
 /// A labelled button for the bar: words, never an icon alone.
-private struct PillButton: View {
+struct PillButton: View {
     let title: String
     /// The key that does the same, shown dimmer after the word.
     var key = ""
@@ -573,7 +573,7 @@ final class DragHost: NSHostingView<PillView> {
 
 // MARK: Card and confirm
 
-private struct CloseButton: View {
+struct CloseButton: View {
     let action: () -> Void
     @StateObject private var hover = HoverState()
     var body: some View {
@@ -1145,13 +1145,13 @@ final class GlideButton: NSButton {
 
 /// Height a SwiftUI text block needs at a fixed width.
 @MainActor
-private func measure(_ view: some View, width: CGFloat) -> CGFloat {
+func measure(_ view: some View, width: CGFloat) -> CGFloat {
     ceil(NSHostingController(rootView: view.frame(width: width)).sizeThatFits(in: CGSize(width: width, height: 10_000)).height)
 }
 
 // MARK: Panels
 
-private final class KeyPanel: NSPanel {
+final class KeyPanel: NSPanel {
     var wantsKey = false
     /// Esc that no view in the panel took.
     var onCancel: (() -> Void)?
@@ -1181,7 +1181,7 @@ private final class KeyPanel: NSPanel {
 
 /// Returns the panel and the view to put content in. macOS 26 uses real glass, older systems a blur,
 /// and Reduce Transparency a solid fill.
-private func makePanel(radius: CGFloat) -> (KeyPanel, NSView) {
+func makePanel(radius: CGFloat) -> (KeyPanel, NSView) {
     let panel = KeyPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     panel.level = .statusBar
     panel.isOpaque = false
@@ -1237,7 +1237,7 @@ private func glassBackdrop() -> (root: NSView, host: NSView)? {
 }
 
 /// A layer's corner radius does not clip behind-window blur, or the window shadow; the mask image does.
-private func round(_ view: NSView?, radius: CGFloat) {
+func round(_ view: NSView?, radius: CGFloat) {
     guard let view else { return }
     #if compiler(>=6.2)
     if #available(macOS 26, *), let glass = view as? NSGlassEffectView {
@@ -1260,13 +1260,13 @@ private func round(_ view: NSView?, radius: CGFloat) {
     glass.window?.invalidateShadow()
 }
 
-private func fill(_ glass: NSView, with content: NSView) {
+func fill(_ glass: NSView, with content: NSView) {
     content.frame = glass.bounds
     content.autoresizingMask = [.width, .height]
     glass.addSubview(content)
 }
 
-private func activeScreen() -> NSScreen {
+func activeScreen() -> NSScreen {
     // A Mac whose only display was just unplugged has no screens for a moment.
     // `NSScreen.main` is where the active window is, which can be the hidden display.
     let screens = NSScreen.usersOwn
@@ -1279,7 +1279,7 @@ private func topEdge(of screen: NSScreen) -> CGFloat {
 }
 
 @MainActor
-private func fadeIn(_ panel: NSWindow, to frame: NSRect, grow: Bool = false) {
+func fadeIn(_ panel: NSWindow, to frame: NSRect, grow: Bool = false) {
     if (panel as? KeyPanel)?.headless == true {
         panel.setFrame(frame, display: false)
         return panel.orderFrontRegardless()
@@ -1298,7 +1298,7 @@ private func fadeIn(_ panel: NSWindow, to frame: NSRect, grow: Bool = false) {
 }
 
 @MainActor
-private func fadeOut(_ panel: NSWindow, shrink: Bool = false, done: @escaping @MainActor () -> Void) {
+func fadeOut(_ panel: NSWindow, shrink: Bool = false, done: @escaping @MainActor () -> Void) {
     NSAnimationContext.runAnimationGroup({ ctx in
         ctx.duration = shrink ? 0.22 : 0.16
         ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
@@ -1343,7 +1343,10 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     var onOpenSettings: ((SettingsTab) -> Void)?
     /// False while a saved task runs steps of its own, which can be stopped but not paused.
     var canPause = true {
-        didSet { model.canPause = canPause }
+        didSet {
+            model.canPause = canPause
+            mascot.model.canPause = canPause
+        }
     }
     /// While paused, steps from the agent must not replace the Resume bar.
     private(set) var isPaused = false
@@ -1381,6 +1384,22 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         if model.mode == .resting { hide() }
     }
 
+    /// Stands in for the bar while a task runs on Glide's own screen: one place to look.
+    let mascot: MascotDesk
+    /// Shows the mascot instead of the bar's working, paused and message states.
+    var usesMascot = false {
+        didSet {
+            guard usesMascot != oldValue else { return }
+            mascot.turn(on: usesMascot)
+            if usesMascot, [.working, .paused, .flash].contains(model.mode) { dismissPill() }
+        }
+    }
+    /// The user is at work elsewhere, so only a real click on a card answers it, and it waits longer for one.
+    var asksBesideUser: () -> Bool = { false }
+    static let besideUserWait: TimeInterval = 300
+    /// The AI gives up on a tool call after ten minutes, and the question and the step after it share one.
+    static let offerWait: TimeInterval = 240
+
     private let desktop: MacDesktop
     private let pill: KeyPanel
     /// The view inside the bar that holds its content.
@@ -1400,6 +1419,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         didSet {
             holdCardKey()
             model.asking = confirmPanel != nil
+            mascot.change { $0.card(open: confirmPanel != nil || handOverPanel != nil) }
         }
     }
     /// Takes or releases the shortcut that reaches an open card's buttons. True when the shortcut is held.
@@ -1419,7 +1439,12 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     /// Around what the open question is about.
     private(set) var askRing: NSWindow?
     private var handedOver: CheckedContinuation<HandOver, Never>?
-    private var handOverPanel: KeyPanel? { didSet { holdCardKey() } }
+    private var handOverPanel: KeyPanel? {
+        didSet {
+            holdCardKey()
+            mascot.change { $0.card(open: confirmPanel != nil || handOverPanel != nil) }
+        }
+    }
     private var handOverTimer: Timer?
     private var confirmShownAt = TimeInterval.infinity
     private(set) var reading = ConfirmReading()
@@ -1470,11 +1495,24 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     /// `headless` is for tests: the bar keeps its state but never shows.
     init(desktop: MacDesktop, headless: Bool = false) {
         self.desktop = desktop
+        mascot = MascotDesk(headless: headless)
         let (panel, glass) = makePanel(radius: PillModel.height / 2)
         pill = panel
         pillHost = glass
         super.init()
         pill.headless = headless
+        mascot.model.onStop = { [weak self] in self?.onStop?() }
+        mascot.model.onPause = { [weak self] in self?.onPause?() }
+        mascot.model.onResume = { [weak self] in self?.onResume?() }
+        mascot.model.onReply = { [weak self] text in
+            self?.mascot.closePad()
+            self?.onSubmit?(text)
+        }
+        mascot.model.onChoice = { [weak self] choice in
+            guard let self, !Self.clickedByGlide, self.mascot.state.choices.contains(choice) else { return }
+            self.onChoice?(choice)
+        }
+        mascot.onAsking = { [weak self] in self?.holdCardKey() }
         pill.onCancel = { [weak self] in self?.closeInput() }
         Self.buildPill(into: glass, model: model, field: field)
         model.onResetPosition = { [weak self] in self?.resetPosition() }
@@ -1607,6 +1645,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     private func present(_ mode: PillMode, text: String = "", input: Bool = false) {
         // Never take the field away from someone who is typing in it.
         if !input, typingInField { return }
+        if usesMascot, showOnMascot(mode, text) { return }
         // First: an ending it runs may start a flash, whose timer this state then replaces.
         cancelDone(by: mode)
         flashTimer?.invalidate()
@@ -1661,6 +1700,23 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         pill.makeKey()
         if field.currentEditor() == nil { pill.makeFirstResponder(field) }
         (field.currentEditor() as? NSTextView)?.insertionPointColor = Theme.current.light
+    }
+
+    /// False for what stays on the bar: typing, listening, voice typing and speaking.
+    private func showOnMascot(_ mode: PillMode, _ text: String) -> Bool {
+        switch mode {
+        case .working: mascot.change { $0.step(text) }
+        case .paused: mascot.change { $0.pause(text) }
+        case .flash:
+            // During a task the message is about it. Without one it is a result of its own.
+            // A question stays either way.
+            if isWorking || mascot.state.question != nil || mascot.state.result != nil { mascot.say(text, seconds: 5) } else { mascot.end(text, asks: false) }
+        case .input, .listening, .dictating, .resting, .speaking: return false
+        }
+        // What the bar showed until now, such as the words being said, is over.
+        if pill.isVisible, model.mode != .resting { dismissPill() }
+        if let words = mode.spoken { announce(words) }
+        return true
     }
 
     private func showResting() { present(.resting) }
@@ -1820,7 +1876,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     func updatePaused(_ text: String) {
         guard isPaused, text != pausedText else { return }
         pausedText = text
-        if model.mode == .paused, pill.isVisible, !pillHiding { present(.paused, text: text) }
+        if usesMascot || model.mode == .paused && pill.isVisible && !pillHiding { present(.paused, text: text) }
     }
 
     /// Something the AI wrote in Chat while it works.
@@ -1829,7 +1885,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     /// Called every few seconds. A bar that has not changed for long says that the task is still going.
     func noteProgress(now: Date = Date()) {
         if isPaused || confirming || handingOver { return progress.restart(now: now) }
-        guard isWorking, model.mode == .working, !model.finishing, pill.isVisible, !pillHiding,
+        guard isWorking, usesMascot || model.mode == .working && !model.finishing && pill.isVisible && !pillHiding,
               let note = progress.due(now: now) else { return }
         present(.working, text: note)
     }
@@ -1840,7 +1896,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         progress.showed(text, now: Date())
         if wordsKeepBar { return }
         if isPaused {
-            if model.mode != .paused || !pill.isVisible { restore(working: true) }
+            if usesMascot ? mascot.state.mood != .paused : model.mode != .paused || !pill.isVisible { restore(working: true) }
             return
         }
         present(.working, text: text)
@@ -1884,6 +1940,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     func hide() {
         isWorking = false
+        mascot.change { if $0.isRunning { $0.begin() } }
         lastStep = ""
         isPaused = false
         dismissPill()
@@ -1936,6 +1993,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         isPaused = false
         shownThisTask = false
         lastStep = ""
+        mascot.change { $0.begin() }
         progress.reset()
         closeCard()
         clearMarks()
@@ -1990,6 +2048,11 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         isWorking = false
         isPaused = false
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if usesMascot {
+            dismissPill()
+            mascot.end(text, asks: text.endsInQuestion && !cancelled, choices: choices, stopped: cancelled)
+            return announce(text.isEmpty ? "Glide is done" : choices.isEmpty ? text : "\(text) Choices: \(choices.joined(separator: ", "))")
+        }
         let ends = { [self] (notice: String?) in showEnding(text, choices: choices, notice: notice) }
         if DoneMoment.eligible(mode: model.mode, shown: pill.isVisible && !pillHiding, paused: wasPaused, confirmOpen: confirmPanel != nil,
                                cancelled: cancelled, isQuestion: text.endsInQuestion, showsContent: !text.isEmpty) {
@@ -2022,6 +2085,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         }
         passThrough = on
         pill.ignoresMouseEvents = on
+        mascot.setPassThrough(on)
         card?.ignoresMouseEvents = on
         savedPanel?.ignoresMouseEvents = on
     }
@@ -2423,14 +2487,14 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     private static let safeButton = NSUserInterfaceItemIdentifier("safe")
 
     private func holdCardKey() {
-        cardKeyHeld = onCardKey?(handOverPanel != nil || (confirmRequiresHardware && confirmPanel != nil)) == true
+        cardKeyHeld = onCardKey?(handOverPanel != nil || (confirmRequiresHardware && confirmPanel != nil) || mascot.state.question != nil) == true
     }
 
     private var cardKeyHint: String { cardKeyHeld ? " Press \(Self.cardKeyLabel) to reach its buttons." : "" }
 
     /// The user asked for the keyboard with the card's shortcut. It starts on the button that says no.
     func focusCard() {
-        guard let panel = (confirmRequiresHardware ? confirmPanel : nil) ?? handOverPanel else { return }
+        guard let panel = (confirmRequiresHardware ? confirmPanel : nil) ?? handOverPanel else { return mascot.focusReply() }
         func buttons(in view: NSView) -> [GlideButton] { (view as? GlideButton).map { [$0] } ?? view.subviews.flatMap(buttons) }
         let found = panel.contentView.map(buttons) ?? []
         guard let safe = found.first(where: { $0.identifier == Self.safeButton }) else { return }
@@ -2466,9 +2530,12 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     /// `canChange`: false for a card whose words the user wrote, such as a saved task's own command.
     func confirm(_ summary: String, canChange: Bool, allowTitle: String = "Do it", denyTitle: String = "Not now",
                  privacyLine: String? = nil, requireHardwareEvent: Bool = false, disableShortcuts: Bool = false) async -> ConfirmAnswer {
+        // Return, Esc and "yes" may be meant for whatever the user is doing on their own screen.
+        let beside = asksBesideUser()
+        let requireHardwareEvent = requireHardwareEvent || beside, disableShortcuts = disableShortcuts || beside
         let about = SafetyGate.askingAbout, why = AskReason.current
-        let usual = ConfirmCountdown.duration(voiceOver: voiceOver())
-        let waits = ConfirmWait.seconds.map { voiceOver() ? max($0, usual) : $0 } ?? usual
+        let usual = beside ? Self.besideUserWait : ConfirmCountdown.duration(voiceOver: voiceOver())
+        let waits = ConfirmWait.seconds.map { voiceOver() && !beside ? max($0, usual) : $0 } ?? usual
         answer(.noAnswer)
         self.allowTitle = allowTitle
         let card = ConfirmCard()
@@ -2492,7 +2559,9 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
                                                           allowTitle: allowTitle, denyTitle: denyTitle,
                                                           why: why, privacyLine: privacyLine, focusable: requireHardwareEvent,
                                                           showShortcuts: !disableShortcuts)
-                let screen = (pill.isVisible ? pill.screen : nil) ?? activeScreen()
+                // It may be hidden until now, and the card opens beside it.
+                mascot.change { $0.card(open: true) }
+                let screen = questionScreen
                 let asked = about.flatMap { Self.askedBox($0, screens: NSScreen.usersOwn.map(\.frame)) }
                 if let about, asked != nil { askRing = ring(around: about, label: "") }
                 let frame = Self.clear(of: asked, frame: questionFrame(size, on: screen), in: screen.visibleFrame)
@@ -2554,15 +2623,18 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     private func replaceQuestions() {
         askRing?.orderOut(nil)
         askRing = nil
-        let screen = (pill.isVisible ? pill.screen : nil) ?? activeScreen()
+        let screen = questionScreen
         for panel in [confirmPanel, handOverPanel].compactMap({ $0 }) {
             panel.setFrame(questionFrame(panel.frame.size, on: screen), display: true)
         }
     }
 
+    private var questionScreen: NSScreen { (usesMascot ? mascot.screen : pill.isVisible ? pill.screen : nil) ?? activeScreen() }
+
     /// Beside the bar wherever it is: below it when it is in the upper half of the screen, above it otherwise.
     private func questionFrame(_ size: NSSize, on screen: NSScreen) -> NSRect {
         let area = screen.visibleFrame
+        if usesMascot, let frame = mascot.obstacle, area.intersects(frame) { return MascotPlace.panel(size, beside: frame, in: area) }
         let bar = pill.isVisible ? pill.frame : pillFrame(for: .working, text: "")
         let below = bar.midY > area.midY
         let y = below ? bar.minY - size.height - 10 : bar.maxY + 10
@@ -2651,7 +2723,13 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     /// Has no answer keys, and a spoken yes does not reach it: the user is typing somewhere else while it is open.
     func handOver(_ what: String, seconds: Double) async -> HandOver {
-        await handOver(what, seconds: seconds, requireHardwareEvent: false)
+        await handOver(what, seconds: seconds, requireHardwareEvent: asksBesideUser())
+    }
+
+    func offerWindow(_ what: String) async -> ConfirmAnswer {
+        await ConfirmWait.$seconds.withValue(Self.offerWait) {
+            await confirm("Your turn: \(what)\n\nGlide shows you the window. It goes back when you are done.", canChange: false, allowTitle: "Show window")
+        }
     }
 
     func handOver(_ what: String, seconds: Double, requireHardwareEvent: Bool) async -> HandOver {
@@ -2665,7 +2743,8 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
                 panel.headless = pill.headless
                 panel.wantsKey = requireHardwareEvent
                 let (content, size) = Self.handOverContent(what, target: self, done: #selector(handOverDone(_:)), stop: #selector(handOverStopped), focusable: requireHardwareEvent)
-                let frame = questionFrame(size, on: (pill.isVisible ? pill.screen : nil) ?? activeScreen())
+                mascot.change { $0.card(open: true) }
+                let frame = questionFrame(size, on: questionScreen)
                 panel.setFrame(frame, display: false)
                 fill(glass, with: content)
                 fadeIn(panel, to: frame)

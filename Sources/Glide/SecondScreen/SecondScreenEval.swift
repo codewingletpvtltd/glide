@@ -419,6 +419,91 @@ private extension Trial {
         say("clicks are refused", await desktop.refusal(for: .click(x: 5, y: 5, button: "left", count: 1, modifiers: [])) != nil)
     }
 
+    /// A step only the user can do: the window comes to them, in front, and goes back when they are done.
+    func handOff(_ desktop: SecondScreenDesktop) async throws {
+        let folder = try folder(), file = folder.appendingPathComponent("glide-hand-off-test.txt")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try "blank test".write(to: file, atomically: true, encoding: .utf8)
+        let before = await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+        try await desktop.perform(.open(file.path, app: "TextEdit"))
+        guard let window = desktop.heldWindows.first, let hidden = desktop.frameBounds() else { return say("a window to hand over", false) }
+        try await desktop.showToUser()
+        let shown = await until(2) { AppInput.isInFront(window.pid) }
+        say("the window is on the user's screen", WindowMover.frame(of: window).map { !$0.intersects(hidden) } == true)
+        say("  in front, with the keyboard", shown)
+        await desktop.takeBack()
+        say("it goes back when they are done", WindowMover.frame(of: window).map(hidden.contains) == true)
+        let left = await until(2) { !AppInput.isInFront(window.pid) }
+        say("  and leaves them the keyboard", left, "\(NSWorkspace.shared.frontmostApplication?.processIdentifier == before ? "in the app they were in" : "in another app of theirs")")
+        // Left with them when they did not finish: the next task gets it again.
+        try await desktop.showToUser()
+        desktop.end()
+        desktop.begin()
+        _ = try await desktop.frame()
+        say("a window left with them comes along to the next task", WindowMover.frame(of: window).map(hidden.contains) == true)
+    }
+
+    /// The mascot on the user's screen: each state as a picture, and what it does to the user's app.
+    @MainActor
+    func mascot() async {
+        let before = footprintMB(), front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let ui = ScreenUI(desktop: MacDesktop())
+        ui.usesMascot = true
+        ui.asksBesideUser = { true }
+        func pause(_ s: Double) async { try? await Task.sleep(nanoseconds: UInt64(s * 1e9)) }
+        func shoot(_ name: String) async {
+            await pause(0.7)
+            guard let pictures, let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+                  let screen = ui.mascot.screen, let display = content.displays.first(where: { $0.displayID == screen.displayID }) else { return }
+            // Only the test's own windows: nothing of the user's gets into a picture.
+            let own = content.windows.filter { $0.owningApplication?.processID == getpid() }
+            let config = SCStreamConfiguration()
+            (config.width, config.height, config.showsCursor) = (display.width * 2, display.height * 2, false)
+            guard let image = try? await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(display: display, including: own), configuration: config),
+                  let frame = ui.mascot.frame else { return }
+            // Its corner of the screen.
+            let area = screen.frame, box = CGRect(x: frame.maxX - area.minX - 520, y: area.maxY - frame.maxY - 440, width: 540, height: 560)
+            let scaled = CGRect(x: box.minX * 2, y: box.minY * 2, width: box.width * 2, height: box.height * 2)
+            if let cut = image.cropping(to: scaled), let data = NSBitmapImageRep(cgImage: cut).representation(using: .png, properties: [:]) {
+                try? data.write(to: pictures.appendingPathComponent("mascot-\(name).png"))
+            }
+        }
+        await shoot("resting")
+        say("it is there while resting", ui.mascot.isShown)
+        let began = processSeconds(), since = Date()
+        await pause(4)
+        say("it costs next to nothing at rest", (processSeconds() - began) / Date().timeIntervalSince(since) < 0.01, String(format: "%.2f%% of one core", 100 * (processSeconds() - began) / Date().timeIntervalSince(since)))
+        ui.beginTask()
+        for step in ["Opening Chrome", "Chrome: reading the page", "Chrome: looking for the order form"] { ui.showWorking(step) }
+        await shoot("working")
+        let moving = processSeconds(), movingSince = Date()
+        await pause(4)
+        say("processor while it flies", nil, String(format: "%.2f%% of one core", 100 * (processSeconds() - moving) / Date().timeIntervalSince(movingSince)))
+        ui.mascot.togglePad()
+        await shoot("pad")
+        say("the pad is on screen", Listed.windows(of: getpid()).contains { $0.frame.width == MascotPad.width && $0.frame.height > 120 } || Listed.all().contains { $0.pid == getpid() && $0.frame.width == MascotPad.width && $0.frame.height > 120 })
+        ui.mascot.togglePad()
+        let card = Task { await ui.confirm("Send in Mail?", canChange: true) }
+        await shoot("card")
+        ui.answer(.no)
+        _ = await card.value
+        ui.finishTask("Which address should I use for the delivery?", choices: ["Home", "Office"])
+        await shoot("question")
+        ui.beginTask()
+        ui.showWorking("Typing the address")
+        ui.finishTask("The form is filled in and waits for you.")
+        await shoot("done")
+        ui.mascot.end("", asks: false, failed: true)
+        await shoot("problem")
+        say("the user's app stayed in front", NSWorkspace.shared.frontmostApplication?.processIdentifier == front)
+        say("it never took the keyboard", NSApp.keyWindow == nil)
+        let now = footprintMB()
+        say("memory for the mascot and its pad", now - before <= 25, "\(now - before) MB more, cards and pictures of this test included")
+        ui.usesMascot = false
+        await pause(0.3)
+        say("it goes when the mode is off", !ui.mascot.isShown)
+    }
+
     /// Everything back on the user's displays and the screen gone. Then the test closes what it opened.
     func endTask(_ desktop: SecondScreenDesktop) async {
         let held = desktop.heldWindows, bounds = desktop.frameBounds()
@@ -862,6 +947,13 @@ private extension Trial {
     }
 }
 
+/// Processor time this process has used so far.
+private func processSeconds() -> Double {
+    var usage = rusage()
+    getrusage(RUSAGE_SELF, &usage)
+    return Double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) + Double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6
+}
+
 private func footprintMB() -> Int {
     var info = task_vm_info_data_t()
     var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
@@ -1001,7 +1093,17 @@ func runSecondScreenEval(_ arguments: [String]) async -> Bool {
         user.close()
     }
 
-    if part == "speech" {
+    if part == "handoff" {
+        await Task.detached {
+            let desktop = SecondScreenDesktop()
+            do { try await trial.handOff(desktop) } catch { trial.say("run", false, error.localizedDescription) }
+            await trial.endTask(desktop)
+        }.value
+    } else if part == "mascot" {
+        // Like the app itself: a menu bar app that never comes to the front.
+        NSApp.setActivationPolicy(.accessory)
+        await trial.mascot()
+    } else if part == "speech" {
         await trial.speech()
     } else if part == "task-repair" {
         await Task.detached { await trial.repairAfterCrash() }.value

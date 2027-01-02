@@ -347,6 +347,8 @@ final class CarefulDesktop: Desktop {
     var isBesideUser: Bool { base.isBesideUser }
     func usersScreen() async -> Data? { await base.usersScreen() }
     func waitUntilUsable() async throws { try await base.waitUntilUsable() }
+    func showToUser() async throws { try await base.showToUser() }
+    func takeBack() async { await base.takeBack() }
     func frameBounds() -> CGRect? { base.frameBounds() }
     func captureGeneration() -> Int { base.captureGeneration() }
     func refusal(for action: Action) async -> String? { await base.refusal(for: action) }
